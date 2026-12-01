@@ -2,19 +2,19 @@
   "schemaVersion": 1,
   "product": "PMBrain",
   "core": {
-    "version": "1.6.26"
+    "version": "1.6.27"
   },
   "desktop": {
-    "version": "1.6.26"
+    "version": "1.6.27"
   },
   "admin": {
-    "buildSha256": "5fd84bbb52ed4f6c3c3dec5d08fb50041a7a077344d6e959f49ec287df80da04",
+    "buildSha256": "f3779b8b591ed9488e8bbcb4fe255f0589da676111457592b0190c0bb8ea0438",
     "assetCount": 51
   },
   "database": {
     "latestSchemaVersion": 140
   },
   "sidecar": {
-    "version": "1.6.26"
+    "version": "1.6.27"
   }
 }

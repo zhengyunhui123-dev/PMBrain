@@ -219,8 +219,12 @@ export interface PmbrainAdminRouteOptions {
   productTasks: ProductTaskRuntime;
 }
 
+import { connectLibraryFolder, createLibraryFolderScheduler, readLibraryFolder, restoreLibraryMaterialPath, trashLibraryMaterials } from './admin-library-folders.ts';
+import { LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashRequestSchema, LibraryTrashResponseSchema } from '../../shared/contracts/brain.ts';
+
 export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
   checkScheduledDream: (now?: Date) => Promise<void>;
+  checkLibraryFolders: () => Promise<void>;
 } {
   const {
     app,
@@ -1343,6 +1347,44 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
     }
   });
 
+  const syncLibraryFolders = createLibraryFolderScheduler(engine, productTasks);
+  const checkLibraryFolders = async () => {
+    if (config.engine === 'pglite' && (getPgliteBusy() || getPgliteConnected?.() === false)) return;
+    try { await syncLibraryFolders(); }
+    catch (error) { console.error('[library folder sync]', error instanceof Error ? error.message : error); }
+  };
+
+  app.get('/admin/api/library/folders/:sourceId', requireAdmin, async (req: Request, res: Response) => {
+    const { sourceId } = req.params;
+    const { path, q, page, limit } = req.query;
+    const pageSize = [10, 20, 40].includes(Number(limit)) ? Number(limit) : 10;
+    try {
+      const data = await readLibraryFolder(engine, String(sourceId), typeof path === 'string' ? path : '', typeof q === 'string' ? q : '', Math.max(1, parseInt(String(page), 10) || 1), pageSize);
+      sendAdminContract(res, LibraryFolderResponseSchema, data);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'folder_read_failed' });
+    }
+  });
+
+  app.post('/admin/api/library/folders', requireAdmin, express.json({ limit: '16kb' }), async (req: Request, res: Response) => {
+    try {
+      const sourceId = await connectLibraryFolder(engine, typeof req.body?.path === 'string' ? req.body.path.trim() : '');
+      sendAdminContract(res, LibraryConnectResponseSchema, { sourceId });
+      void checkLibraryFolders();
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'folder_connect_failed' });
+    }
+  });
+
+  app.post('/admin/api/library/trash', requireAdmin, express.json({ limit: '64kb' }), async (req: Request, res: Response) => {
+    try {
+      const { pages } = LibraryTrashRequestSchema.parse(req.body);
+      sendAdminContract(res, LibraryTrashResponseSchema, await trashLibraryMaterials(engine, pages));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'library_trash_failed' });
+    }
+  });
+
   app.get('/admin/api/brain/pages', requireAdmin, async (req: Request, res: Response) => {
     try {
       sendAdminContract(res, BrainPagesResponseSchema, await listAdminBrainPages(engine, {
@@ -1544,8 +1586,8 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
     }
   });
 
-  const runAdminPageOperation = async (operation: 'delete_page' | 'restore_page', sourceId: string, slug: string) => {
-    const result = await dispatchToolCall(engine, operation, { slug }, { remote: false, sourceId });
+  const runAdminPageOperation = async (operation: 'delete_page' | 'restore_page', sourceId: string, slug: string, target = engine) => {
+    const result = await dispatchToolCall(target, operation, { slug }, { remote: false, sourceId });
     const text = (result.content[0] as { text?: string } | undefined)?.text ?? '{}';
     return { payload: JSON.parse(text) as Record<string, unknown>, isError: result.isError === true };
   };
@@ -1565,7 +1607,11 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
     const sourceId = Array.isArray(req.params.sourceId) ? req.params.sourceId[0] : req.params.sourceId;
     const slug = Array.isArray(req.params.slug) ? req.params.slug[0] : req.params.slug;
     try {
-      const result = await runAdminPageOperation('restore_page', sourceId, slug);
+      const result = await engine.transaction(async tx => {
+        const result = await runAdminPageOperation('restore_page', sourceId, slug, tx);
+        if (!result.isError) await restoreLibraryMaterialPath(tx, sourceId, slug);
+        return result;
+      });
       res.status(result.isError ? 400 : 200).json(result.payload);
     } catch (e) {
       res.status(400).json({ error: e instanceof Error ? e.message : 'page_restore_failed' });
@@ -1998,5 +2044,5 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
       res.status(500).json({ error: e instanceof Error ? e.message : 'doctor_failed' });
     }
   });
-  return { checkScheduledDream };
+  return { checkScheduledDream, checkLibraryFolders };
 }

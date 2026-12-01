@@ -1,3 +1,4 @@
+import { libraryFolderExclusionPattern } from '../../core/pmbrain-adapters/library-folder-policy.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import type { ProductTask, TaskWorkerMessage, MaintenanceCheckpoint } from './types.ts';
 import {DocumentOcrDeferred,validateDeferredDocument,cleanupDeferredDocument} from '../../core/pmbrain-adapters/deferred-document-ocr';
@@ -1149,17 +1150,25 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     const gateway = await import('../../core/ai/gateway.ts');
     const { imageOcrSwitchOn, IMAGE_OCR_ENABLED_KEY } = await import('../../core/pmbrain-adapters/image-ocr-policy.ts');
     const imageOcr = imageOcrSwitchOn(await engine.getConfig(IMAGE_OCR_ENABLED_KEY)) && gateway.isOcrEnabled();
-    for (const source of (await loadAllSources(engine)).filter(row => row.local_path && parseSourceConfig(row.config).syncEnabled !== false)) {
+    const requested = task.input.sourceId;
+    for (const source of await loadAllSources(engine)) {
+      const sourceConfig = parseSourceConfig(source.config);
+      if (!source.local_path || sourceConfig.syncEnabled === false || requested && (source.id !== requested || sourceConfig.library_auto_sync !== true)) continue;
+      const libraryFolder = sourceConfig.library_auto_sync === true;
+      if (libraryFolder && !(await readSyncPath(source.local_path))?.isDirectory()) throw new Error('资料文件夹已不可用。');
+      const queueVectors = !libraryFolder || Boolean(gateway.getConfiguredEmbeddingModel());
       abort.signal.throwIfAborted();
       results.push(await performSync(engine, {
         sourceId: source.id, repoPath: source.local_path!,
         concurrency: 1, signal: abort.signal, noEmbed:true,
+        ...(libraryFolder ? { localPathOnly: true, noPull: true, noExtract: true, excludePathPattern: libraryFolderExclusionPattern(sourceConfig) } : {}),
         fileRuntime:{
+          canReconcileMissing: libraryFolder ? async () => false : undefined,
           signal:abort.signal,
           importFile:async(path,relativePath,options)=>{
             const local=relative(source.local_path!,path);
             const imported=await importSyncFile(engine,path,relativePath,{...options,deferDocumentOcr:true,deferredOcrVectors:true,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
-            if(!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
+            if(queueVectors&&!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
               const [pending]=await engine.executeRaw('SELECT 1 FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL AND c.embedding IS NULL LIMIT 1',[source.id,imported.slug]);
               if(pending)await rpc('task.searchOptimize',[source.id,[imported.slug]]);
             }
@@ -1167,9 +1176,9 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
           },
           finish:async()=>{},
         },
-        strategy: parseSourceConfig(source.config).strategy as SyncStrategy | undefined,
-        includeOffice: parseSourceConfig(source.config).includeOffice === true,
-        includeImages: imageOcr, documentOcr: imageOcr,
+        strategy: libraryFolder ? 'markdown' : sourceConfig.strategy as SyncStrategy | undefined,
+        includeOffice: !libraryFolder && sourceConfig.includeOffice === true,
+        includeImages: !libraryFolder && imageOcr, documentOcr: !libraryFolder && imageOcr,
       }));
     }
     result = { results, errors: results.filter(row => ['blocked_by_failures', 'partial'].includes(row.status)).length };
@@ -1196,7 +1205,7 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
   }
   abort.signal.throwIfAborted();
   if((task.type==='dream'&&task.input.preset!=='quick')||task.type==='sync'){
-    const scope=task.type==='dream'&&!task.input.allSources?task.input.sourceId??'default':null;
+    const scope = task.type === 'sync' ? task.input.sourceId ?? null : task.input.allSources ? null : task.input.sourceId ?? 'default';
     const pending=await engine.executeRaw<{id:number;remaining:number}>(`SELECT (frontmatter->>'document_ocr_task_id')::int id,COALESCE((frontmatter->>'document_ocr_failed')::int,0)+COALESCE((frontmatter->>'document_ocr_skipped')::int,0) remaining FROM pages WHERE deleted_at IS NULL AND ($1::text IS NULL OR source_id=$1) AND frontmatter->>'document_ocr_deferred'='true' AND frontmatter ? 'document_ocr_task_id'`,[scope]);
     if(pending.length){result.ocrPending=pending.reduce((sum,row)=>sum+row.remaining,0);result.ocrTaskIds=[...new Set(pending.map(row=>row.id))];}
   }

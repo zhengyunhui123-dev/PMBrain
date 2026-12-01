@@ -126,7 +126,7 @@ def run(args):
 
             def upload(name, title, content):
                 navigate('data')
-                page.get_by_role('button', name='添加资料', exact=True).click()
+                page.get_by_role('button', name='一次性导入', exact=True).click()
                 page.locator('.materials-drawer input[type=file]').set_input_files({'name': name, 'mimeType': 'text/markdown', 'buffer': f'# {title}\n\n{content}'.encode()})
                 started = time.monotonic()
                 page.get_by_role('button', name='导入 1 项', exact=True).click()

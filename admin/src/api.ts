@@ -122,6 +122,8 @@ async function apiUploadFile<T>(path: string, file: File, schema: ContractParser
   return schema.parse(await res.json()) as T;
 }
 
+import { LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashResponseSchema } from '../../shared/contracts/brain.ts';
+
 export const api = {
   login: (token: string) => apiFetch('/admin/login', { method: 'POST', body: JSON.stringify({ token }) }),
   signOutEverywhere: () => apiFetch('/admin/api/sign-out-everywhere', { method: 'POST' }),
@@ -139,6 +141,12 @@ export const api = {
   ),
   theme: () => apiFetch('/admin/api/theme'),
   docs: () => apiFetch('/admin/api/docs'),
+  libraryFolder: (sourceId: string, path: string, q = '', page = 1, limit = 10) => {
+    const query = new URLSearchParams({ path, q, page: String(page), limit: String(limit) });
+    return apiFetch(`/admin/api/library/folders/${encodeURIComponent(sourceId)}?${query}`, undefined, LibraryFolderResponseSchema);
+  },
+  connectLibraryFolder: (path: string) => apiFetch('/admin/api/library/folders', { method: 'POST', body: JSON.stringify({ path }) }, LibraryConnectResponseSchema),
+  trashLibraryMaterials: (pages: Array<{ sourceId: string; slug: string }>) => apiFetch('/admin/api/library/trash', { method: 'POST', body: JSON.stringify({ pages }) }, LibraryTrashResponseSchema),
   brainPages: (qs = '') => apiFetch<BrainPagesResponse>(`/admin/api/brain/pages${qs}`, undefined, BrainPagesResponseSchema),
   brainFacts: (qs = '') => apiFetch<BrainFactsResponse>(`/admin/api/brain/facts${qs}`, undefined, BrainFactsResponseSchema),
   brainFact: (id: number) => apiFetch<BrainFactDetailResponse>(`/admin/api/brain/facts/${id}`, undefined, BrainFactDetailResponseSchema),

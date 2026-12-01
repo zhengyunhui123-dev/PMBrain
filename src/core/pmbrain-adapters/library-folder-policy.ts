@@ -1,0 +1,14 @@
+import { parseSourceConfig } from '../sources-load.ts';
+import { QUICK_MAINTENANCE_EXCLUDED_PATH } from './quick-maintenance-policy.ts';
+
+export const libraryPath = (path: string) => path.replace(/\\/g, '/');
+
+export function libraryExcludedPaths(raw: unknown): string[] {
+  const paths = parseSourceConfig(raw).library_excluded_paths;
+  return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string') : [];
+}
+
+export function libraryFolderExclusionPattern(raw: unknown): string {
+  const paths = libraryExcludedPaths(raw).map(path => path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return paths.length ? `${QUICK_MAINTENANCE_EXCLUDED_PATH}|^(?:${paths.join('|')})$` : QUICK_MAINTENANCE_EXCLUDED_PATH;
+}

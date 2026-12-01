@@ -702,8 +702,8 @@ export class ProductTaskRuntime {
     return this.background.decision(busy.length > 0, this.localPressure || this.externalPressure);
   }
 
-  async submitSync(): Promise<ConsoleRun> {
-    return this.submit({ type: 'sync', input: {} }, 'sync_all');
+  async submitSync(sourceId?: string): Promise<ConsoleRun> {
+    return this.submit({ type: 'sync', input: { sourceId } }, 'sync_all', undefined, sourceId ? 'scheduled' : 'manual');
   }
 
   async files(id: string, after = 0): Promise<SyncFileDetails | null> {

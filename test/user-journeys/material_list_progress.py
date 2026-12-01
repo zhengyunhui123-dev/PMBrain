@@ -77,7 +77,7 @@ def run(args):
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.get_by_role('heading', name='知识库', exact=True).wait_for()
-            page.get_by_role('button', name='添加资料', exact=True).click()
+            page.get_by_role('button', name='一次性导入', exact=True).click()
             source = page.get_by_label('导入到数据源', exact=True)
             expect(source).to_have_value('import-main', timeout=10000)
             assert page.get_by_label('文件或文件夹路径', exact=True).count() == 0
@@ -121,7 +121,7 @@ def run(args):
             page.reload()
             page.get_by_role('row', name='查看 Imported heading', exact=True).wait_for()
             assert page.locator('.material-import-row').count() == 0
-            page.get_by_role('button', name='添加资料', exact=True).click()
+            page.get_by_role('button', name='一次性导入', exact=True).click()
             page.get_by_label('导入到数据源', exact=True).select_option('import-other')
             page.locator('.materials-drawer input[type=file]').set_input_files({'name': 'empty.md', 'mimeType': 'text/markdown', 'buffer': b''})
             page.get_by_role('button', name='导入 1 项', exact=True).click()

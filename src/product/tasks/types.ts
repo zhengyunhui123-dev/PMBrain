@@ -76,7 +76,7 @@ export type ProductTask =
   | { type: 'assistant'; input: import('../workbench/agent-tasks').WorkbenchAssistantTask }
   | { type: 'memory'; input: import('../workbench/memory').WorkbenchMemoryTask }
   | { type: 'sync-file'; input: SyncFileInput }
-  | { type: 'sync'; input: { timeoutMs?: number } }
+  | { type: 'sync'; input: { timeoutMs?: number; sourceId?: string } }
   | { type: 'import'; input: ImportTaskInput }
   | { type: 'dream'; input: DreamTaskInput }
   | { type: 'embed'; input: { catchUp?: boolean; forceReembed?: boolean; timeoutMs?: number; sourceId?: string; slugs?: string[]; searchOptimize?: boolean; quickVector?: boolean; quickOwnerId?: number; windowMs?: number } };

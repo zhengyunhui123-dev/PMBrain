@@ -535,7 +535,7 @@ def delete_restore_journey(page: Page, origin: str) -> None:
     trash_row.wait_for(timeout=90_000)
     trash_row.click()
     page.get_by_role("button", name="撤销删除").click()
-    page.get_by_role("tab", name="全部", exact=True).click()
+    page.get_by_role("tab", name="全部内容", exact=True).click()
     page.get_by_label("搜索知识").fill("Real User Journey Orchid")
     page.get_by_role("row", name=re.compile("Real User Journey Orchid")).wait_for(timeout=90_000)
 

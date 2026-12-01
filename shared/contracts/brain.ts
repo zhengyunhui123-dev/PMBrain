@@ -84,6 +84,21 @@ export const BrainPagesResponseSchema = z.object({
   pages: z.number().int().positive(),
 });
 
+export const LibraryFolderResponseSchema = z.object({
+  folders: z.array(z.string()),
+  auto: z.boolean(),
+  files: z.array(z.object({ name: z.string(), status: z.enum(['imported', 'waiting', 'local', 'removed']), row: BrainPageRowSchema.nullable() })),
+  total: z.number().int().nonnegative(),
+  page: z.number().int().positive(),
+  pages: z.number().int().positive(),
+  limit: z.number().int().positive(),
+});
+
+export const LibraryConnectResponseSchema = z.object({ sourceId: z.string() });
+export const LibraryTrashRequestSchema = z.object({ pages: z.array(z.object({ sourceId: z.string().min(1), slug: z.string().min(1) })).min(1).max(40) });
+export const LibraryTrashResponseSchema = z.object({ count: z.number().int().nonnegative() });
+export type LibraryFolderResponse = z.infer<typeof LibraryFolderResponseSchema>;
+
 export const BrainPageDetailResponseSchema = z.object({
   id: z.number().int(),
   slug: z.string(),
