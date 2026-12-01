@@ -1,11 +1,12 @@
 import { z } from 'zod';
 
 export const RunStatusSchema = z.enum(['queued', 'running', 'completed', 'failed', 'cancelled', 'paused']);
+const maintenanceScan = z.object({scanned:z.number().int().nonnegative(),unchanged:z.number().int().nonnegative(),total:z.number().int().nonnegative().optional(),incremental:z.number().int().nonnegative().optional(),nextRound:z.number().int().nonnegative().optional(),complete:z.boolean()});
 export const TaskProductProgressSchema = z.object({
   importCounts:z.object({processed:z.number().nonnegative(),imported:z.number().nonnegative(),unchanged:z.number().nonnegative(),failed:z.number().nonnegative(),partial:z.number().nonnegative()}).optional(),
   maintenance:z.object({
     vectors:z.array(z.object({taskId:z.string().optional(),sourceId:z.string(),pages:z.number().nonnegative(),error:z.string().optional()})).optional(),
-    scan:z.object({scanned:z.number().int().nonnegative(),unchanged:z.number().int().nonnegative(),total:z.number().int().nonnegative().optional(),incremental:z.number().int().nonnegative().optional(),complete:z.boolean()}),
+    scan:maintenanceScan,
     stage:z.enum(['sync','relations','check','done']),
     current:z.object({completed:z.number().nonnegative(),total:z.number().nonnegative(),file:z.string().optional()}).optional(),
     stages:z.array(z.object({id:z.enum(['sync','relations','check']),status:z.enum(['completed','partial','failed','skipped']),completed:z.number().nonnegative(),total:z.number().nonnegative(),durationMs:z.number().nonnegative(),
@@ -38,7 +39,7 @@ export const TaskProductProgressSchema = z.object({
       itemFailed:z.number().nonnegative().optional(),
       remaining:z.number().nonnegative().optional(),
     })),
-    scan:z.object({scanned:z.number().int().nonnegative(),unchanged:z.number().int().nonnegative(),incremental:z.number().int().nonnegative().optional(),total:z.number().int().nonnegative().optional(),complete:z.boolean()}),
+    scan:maintenanceScan,
     current:z.object({result:z.string().optional(),file:z.string().optional(),startedAt:z.string().optional(),elapsedMs:z.number().nonnegative().optional()}).optional(),
     log:z.array(z.object({at:z.string(),stage:z.string(),event:z.enum(['start','finish']),durationMs:z.number().nonnegative().optional(),result:z.string().optional()})).optional(),
   }).optional(),

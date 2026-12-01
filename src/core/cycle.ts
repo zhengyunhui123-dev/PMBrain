@@ -403,6 +403,7 @@ export interface CycleOpts {
   captureEntityBudget?: import('./cycle/capture-entities.ts').CaptureEntitiesOpts['budget'];
   captureEntityWindow?: import('./cycle/capture-entities.ts').CaptureEntitiesOpts['window'];
   syncFileRuntime?: SyncFileRuntime;
+  syncCutoffAt?: number;
   afterSync?: (sourceId: string, root: string, result: import('../commands/sync.ts').SyncResult) => Promise<unknown>;
   completedPhases?: PhaseResult[];
   phaseWindow?: CyclePhase[];
@@ -873,12 +874,14 @@ export async function runPhaseLint(
   dryRun: boolean,
   engine?: BrainEngine,
   signal?: AbortSignal,
+  syncCutoffAt?: number,
 ): Promise<PhaseResult> {
   try {
     const { runLintCore, resolveLintContentSanity } = await import('../commands/lint.ts');
     const result = await runLintCore({
       target: brainDir,
       signal,
+      syncCutoffAt,
       fix: true,
       dryRun,
       contentSanity: await resolveLintContentSanity(engine),
@@ -913,7 +916,7 @@ export async function runPhaseLint(
   }
 }
 
-export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signal?:AbortSignal): Promise<PhaseResult> {
+export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signal?:AbortSignal, syncCutoffAt?: number): Promise<PhaseResult> {
   try {
     // Maintenance cycles must not rewrite tracked brain pages with generated
     // "Referenced in" timeline bullets. The graph extractor/auto-link path is
@@ -926,6 +929,7 @@ export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signa
       signal,
       dir: brainDir,
       dryRun,
+      syncCutoffAt,
     });
     const gaps = result.gaps_found ?? 0;
     const added = result.fixed ?? 0;
@@ -1844,7 +1848,7 @@ export async function runCycle(
         phaseResults.push(skipNoBrainDir('lint'));
       } else {
         progress.start('cycle.lint');
-        const { result, duration_ms } = await timePhase(() => runPhaseLint(brainDir, dryRun || opts.lintReadOnly === true, engine ?? undefined, opts.signal));
+        const { result, duration_ms } = await timePhase(() => runPhaseLint(brainDir, dryRun || opts.lintReadOnly === true, engine ?? undefined, opts.signal, opts.syncCutoffAt));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();
@@ -1859,7 +1863,7 @@ export async function runCycle(
         phaseResults.push(skipNoBrainDir('backlinks'));
       } else {
         progress.start('cycle.backlinks');
-        const { result, duration_ms } = await timePhase(() => runPhaseBacklinks(brainDir, dryRun, opts.signal));
+        const { result, duration_ms } = await timePhase(() => runPhaseBacklinks(brainDir, dryRun, opts.signal, opts.syncCutoffAt));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();
@@ -1987,6 +1991,7 @@ export async function runCycle(
           dryRun,
           yieldDuringPhase: opts.yieldDuringPhase,
           inputFile: opts.synthInputFile,
+          syncCutoffAt: opts.syncCutoffAt,
           since:opts.knowledgeSince,
           date: opts.synthDate,
           from: opts.synthFrom,

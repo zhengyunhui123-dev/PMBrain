@@ -23,7 +23,7 @@ export interface MaintenanceStageResult {
 }
 export interface MaintenanceRoundProgress {
   vectors?: Array<{taskId?:string;sourceId:string;pages:number;error?:string}>;
-  scan: { scanned: number; unchanged: number; total?: number; incremental?: number; complete: boolean };
+  scan: { scanned: number; unchanged: number; total?: number; incremental?: number; nextRound?: number; complete: boolean };
   stage: MaintenanceStageId | 'done';
   current?: { completed: number; total: number; file?: string };
   stages: MaintenanceStageResult[];

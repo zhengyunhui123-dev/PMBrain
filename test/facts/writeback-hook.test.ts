@@ -15,16 +15,20 @@ test('真实 Stop 输入读取本轮用户消息，服务离线仍落银行且�
   };
   try {
     writeFileSync(join(home,'config.json'),JSON.stringify({engine:'pglite',memory:{auto_writeback:'salient'}}));
-    writeFileSync(transcript,JSON.stringify({type:'user',sessionId:'test-session',message:{content:'以后所有项目评审都先给结论再给依据。'}})+'\n'+JSON.stringify({type:'user',sessionId:'test-session',message:{content:[{type:'tool_result',content:'SECRET TOOL'}]}}));
+    const user={type:'user',sessionId:'test-session',timestamp:'2026-09-09T00:00:00Z',message:{content:'以后所有项目评审都先给结论再给依据。'}};
+    writeFileSync(transcript,JSON.stringify(user)+'\n'+JSON.stringify({type:'user',sessionId:'test-session',message:{content:[{type:'tool_result',content:'SECRET TOOL'}]}}));
     expect(lastUserText(payload)).toBe('以后所有项目评审都先给结论再给依据。');
     await run(payload);
     expect(readdirSync(join(home,'writeback-corpus'))).toHaveLength(1);
     expect(readdirSync(join(home,'writeback-corpus'))[0]).toContain('.src-work.txt');
     await run(payload);
     expect(readdirSync(join(home,'writeback-corpus'))).toHaveLength(1);
+    writeFileSync(transcript,JSON.stringify({...user,timestamp:'2026-09-09T00:05:00Z'}));
+    await run(payload);
+    expect(readdirSync(join(home,'writeback-corpus'))).toHaveLength(2);
     writeFileSync(transcript,JSON.stringify({type:'user',sessionId:'test-session',message:{content:'Thanks'}}));
     await run(payload);
-    expect(readdirSync(join(home,'writeback-corpus'))).toHaveLength(1);
+    expect(readdirSync(join(home,'writeback-corpus'))).toHaveLength(2);
     expect(existsSync(join(home,'brain.pglite'))).toBe(false);
   }finally{rmSync(home,{recursive:true,force:true});}
 },30000);

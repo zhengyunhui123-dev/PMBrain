@@ -78,6 +78,7 @@ export function MaintenanceProgress({run,link=true,vectorRuns=[]}:{run:ConsoleRu
   const file=round&&!round.scan.complete?view?.syncScan?.path:round?.stage==='sync'?view?.activeFiles?.[0]?.path:round?.current?.file??(ordinary?view?.file:null);
   const failure=run.error??view?.errorReason,showCurrent=active(run)||['failed','cancelled'].includes(run.status);
   const stageIds:MaintenanceStageId[]=['sync','relations','check'];
+  const syncDetail=round?.stages.find(stage=>stage.id==='sync')?.detail;
   const vectorValue=(run.result as {quickVector?:unknown}|undefined)?.quickVector;
   const receipts=round?.vectors??(Array.isArray(vectorValue)?vectorValue:vectorValue?[vectorValue]:[]) as Array<{taskId?:string;pages?:number;error?:string}>;
   const vectors=vectorRuns.filter(vector=>receipts.some(receipt=>receipt.taskId===vector.id));
@@ -93,7 +94,7 @@ export function MaintenanceProgress({run,link=true,vectorRuns=[]}:{run:ConsoleRu
       {file&&<div className="mpr-document"><FileText size={15} />{file}</div>}
       {round?.stage==='relations'&&<><p>只关联已有的人物、项目、组织和公司；不调用生成模型，不新增或改写实体知识。</p><div className="mpr-entities"><span>已关联 <b>{round.entities.total}</b> 个已有实体（去重）</span><span>人物 {round.entities.person} · 项目 {round.entities.project} · 组织 {round.entities.organization} · 公司 {round.entities.company}</span></div><p>共 {round.entities.links} 条关联 · 本轮新增写入 {view?.relations?.total??0} 条</p></>}
       {round?.stage==='check'&&<p>检查本轮资料的页面标记和事实表边界，保留原始资料。</p>}
-      {round?.stage==='sync'&&round.scan.complete&&<p>本轮清单已固定，未变化 {round.scan.unchanged.toLocaleString()} 份；途中新增的资料留到下一轮。</p>}
+      {round?.stage==='sync'&&round.scan.complete&&<p>本轮清单已固定，未变化 {round.scan.unchanged.toLocaleString()} 份。途中新增或改动的资料留到下一轮。</p>}
       <div className="mpr-work-queue"><span>处理中 <b>{inFlight} 份</b></span><span>待处理 <b>{queued??'待统计'} 份</b></span><span>失败 <b>{summary.failed} 份</b></span></div>
       <DatabaseSummary run={run}/>
       {failure&&<p className="mpr-error" role="alert">{failure}</p>}
@@ -101,11 +102,12 @@ export function MaintenanceProgress({run,link=true,vectorRuns=[]}:{run:ConsoleRu
     </section>}
     {round&&round.stages.length>0&&<section className="mpr-results" aria-label="各阶段统计结果"><h3>阶段结果</h3>{stageIds.flatMap(id=>{const stage=round.stages.find(stage=>stage.id===id);if(!stage)return[];const wait=view?.database?.stages[id];return <div key={id} className="mpr-result-row"><strong>{MAINTENANCE_STAGE_LABELS[id]}<small>{stage.status==='partial'?'部分完成':stage.status==='skipped'?'无需处理':'已完成'}</small></strong><span>{stage.completed} / {stage.total} {id==='sync'?'份资料':'页'}{id==='sync'?` · 失败 ${stage.failed??0}`:id==='relations'?` · ${stage.entities??0} 个已有实体 · ${stage.links??0} 条关联`:` · 修正 ${stage.repaired??0} 处`}<small>本阶段等待 {view?.database?.supported?elapsedText(wait?.waitedMs??0):'暂未提供'}</small></span><time>{elapsedText(stage.durationMs)}</time></div>;})}</section>}
     {round?.stages.find(stage=>stage.id==='relations')?.failures?.map((failure,index)=><p className="mpr-error" role="alert" key={`${failure.sourceId}:${failure.slug??''}:${index}`}><strong>{failure.sourceId}{failure.path||failure.slug?` / ${failure.path??failure.slug}`:''} · {failure.step}</strong><br/>{failure.error}</p>)}
+    {syncDetail&&<p className="mpr-note">{syncDetail}</p>}
     {round?.stages.find(stage=>stage.id==='relations')?.detail&&<p className="mpr-note">{round.stages.find(stage=>stage.id==='relations')!.detail}</p>}
     {ordinary&&!active(run)&&<ImportTaskResult run={run}/>}
     {round&&(round.stage!=='done'||receipts.length>0)&&<VectorRoundProgress runs={vectors}/>}
     {receipts.filter(receipt=>receipt.error).map((receipt,index)=><p key={index} className="mpr-error" role="alert">{receipt.error}</p>)}
-    {round?.stage==='done'&&!receipts.length&&<p className="mpr-note">{round.scan.incremental===0?'本轮没有变化，无需关联、检查或向量化。':'本轮未提交后台向量任务。'}</p>}
+    {round?.stage==='done'&&!receipts.length&&<p className="mpr-note">{round.scan.incremental===0?'本轮没有可导入的资料。':'本轮未提交后台向量任务。'}</p>}
     <TaskRelationsDetails run={run}/><ModelSetupNotice run={run}/>
     {!!view?.gitResults?.length&&<details><summary>本地版本记录</summary>{view.gitResults.map(git=><p key={git.sourceId}>{git.sourceId} · {git.committed?`已提交 ${git.files.length} 个文件`:`待提交 ${git.pending.length} 个文件`}{git.error?` · ${git.error}`:''}</p>)}</details>}
     {link&&<footer><button type="button" onClick={()=>{window.location.hash=`tasks?run=${encodeURIComponent(run.id)}`;}}>查看任务</button></footer>}

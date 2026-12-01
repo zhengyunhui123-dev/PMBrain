@@ -473,28 +473,30 @@ describe('快速维护文件任务与恢复', () => {
     expect(rows[0].attempts_started).toBe(1);
   }, 90000);
 
-  test('文件在事务中改变时整页回滚，原有知识与分块保持可读', async () => {
-    const dir = join(root, 'guard'); mkdirSync(dir);
+  for (const frozen of [false, true]) test(frozen ? '固定清单的副本在事务中损坏时整页回滚' : '文件在事务中改变时整页回滚，原有知识与分块保持可读', async () => {
+    const sourceId = frozen ? 'frozen-guard-source' : 'guard-source';
+    const dir = join(root, sourceId); mkdirSync(dir);
     const original = join(dir, 'guard.md');
-    const snapshot = join(root, 'guard-copy.md');
+    const snapshot = join(dir, 'guard-copy.md');
     const content = '# Guard\n\n隔离原始内容';
     writeFileSync(original, content); writeFileSync(snapshot, content);
     const info = statSync(original);
-    await engine.executeRaw("INSERT INTO sources (id, name, local_path, config) VALUES ($1, $2, $3, $4::jsonb)", ['guard-source', '提交校验', dir, { syncEnabled: true }]);
-    await engine.putPage('guard', { type: 'note', title: 'Guard', compiled_truth: '原有知识', frontmatter: {} }, { sourceId: 'guard-source' });
+    await engine.executeRaw("INSERT INTO sources (id, name, local_path, config) VALUES ($1, $2, $3, $4::jsonb)", [sourceId, sourceId, dir, { syncEnabled: true }]);
+    await engine.putPage('guard', { type: 'note', title: 'Guard', compiled_truth: '原有知识', frontmatter: {} }, { sourceId });
     const queue = new MinionQueue(engine);
     await queue.add('fixture-sync-guard', {}, { queue: 'fixture-sync-guard' });
     const job = (await queue.claim('guard-token', 30000, 'fixture-sync-guard', ['fixture-sync-guard']))!;
     const input = { path: snapshot, relativePath: 'guard.md', originalPath: original, originalSize: info.size, originalMtime: info.mtimeMs,
-      hash: createHash('sha256').update(content).digest('hex'), fingerprint: 'guard', modelFingerprint: 'guard', sourceRoot: dir, options: { sourceId: 'guard-source', noEmbed: true } };
+      hash: createHash('sha256').update(content).digest('hex'), fingerprint: 'guard', modelFingerprint: 'guard', sourceRoot: dir,
+      quickMaintenance: frozen, scanValidated: frozen, options: { sourceId, noEmbed: true } };
     const host = new TaskEngineHost(engine, job.id, 'guard-token', async () => {}, true, input);
     const scope = await host.dispatch({ type: 'rpc', id: 1, method: 'transaction.open', args: [] }) as number;
-    await host.dispatch({ type: 'rpc', id: 2, method: 'putPage', args: ['guard', { type: 'note', title: 'Guard', compiled_truth: '尚未发布的新内容', frontmatter: {} }, { sourceId: 'guard-source' }], scope });
-    writeFileSync(original, '# Guard\n\n处理中发生变化的真实原始内容');
-    await expect(host.dispatch({ type: 'rpc', id: 3, method: 'scope.close', args: [true], scope })).rejects.toThrow('原始文件在处理期间已改变');
+    await host.dispatch({ type: 'rpc', id: 2, method: 'putPage', args: ['guard', { type: 'note', title: 'Guard', compiled_truth: '尚未发布的新内容', frontmatter: {} }, { sourceId }], scope });
+    writeFileSync(frozen ? snapshot : original, '# Guard\n\n处理中发生变化的内容');
+    await expect(host.dispatch({ type: 'rpc', id: 3, method: 'scope.close', args: [true], scope })).rejects.toThrow(frozen ? '文件任务快照已改变' : '原始文件在处理期间已改变');
     await host.close();
-    expect((await engine.getPage('guard', { sourceId: 'guard-source' }))?.compiled_truth).toBe('原有知识');
-    expect(readFileSync(original, 'utf8')).toContain('处理中发生变化');
+    expect((await engine.getPage('guard', { sourceId }))?.compiled_truth).toBe('原有知识');
+    expect(readFileSync(original, 'utf8')).toContain(frozen ? '隔离原始内容' : '处理中发生变化');
     await queue.cancelJob(job.id);
   }, 60000);
 

@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, statfs, stat, rename, unlink, opendir } from 'node:fs/promises';
+import { mkdir, open, statfs, stat, lstat, rename, unlink, opendir } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { gbrainPath, loadConfig } from '../../core/config.ts';
 import { getAccurateRss } from '../../core/minions/worker.ts';
 import { MAX_FILE_SIZE, MAX_IMAGE_BYTES, isImageFilePath } from '../../core/import-file.ts';
 import {officeFileSizeLimit} from '../../core/document/resource-policy.ts';
 import { isOfficeFilePath } from '../../core/sync.ts';
+import { isMissingSyncPath } from '../../core/sync-file-runtime.ts';
 import { freemem, totalmem } from 'node:os';
 import { memoryPressure } from '../../../shared/memory-budget.ts';
+import type { SyncFileInput } from './types.ts';
 
 export const PRODUCT_QUEUE_CAPACITY=128;
 export const SYNC_QUEUE_CAPACITY=10000;
@@ -108,12 +111,35 @@ export async function streamFileHash(path:string,signal?:AbortSignal):Promise<st
   }finally{await file.close();}
 }
 
-export async function copyFileSnapshot(source:string,destination:string,expectedHash:string,check:()=>Promise<void>){
+export async function readSyncPath(path: string): Promise<Stats | null> {
+  return lstat(path).catch(error => {
+    if (isMissingSyncPath(error)) return null;
+    throw error;
+  });
+}
+
+export function matchesSyncFileStat(file: SyncFileInput, stat: Stats | null): stat is Stats {
+  return stat?.isFile() === true && stat.size === file.originalSize && stat.mtimeMs === file.originalMtime
+    && (file.originalCtime === undefined || stat.ctimeMs === file.originalCtime);
+}
+
+export class SyncSnapshotSourceChanged extends Error {
+  constructor() { super('原始文件在扫描期间已改变，请继续同步'); }
+}
+
+export async function copyFileSnapshot(source:string,destination:string,expectedHash:string,check:()=>Promise<void>,fixedSize?:number){
   await check();
   const temporary=destination+'.part-'+randomUUID();
-  const input=await open(source,'r');
+  const input=await open(source,'r').catch(error=>{
+    if(fixedSize!==undefined&&isMissingSyncPath(error))throw new SyncSnapshotSourceChanged();
+    throw error;
+  });
   let output:Awaited<ReturnType<typeof open>>|undefined;
   try{
+    if(fixedSize!==undefined){
+      const info=await input.stat();
+      if(!info.isFile()||info.size!==fixedSize)throw new SyncSnapshotSourceChanged();
+    }
     for (let attempt = 0; ; attempt++) {
       try { output = await open(temporary, 'wx', 0o600); break; }
       catch (error) {
@@ -123,12 +149,15 @@ export async function copyFileSnapshot(source:string,destination:string,expected
       }
     }
     const hash=createHash('sha256');const buffer=Buffer.allocUnsafe(64*1024);
+    let bytesCopied=0;
     while(true){
       await check();const {bytesRead}=await input.read(buffer,0,buffer.length,null);if(!bytesRead)break;
+      bytesCopied+=bytesRead;
+      if(fixedSize!==undefined&&bytesCopied>fixedSize)throw new SyncSnapshotSourceChanged();
       hash.update(buffer.subarray(0,bytesRead));let offset=0;
       while(offset<bytesRead)offset+=(await output.write(buffer,offset,bytesRead-offset,null)).bytesWritten;
     }
-    if(hash.digest('hex')!==expectedHash)throw new Error('原始文件在扫描期间已改变，请继续同步');
+    if(hash.digest('hex')!==expectedHash)throw new SyncSnapshotSourceChanged();
     await check();await output.close();output=undefined;await rename(temporary,destination);
   }finally{
     await input.close();await output?.close();await unlink(temporary).catch(error=>{if(error.code!=='ENOENT')throw error;});

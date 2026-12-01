@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -10,7 +10,7 @@ import { PostgresEngine } from '../src/core/postgres-engine.ts';
 import { ProductTaskRuntime, PRODUCT_TASK_QUEUE } from '../src/product/tasks/runtime.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { TaskProgressAdapter } from '../src/product/tasks/progress-adapter.ts';
-import { SYNC_FILE_QUEUE } from '../src/product/tasks/sync-file-queue.ts';
+import { SYNC_FILE_QUEUE, SyncFileQueue } from '../src/product/tasks/sync-file-queue.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { DeepOutputReceipt } from '../src/product/tasks/deep-output-receipt';
 import { idleBackground } from './helpers/background-resources';
@@ -153,6 +153,70 @@ test('快速维护后深度整理只处理增量，连续运行不重新排队�
     expect((await engine.getPage('note-0', { sourceId: 'deep-reuse' }))?.compiled_truth).toContain('新增内容');
   } finally { await runtime.close(); }
 }, 600000);
+
+for (const preset of ['quick', 'full'] as const) {
+  test(`${preset} 固定任务提交时的资料版本，排队、复制前和复制后的原件变化留到下一轮`, async () => {
+    const sourceId = `frozen-${preset}`;
+    const dir = join(home, sourceId);
+    mkdirSync(dir);
+    const write = (name: string, content: string) => writeFileSync(join(dir, `${name}.md`), `# ${name}\n\n${content}`);
+    for (const name of ['waiting', 'before-copy', 'after-copy', 'removed', 'stable']) write(name, `原始内容 ${name}`);
+    write('known', '上一轮已经成功导入的资料');
+    await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES($1,$1,$2)', [sourceId, dir]);
+    await engine.putPage('known', { type: 'note', title: 'known', compiled_truth: '上一轮已经成功导入的资料', source_path: 'known.md', frontmatter: {} }, { sourceId });
+    await engine.setConfig('sync.auto_git_commit', 'false');
+    const runtime = new ProductTaskRuntime(engine, { background: idleBackground });
+    const enqueue = SyncFileQueue.prototype.enqueue;
+    const changed = new Set<string>();
+    const hook = spyOn(SyncFileQueue.prototype, 'enqueue').mockImplementation(async function (this: SyncFileQueue, sessionId, token, file) {
+      if (file.options.sourceId !== sourceId || changed.has(file.relativePath)) return enqueue.call(this, sessionId, token, file);
+      changed.add(file.relativePath);
+      if (file.relativePath === 'before-copy.md') {
+        write('before-copy', '快照建立以前已写入的下一轮正文');
+        write('new-during-import', '导入时新增的文件');
+      }
+      if (file.relativePath === 'removed.md') unlinkSync(join(dir, 'removed.md'));
+      const result = await enqueue.call(this, sessionId, token, file);
+      if (file.relativePath === 'after-copy.md' && result.childId) write('after-copy', '快照建立以后已写入的下一轮正文');
+      return result;
+    });
+    const task = { preset, sourceId, maxPages: 1 };
+    try {
+      const submitted = await runtime.submitDream(task);
+      await Bun.sleep(25);
+      write('waiting', '排队时更新的正文');
+      write('new-while-queued', '排队时新增的文件');
+      unlinkSync(join(dir, 'known.md'));
+      await runtime.start();
+      const first = await ended(runtime, submitted.id);
+      expect(first.status, JSON.stringify({ error: first.error, product: first.product })).toBe('completed');
+      expect(first.product?.syncFiles).toMatchObject({ total: 2, completed: 2, failed: 0, remaining: 0 });
+      const progress = first.product?.maintenance ?? first.product?.deep;
+      expect(progress?.stages.find(stage => stage.id === 'sync')?.detail).toContain('4 份变化留到下一轮');
+      if (preset === 'full') {
+        expect((first.result as { phases: Array<{ phase: string; details: unknown }> }).phases.find(phase => phase.phase === 'lint')?.details).toMatchObject({ pages_scanned: 4 });
+      }
+      expect((await engine.getPage('after-copy', { sourceId }))?.compiled_truth).toContain('原始内容 after-copy');
+      expect((await engine.getPage('stable', { sourceId }))?.compiled_truth).toContain('原始内容 stable');
+      expect(await engine.getPage('known', { sourceId })).not.toBeNull();
+      for (const name of ['waiting', 'before-copy', 'removed', 'new-while-queued', 'new-during-import']) {
+        expect(await engine.getPage(name, { sourceId })).toBeNull();
+      }
+      hook.mockRestore();
+      const second = await ended(runtime, (await runtime.submitDream(task)).id);
+      expect(second.status).toBe('completed');
+      expect(second.product?.syncFiles).toMatchObject({ total: 5, completed: 5, failed: 0, remaining: 0 });
+      expect((await engine.getPage('after-copy', { sourceId }))?.compiled_truth).toContain('快照建立以后');
+      expect((await engine.getPage('before-copy', { sourceId }))?.compiled_truth).toContain('快照建立以前');
+      expect((await engine.getPage('waiting', { sourceId }))?.compiled_truth).toContain('排队时更新');
+      for (const name of ['new-while-queued', 'new-during-import']) expect(await engine.getPage(name, { sourceId })).not.toBeNull();
+      expect(await engine.getPage('known', { sourceId })).toBeNull();
+    } finally {
+      hook.mockRestore();
+      await runtime.close();
+    }
+  }, 240000);
+}
 
 test('深度整理的同步摘要与文件明细一致，完成检查不等待后台向量', async () => {
   const repo = join(home, 'deep-file-counts'); mkdirSync(repo);

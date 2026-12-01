@@ -98,7 +98,10 @@ export class TaskEngineHost {
   }
 
   private async validateFile(): Promise<void> {
-    if (this.syncFile) await validateSyncFileSnapshot(this.syncFile);
+    if (this.syncFile) {
+      await validateSyncFileSnapshot(this.syncFile);
+      if (this.syncFile.scanValidated) return;
+    }
     if (!this.currentFile) return;
     const current = await stat(this.currentFile.path);
     if (current.size !== this.currentFile.size || current.mtimeMs !== this.currentFile.mtimeMs) {

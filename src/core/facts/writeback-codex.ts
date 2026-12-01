@@ -90,13 +90,26 @@ function blockText(content: unknown, type: string): string {
     .trim();
 }
 
-export function codexSessionUserTurns(payload: Record<string, unknown>): { sessionId: string; turns: string[]; path: string } | null {
+type UserTurn = { text: string; capturedAt?: string; role: 'event' | 'message' };
+
+export function codexSessionUserTurns(payload: Record<string, unknown>): { sessionId: string; turns: UserTurn[]; path: string } | null {
   if (payload.hook_event_name !== 'SessionEnd') return null;
   const payloadSessionId = typeof payload.session_id === 'string' ? payload.session_id.trim() : '';
   const path = confine(payload.transcript_path) ?? discover(payloadSessionId);
   if (!path) return null;
-  const turns: string[] = [];
+  const turns: UserTurn[] = [];
   let sessionId = payloadSessionId;
+  const append = (text: string, role: UserTurn['role'], capturedAt?: string) => {
+    const previous = turns.at(-1);
+    if (previous?.text === text && previous.role !== role) {
+      const gap = Math.abs(Date.parse(previous.capturedAt ?? '') - Date.parse(capturedAt ?? ''));
+      if (!Number.isFinite(gap) || gap <= 1000) {
+        if (role === 'event') turns[turns.length - 1] = { text, capturedAt: capturedAt ?? previous.capturedAt, role };
+        return;
+      }
+    }
+    turns.push({ text, capturedAt, role });
+  };
   for (const line of readBounded(path).split(/\r?\n/)) {
     if (!line.trim()) continue;
     let row: Record<string, unknown>;
@@ -106,9 +119,10 @@ export function codexSessionUserTurns(payload: Record<string, unknown>): { sessi
       continue;
     }
     const data = row.payload && typeof row.payload === 'object' ? row.payload as Record<string, unknown> : {};
+    const capturedAt = typeof row.timestamp === 'string' ? row.timestamp : undefined;
     if (row.type === 'session_meta' && !sessionId && typeof data.session_id === 'string') sessionId = data.session_id;
     if (row.type === 'event_msg' && data.type === 'user_message' && typeof data.message === 'string' && data.message.trim()) {
-      turns.push(data.message.trim());
+      append(data.message.trim(), 'event', capturedAt);
       continue;
     }
     if (row.type !== 'response_item' || data.type !== 'message' || data.role !== 'user') continue;
@@ -118,8 +132,8 @@ export function codexSessionUserTurns(payload: Record<string, unknown>): { sessi
       : null;
     if (!Array.isArray(kinds) || !kinds.includes('user.text')) continue;
     const text = blockText(data.content, 'input_text');
-    if (text) turns.push(text);
+    if (text) append(text, 'message', capturedAt);
   }
   if (!sessionId || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) sessionId = basename(path, '.jsonl').slice(-128);
-  return sessionId && turns.length ? { sessionId, turns: [...new Set(turns)], path } : null;
+  return sessionId && turns.length ? { sessionId, turns, path } : null;
 }

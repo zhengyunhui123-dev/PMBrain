@@ -1431,6 +1431,7 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
         page: req.query.page as string | undefined,
         limit: req.query.limit as string | undefined,
         includeExpired: req.query.includeExpired as string | undefined,
+        factScope: req.query.factScope as string | undefined,
       }));
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : 'facts_failed' });

@@ -28,6 +28,7 @@ import type { BrainEngine, FactRow } from '../../engine.ts';
 import type { PhaseResult } from '../../cycle.ts';
 import { cosineSimilarity } from '../../facts/classify.ts';
 import { isAborted } from '../../abort-check.ts';
+import { CONSOLIDATABLE_FACT_SQL } from '../../facts/ambient-recall.ts';
 
 export interface ConsolidatePhaseOpts {
   dryRun?: boolean;
@@ -65,12 +66,13 @@ export async function runPhaseConsolidate(
       source_id: string; entity_slug: string; count: number;
     }>(`
       SELECT source_id, entity_slug, COUNT(*)::int AS count
-      FROM facts
+      FROM facts f
       WHERE consolidated_at IS NULL
         AND expired_at IS NULL
         AND visibility = 'world'
         AND (valid_until IS NULL OR valid_until > now())
         AND entity_slug IS NOT NULL
+        AND ${CONSOLIDATABLE_FACT_SQL}
       GROUP BY source_id, entity_slug
       HAVING COUNT(*) >= ${minPerBucket}
     `);
@@ -95,14 +97,9 @@ export async function runPhaseConsolidate(
       try { await opts.yieldDuringPhase(); } catch { /* keepalive errors non-fatal */ }
     }
 
-    const facts = await engine.listFactsByEntity(b.source_id, b.entity_slug, {
-      activeOnly: true,
-      unconsolidatedOnly: true,
-      visibility: ['world'],
-      limit: 100,
+    const unconsolidated = await engine.listFactsByEntity(b.source_id, b.entity_slug, {
+      activeOnly: true, unconsolidatedOnly: true, consolidationEligibleOnly: true, visibility: ['world'], limit: 100,
     });
-    // Re-filter to unconsolidated since listFactsByEntity returns all active.
-    const unconsolidated = facts.filter(f => f.consolidated_at == null && f.visibility === 'world' && !(f.source.startsWith('PMBrain 知识助手 / ') && f.valid_until !== null));
     if (unconsolidated.length < minPerBucket) {
       bucketsSkipped += 1;
       continue;

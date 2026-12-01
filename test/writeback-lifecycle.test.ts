@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildWritebackHookCommand, installWritebackAgent, reconcileWritebackAgents, inspectWritebackAgents, removeWritebackAgent } from '../src/core/bootstrap/writeback-agents.ts';
+import { buildWritebackHookCommand, installWritebackAgent, reconcileWritebackAgents, inspectWritebackAgents, removeWritebackAgent, refreshLegacyWritebackInstructions } from '../src/core/bootstrap/writeback-agents.ts';
 
 test('接入先验证 MCP，关闭只移除自己的内容，并保留其他 Hook', async () => {
   const root=mkdtempSync(join(tmpdir(),'pmbrain-wb-'));
@@ -17,6 +17,15 @@ test('接入先验证 MCP，关闭只移除自己的内容，并保留其他 Hoo
     installWritebackAgent({...opts,mcpConfirmed:true});
     installWritebackAgent({...opts,mcpConfirmed:true});
     expect(inspectWritebackAgents(paths).find(a=>a.agent==='claude')?.hook).toBe('installed');
+    const instructions = join(paths.claudeHome, 'CLAUDE.md');
+    const original = readFileSync(instructions, 'utf8');
+    const old = original.replace(/^3\. For automatic memory.*$/m, '3. For a raw turn carrying several facts, submit the turn text once through extract_facts.');
+    const originalHooks = readFileSync(join(paths.claudeHome, 'settings.json'), 'utf8');
+    expect(old).not.toBe(original);
+    writeFileSync(instructions, old);
+    expect(refreshLegacyWritebackInstructions(opts)).toEqual([]);
+    expect(readFileSync(instructions, 'utf8')).toBe(original);
+    expect(readFileSync(join(paths.claudeHome, 'settings.json'), 'utf8')).toBe(originalHooks);
     reconcileWritebackAgents({...paths,mode:'off',ttl:'3d',visibility:'world'});
     expect(readFileSync(join(paths.claudeHome,'CLAUDE.md'),'utf8')).toBe('用户指令\r\n');
     expect(JSON.parse(readFileSync(join(paths.claudeHome,'settings.json'),'utf8')).hooks.Stop).toEqual([{hooks:[{type:'command',command:'keep-me'}]}]);

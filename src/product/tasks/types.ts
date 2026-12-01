@@ -26,7 +26,7 @@ export interface MaintenanceCheckpoint {
   deepProgress?: import('../../../shared/deep-organize-progress').DeepRoundProgress;
   deepVectorHandoff?: true;
   deepAtomPlans?: Record<string, string[]>;
-  quickSync?: { sourceIds?: string[]; sources: Record<string, { root: string; paths: string[]; checked: number; checkedPaths: string[]; unchanged: number; entries: SyncFileInput[]; complete: boolean }> };
+  quickSync?: { sourceIds?: string[]; sources: Record<string, { root: string; paths: string[]; checked: number; checkedPaths: string[]; unchanged: number; entries: SyncFileInput[]; complete: boolean; nextRoundPaths?: string[] }> };
   retiredCapture?: Record<string, { phases: PhaseResult[]; report?: Record<string, unknown> }>;
   captureWindows?:Record<string,PhaseResult>;
   embeddingWindows?:Record<string,PhaseResult>;
@@ -53,7 +53,7 @@ export interface ImportTaskInput {
 }
 
 export interface DreamTaskInput {
-  refreshPendingSync?: boolean;
+  syncCutoffAt?: number;
   incrementalIngest?: boolean;
   slugs?: string[];
   checkpoint?: MaintenanceCheckpoint;

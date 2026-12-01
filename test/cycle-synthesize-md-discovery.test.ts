@@ -50,6 +50,20 @@ describe('C8: #708 .md transcript discovery', () => {
     expect(out).toHaveLength(2);
   });
 
+  test('维护期间新增和改写的会话文件到下一轮才进入综合', async () => {
+    writeTranscript('stable.md', '本轮已有的会话内容');
+    writeTranscript('edited.txt', '提交前的会话正文');
+    const syncCutoffAt = Date.now();
+    await Bun.sleep(25);
+    writeTranscript('edited.txt', '修改后的会话正文');
+    writeTranscript('new.md', '处理中新增的会话');
+    const current = discoverTranscripts({ corpusDir: tmpDir, minChars: 1, syncCutoffAt });
+    expect(current.map(file => file.basename)).toEqual(['stable']);
+    const next = discoverTranscripts({ corpusDir: tmpDir, minChars: 1, syncCutoffAt: Date.now() });
+    expect(next.map(file => file.basename)).toEqual(['edited', 'new', 'stable']);
+    expect(next[0].content).toBe('修改后的会话正文');
+  });
+
   test('discovers Codex JSONL sessions as readable user/assistant transcript text', () => {
     const file = join(tmpDir, 'rollout-2026-06-06T14-45-57-example.jsonl');
     const rows = [

@@ -331,6 +331,7 @@ export class ProductTaskRuntime {
   }
 
   async submitDream(input: DreamTaskInput, trigger: 'manual' | 'scheduled' = 'manual'): Promise<ConsoleRun> {
+    const syncCutoffAt = Date.now();
     const unbounded = isUnboundedDeepOrganize(input);
     if (!unbounded && input.timeoutMs !== undefined && parseTaskTimeout(input.timeoutMs) === null) throw new Error('任务超时必须是有效的正整数毫秒数');
     if (unbounded) {
@@ -350,6 +351,7 @@ export class ProductTaskRuntime {
       if (input.phase && input.phase !== 'all') assertPhasesAllowGenerative([input.phase]);
       else assertDreamPresetAllowGenerative(input.preset ?? 'full');
     }
+    if (!input.dryRun && (input.preset === 'quick' || isStagedDeepOrganize(input))) input.syncCutoffAt = syncCutoffAt;
     if (input.preset === 'quick' && !input.dryRun) {
       const sourceId = input.sourceId ? await resolveSourceId(this.engine, input.sourceId) : undefined;
       return this.engine.transaction(async tx => {
@@ -912,7 +914,6 @@ export class ProductTaskRuntime {
       const deep = isStagedDeepOrganize(task.input);
       const stoppedAt = record!.finished_at ?? record!.updated_at;
       const resumeFiles = !deep || !checkpoint?.deepProgress || !deepStageClosed(checkpoint.deepProgress, 'sync');
-      if(task.input.preset==='quick'&&checkpoint?.quickSync)task.input.refreshPendingSync=true;
       const unboundedResume = isUnboundedDeepOrganize(task.input);
       if (unboundedResume) { delete task.input.timeoutMs; record!.data.unboundedRuntime = true; delete record!.data.sleepPaused; }
       delete record!.data.resourceStopReason;
@@ -1022,6 +1023,10 @@ export class ProductTaskRuntime {
     const record = await this.queue.getJob(context.id);
     if (!record?.lock_token) throw new Error('任务执行租约无效');
     const structuredTask = record.data.task as ProductTask;
+    if (structuredTask.type === 'dream' && !structuredTask.input.dryRun &&
+      (structuredTask.input.preset === 'quick' || isStagedDeepOrganize(structuredTask.input))) {
+      structuredTask.input.syncCutoffAt ??= record.created_at.getTime();
+    }
     if (structuredTask.type === 'import' && !structuredTask.input.ocrOnly && structuredTask.input.noEmbed !== true) {
       if (record.data.importVectorsPending !== true) {
         const owned = await this.engine.executeRaw(`UPDATE minion_jobs SET data=jsonb_set(data,'{importVectorsPending}','true'::jsonb)
@@ -1338,7 +1343,7 @@ export class ProductTaskRuntime {
             const quick=structuredTask.type==='dream'&&structuredTask.input.preset==='quick';
             const inlineSync=quick||file.quickMaintenance===true;
             const quickBatch=quick&&file.quickMaintenance===true&&file.scanValidated===true;
-            let result:import('../../core/import-file.ts').ImportResult & {deferred?:boolean;capacityReached?:boolean;childId?:number};
+            let result:import('../../core/import-file.ts').ImportResult & {deferred?:boolean;capacityReached?:boolean;childId?:number;nextRound?:boolean};
             for(;;){
               try{
                 result=await this.fileQueue.enqueue(context.id,record.lock_token!,file);
@@ -1358,7 +1363,7 @@ export class ProductTaskRuntime {
                 throw error;
               }
             }
-            if (!result.deferred && ['imported', 'skipped'].includes(result.status)) {
+            if (!result.deferred && !result.nextRound && ['imported', 'skipped'].includes(result.status)) {
               const sourceId=file.options.sourceId??'default';
               if(structuredTask.type==='dream'&&structuredTask.input.preset==='quick'){
                 if(file.sourceRoot){
@@ -1393,13 +1398,6 @@ export class ProductTaskRuntime {
           if(message.method==='task.maintenanceFileCounts'){
             if(structuredTask.type!=='dream'||!usesSyncFileQueue(structuredTask.input))throw new Error('无效的文件统计');
             return this.fileQueue.counts(context.id);
-          }
-          if(message.method==='task.quickCompletedFiles'){
-            if(structuredTask.type!=='dream'||structuredTask.input.preset!=='quick')throw new Error('无效的增量续跑校验');
-            return this.engine.executeRaw<{sourceId:string;path:string;hash:string}>(`SELECT COALESCE(data->'task'->'input'->'options'->>'sourceId','default') AS "sourceId",
-              data->'task'->'input'->>'path' AS path,data->'task'->'input'->>'relativePath' AS "relativePath",data->'task'->'input'->>'hash' AS hash
-              FROM minion_jobs WHERE queue=$1 AND parent_job_id=$2 AND status='completed' AND result->>'status' IN ('imported','skipped')
-                AND data->>'superseded' IS DISTINCT FROM 'true'`,[SYNC_FILE_QUEUE,context.id]);
           }
           if (message.method === 'task.deepSyncChanged') {
             if (structuredTask.type !== 'dream' || !isStagedDeepOrganize(structuredTask.input)) throw new Error('无效的深度整理文件回执查询');
@@ -1459,7 +1457,6 @@ export class ProductTaskRuntime {
           }
           if (message.method === 'task.maintenanceCheckpoint') {
             setMaintenanceCheckpoint(structuredTask, message.args[0] as MaintenanceCheckpoint);
-            if(message.args[1]===true&&structuredTask.type==='dream')structuredTask.input.refreshPendingSync=false;
             const rows = await this.engine.executeRaw(`UPDATE minion_jobs SET data = data || ($3::jsonb - 'relations' - 'gitFiles' - 'gitResults' - 'taskBudget'), updated_at = now() WHERE id = $1 AND status = 'active' AND lock_token = $2 RETURNING id`, [context.id, record.lock_token, record.data]);
             if (!rows.length) throw new Error('维护任务已停止或租约失效');
             return null;

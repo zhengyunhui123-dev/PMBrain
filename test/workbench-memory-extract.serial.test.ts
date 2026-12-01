@@ -31,6 +31,21 @@ test('真实提炼路径区分临时和已发生事件，遗漏分类报错而�
   content=JSON.stringify({facts:[{fact:'今天在北京',kind:'fact'}]});let failure:unknown;try{await extractFactsFromTurn(input);}catch(error){failure=error;}expect(String(failure)).toContain('transient classification');
 });
 
+test('外部回合在本地午夜后按本地日期解释今天', async () => {
+  const captured = new Date(2026, 11, 2, 0, 30);
+  let prompt = '';
+  __setChatTransportForTests(async opts => {
+    prompt = String(opts.messages.at(-1)?.content);
+    const text = '{"facts":[]}';
+    return { text, model: 'fixture', providerId: 'fixture', blocks: [{ type: 'text', text }],
+      usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_creation_tokens: 0 }, stopReason: 'end' };
+  });
+  await extractFactsFromTurn({ source: 'audit', turnText: '今天下午要开演示会', validFrom: captured,
+    transientTtl: '3d', ambient: { mode: 'all' }, throwOnError: true });
+  expect(prompt).toContain('用户回合当地时间');
+  expect(prompt).toMatch(/2026\/12\/2\s+00:30:00/);
+});
+
 test('原生记忆失败不切换备用模型，旧调用的备用链继续生效',async()=>{
   configureGateway({env:{},chat_model:'custom-openai:primary',chat_fallback_chain:['custom-openai:backup']});const calls:string[]=[];
   __setChatTransportForTests(async opts=>{calls.push(opts.model!);if(opts.model==='custom-openai:primary')throw new Error('fetch failed: ECONNRESET');return {text:'backup',model:opts.model!,providerId:'custom-openai',blocks:[{type:'text',text:'backup'}],usage:{input_tokens:1,output_tokens:1,cache_read_tokens:0,cache_creation_tokens:0},stopReason:'end'} as ChatResult;});

@@ -27,9 +27,9 @@ import { stat } from 'node:fs/promises';
 import { setImmediate as yieldExecution, setTimeout as waitForBatch } from 'node:timers/promises';
 import type { VectorizationSchedule } from '../../../shared/background-vectorization';
 import {DocumentRuntime,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
-import { streamFileHash, assertImportFileSize, isOversizedImportError, resourceProtectionAbortsTask } from './resource-guard.ts';
+import { streamFileHash, assertImportFileSize, isOversizedImportError, resourceProtectionAbortsTask, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
 import { relative, isAbsolute, join } from 'node:path';
-import { SyncFilesDeferred, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
+import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
 import {EntityCaptureWindowDeferred} from '../../core/pmbrain-adapters/entity-capture-window.ts';
 import {mergeCaptureWindow} from './capture-window.ts';
 import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizationDeferred,type MaintenanceVectorizationState} from './maintenance-vectorization.ts';
@@ -154,7 +154,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   const syncPlan = ((input.preset==='quick' || stagedFull) && !input.dryRun) ? new QuickSyncPlan(checkpoint,()=>rpc('task.maintenanceCheckpoint',[checkpoint]),scan=>{
     if (input.preset==='quick') { round.scan=scan; notifyRound(); }
     if (deepRound) { deepRound.scan=scan; if (deepRound.stage==='sync') deepRound.current={...deepRound.current,result:`已扫描 ${scan.scanned}，未变化 ${scan.unchanged}`}; notifyDeep(); }
-  },ownerJobId) : undefined;
+  },ownerJobId,input.syncCutoffAt) : undefined;
   const quickPlan = input.preset==='quick' ? syncPlan : undefined;
   let pauseForDocumentOcr = true;
   const legacyQuickSources = input.preset === 'quick' ? [...new Set([...Object.keys(checkpoint.phases), ...Object.keys(checkpoint.reports)])].filter(sourceId => {
@@ -214,12 +214,15 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       return paths;
     } : undefined,
     importFiles: syncPlan ? ()=>syncPlan.imports() : undefined,
+    plannedFile: syncPlan ? path => syncPlan.plannedFile(path) : undefined,
+    canReconcileMissing: syncPlan ? (root, path) => syncPlan.canReconcileMissing(root, path) : undefined,
     workingTree: input.preset === 'quick' || stagedFull || (await engine.getConfig('sync.include_working_tree')) === 'true',
     importFile: async (path, relativePath, options) => {
       if(syncPlan&&!syncPlan.preparing){
         const file=syncPlan.file(path);
         if(!file)throw new Error('资料不属于本轮固定清单');
-        const result=await rpc('task.syncFile',[file]) as import('../../core/import-file.ts').ImportResult & {deferred?:boolean};
+        const result=await rpc('task.syncFile',[{...file,scanValidated:true}]) as import('../../core/import-file.ts').ImportResult & {deferred?:boolean;nextRound?:boolean};
+        if(result.nextRound)await syncPlan.defer(path);
         if(result.deferred)pendingFiles=true;
         return result;
       }
@@ -231,7 +234,14 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       const sourceRoot = roots.get(sourceId)!;
       const local = sourceRoot ? relative(sourceRoot, path) : '..';
       const originalPath = local.startsWith('..') || isAbsolute(local) ? undefined : path;
-      const snapshot = await stat(path);
+      const snapshot = syncPlan?.preparing ? await readSyncPath(path) : await stat(path);
+      const nextRound = async () => {
+        await syncPlan!.defer(path);
+        scanned++;
+        return { slug: '', status: 'skipped' as const, chunks: 0, nextRound: true };
+      };
+      if (syncPlan?.preparing && (!snapshot?.isFile() || syncPlan.isAfterCutoff(snapshot))) return nextRound();
+      if (!snapshot) throw new Error('原始资料不存在');
       let oversized=false;
       try{assertImportFileSize(relativePath,snapshot.size);}catch{oversized=true;}
       send({type:'progress',syncScan:{scanned,unchanged,path:relativePath,bytes:snapshot.size,updatedAt:new Date().toISOString(),active:true}});
@@ -257,7 +267,11 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         const statDecision=classifyQuickScanStat(stored,snapshot.size,snapshot.mtimeMs,fingerprint,compatible,snapshot.ctimeMs);
         if(statDecision==='unchanged')return remember({...base,hash:stored!.hash},true);
         if(statDecision==='same-bytes')return remember({...base,hash:stored!.hash},false);
-        const hash=await streamFileHash(path,abort.signal);
+        const hash=await streamFileHash(path,abort.signal).catch(error=>{
+          if(isMissingSyncPath(error))return null;
+          throw error;
+        });
+        if(hash===null||!matchesSyncFileStat(base,await readSyncPath(path)))return nextRound();
         const hashed=classifyQuickScanHash(stored,hash,fingerprint,compatible,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
         if(hashed.unchanged&&!stored?.repairRequired){
           if(hashed.refresh)syncPlan!.noteRefresh(sourceRoot,relativePath,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
@@ -378,6 +392,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   if (sourceId && (await fetchSource(engine, sourceId))?.archived) throw new Error(`Source ${sourceId} is archived`);
   const quickBrainDir = async (id?: string) => (id ? (await fetchSource(engine, id))?.local_path : null) ?? await resolveBrainDir(engine, null, id);
   const common = {
+    syncCutoffAt: syncPlan ? input.syncCutoffAt : undefined,
     afterSync: input.preset === 'quick' && !input.dryRun ? (sourceId: string, root: string, result: import('../../commands/sync.ts').SyncResult) => rpc('task.gitCommit', [sourceId, root, result]) : undefined,
     dryRun: input.dryRun, sourceId,
     captureEntitySlugs:input.slugs,
@@ -423,22 +438,6 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   if(quickPlan){
     notifyRound();
     const startedAt=new Date();
-    if(input.refreshPendingSync){
-      const completed=await rpc('task.quickCompletedFiles',[]) as Array<{sourceId:string;relativePath:string;hash:string}>;
-      const saved=new Set(completed.map(file=>JSON.stringify([file.sourceId,file.relativePath,file.hash])));
-      for(const [sourceId,plan] of Object.entries(quickPlan.sources))for(const file of plan.entries){
-        if(saved.has(JSON.stringify([sourceId,file.relativePath,file.hash])))continue;
-        delete checkpoint.reports[sourceId];
-        checkpoint.phases[sourceId]=[];
-        abort.signal.throwIfAborted();
-        const info=await stat(file.path);
-        file.originalSize=info.size;file.originalMtime=info.mtimeMs;file.originalCtime=info.ctimeMs;
-        let oversized=false;try{assertImportFileSize(file.relativePath,info.size);}catch{oversized=true;}
-        file.hash=oversized?`oversize:${info.size}:${info.mtimeMs}`:await streamFileHash(file.path,abort.signal);
-        file.scanValidated=false;
-      }
-      input.refreshPendingSync=false;await rpc('task.maintenanceCheckpoint',[checkpoint,true]);
-    }
     const available=(await loadAllSources(engine)).filter(source=>parseSourceConfig(source.config).syncEnabled!==false);
     const ids=checkpoint.quickSync!.sourceIds??(input.allSources?available.map(source=>source.id):[sourceId??'default']);
     checkpoint.quickSync!.sourceIds=ids;
@@ -497,7 +496,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         const extracted=report.phases.find(phase=>phase.phase==='extract');
         if(group.id==='relations'&&extracted&&!previous.has('extract'))extracted.duration_ms=Date.now()-before;
         reports.set(source.id,report);
-        completed+=group.id==='sync'?(quickPlan.current?.entries.length??0):group.id==='relations'&&Array.isArray(extracted?.details.relationCompletedSlugs)?extracted.details.relationCompletedSlugs.length:scopeSlugs(source.id).length;
+        completed+=group.id==='sync'?(quickPlan.imports()?.length??0):group.id==='relations'&&Array.isArray(extracted?.details.relationCompletedSlugs)?extracted.details.relationCompletedSlugs.length:scopeSlugs(source.id).length;
         round.current={completed,total:round.current!.total};
         if(group.id==='relations')round.entities=await rpc('task.quickEntityStats',[scopes()]) as MaintenanceRoundProgress['entities'];
         notifyRound();
@@ -508,7 +507,9 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       const result:MaintenanceStageResult={id:group.id,status:partial?'partial':phases.every(phase=>phase.status==='skipped')?'skipped':'completed',completed,total:round.current!.total,durationMs:phases.reduce((sum,phase)=>sum+phase.duration_ms,0)};
       if(group.id==='sync'){
         const counts=await rpc('task.maintenanceFileCounts',[]) as {completed:number;failed:number;remaining:number};
-        Object.assign(result,{added:number('added'),modified:number('modified'),failed:counts.failed,completed:counts.completed});
+        round.scan=quickPlan.scan(true);
+        Object.assign(result,{total:round.scan.incremental??0,added:number('added'),modified:number('modified'),failed:counts.failed,completed:counts.completed,
+          ...(round.scan.nextRound?{detail:`${round.scan.nextRound} 份变化留到下一轮`}:{})});
         if(counts.failed||counts.remaining)result.status='partial';
       }
       if(group.id==='relations')Object.assign(result,{links:round.entities.links,entities:round.entities.total,
@@ -525,6 +526,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       checkpoint.reports[source.id]={...report};
     }
     round.stage='done';round.current=undefined;notifyRound();await rpc('task.maintenanceCheckpoint',[checkpoint]);
+    await quickPlan.discardLog();
     const entries=[...reports].map(([sourceId,report])=>({sourceId,report}));
     const combined=combineQuickMaintenanceReports(entries,startedAt);
     const vectors=entries.flatMap(({report})=>{const receipt=(report as typeof report&{quickVector?:unknown}).quickVector;return receipt?[receipt]:[];});
@@ -1021,12 +1023,14 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     if (!source || source.archived || source.local_path !== input.sourceRoot) throw new Error('Source 路径已改变或已归档，请重新扫描');
     const { SyncFileQueue } = await import('./sync-file-queue.ts');
     await new SyncFileQueue(engine).validate(input);
-    const snapshot = await stat(input.originalPath ?? input.path);
+    const checkedPath = input.scanValidated ? input.path : input.originalPath ?? input.path;
+    const snapshot = await stat(checkedPath);
     importFile = input.relativePath;
     send({type:'progress',event:{phase:'import.process',file:importFile}});
-    await rpc('task.inputFile', [{ path: input.originalPath ?? input.path, size: snapshot.size, mtimeMs: snapshot.mtimeMs }]);
+    await rpc('task.inputFile', [{ path: checkedPath, size: snapshot.size, mtimeMs: snapshot.mtimeMs }]);
     try {
-      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath:input.originalPath??null},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+      const ocrOriginalPath = input.scanValidated && input.options.documentOcr ? null : input.originalPath ?? null;
+      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
       abort.signal.throwIfAborted();
       const page = imported.slug ? await engine.getPage(imported.slug, { sourceId: input.options.sourceId }) : null;
       const manifest=page?await readDocumentChunkManifest(engine,page.id):undefined;

@@ -86,6 +86,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     q: initialGraphTarget.current?.slug ?? '',
     page: 1,
     pageSize: 10,
+    factScope: 'useful',
   });
   const [gotoPage, setGotoPage] = useState('1');
   const listRequestId = useRef(0);
@@ -128,6 +129,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     if (filters.q.trim()) qs.set('q', filters.q.trim());
     setPageError('');
     if (filters.view === 'facts') {
+      if (product) qs.set('factScope', filters.factScope);
       const data = await api.brainFacts(`?${qs.toString()}`);
       if (requestId !== listRequestId.current) return;
       setFactRows(data.rows);
@@ -141,7 +143,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     setRows(data.rows);
     setFactRows([]);
     setMeta({ total: data.total, page: data.page, pages: data.pages, limit: data.limit ?? filters.pageSize });
-  }, [filters]);
+  }, [filters, product]);
 
   useEffect(() => {
     const imports = tasks.rows.filter(run => run.kind === 'import_path');
@@ -377,7 +379,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
         {filters.view === 'trash' && <p className="trash-retention-note">移出的内容保留 3 天，之后自动清空。打开详情可以撤销删除。</p>}
         {filters.view === 'materials' && <p className="trash-retention-note">{product ? '导入、同步和直接记录的资料，保留原来的出处。' : '导入、同步和直接记录的资料。实体识别、快速维护或深度整理生成的知识归入「结构化知识」；无法确认加工来源的旧内容暂留在这里。'}</p>}
         {filters.view === 'structured' && <p className="trash-retention-note">{product ? '从资料中整理出的人物、组织机构、项目、概念和笔记。' : '实体识别、快速维护或深度整理生成的人物、组织机构、项目、概念和整理笔记，按已保存的加工来源分类。'}</p>}
-        {filters.view === 'facts' && <p className="trash-retention-note">{product ? '对话和整理过程中记下的独立事实，可查看具体内容与出处。' : '事实来自 facts 热记忆表，不是 Markdown 页面。由 remember / extract_facts / Dream 写入，可被 recall 读回。'}</p>}
+        {filters.view === 'facts' && <p className="trash-retention-note">{product ? '可查看事实和出处。常用事实收起低价值的旧自动记录，切换筛选可查看全部记录。' : '事实来自 facts 热记忆表，不是 Markdown 页面。由 remember / extract_facts / Dream 写入，可被 recall 读回。'}</p>}
         <div className="filter-bar">
           {product ? <label className="library-search"><Search size={16} aria-hidden="true" /><input aria-label="搜索知识" value={filters.q} onChange={e => setFilters(f => ({ ...f, q: e.target.value, page: 1 }))} placeholder={isFactsView ? '搜索事实、实体或来源' : '搜索标题或关键词'} /></label> : <input aria-label="搜索知识" value={filters.q} onChange={e => setFilters(f => ({ ...f, q: e.target.value, page: 1 }))} placeholder={isFactsView ? '搜索事实、实体或来源' : '搜索 slug 或标题'} />}
           <select aria-label="数据源筛选" value={filters.source} onChange={e => setFilters(f => ({ ...f, source: e.target.value, page: 1 }))}>
@@ -392,6 +394,11 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
               </option>
             ))}
           </select>
+          {product && isFactsView && <select aria-label="事实范围" value={filters.factScope} onChange={event => setFilters(f => ({ ...f, factScope: event.target.value, page: 1 }))}>
+            <option value="useful">常用事实</option>
+            <option value="active">全部有效事实</option>
+            <option value="history">全部记录（含历史）</option>
+          </select>}
           <select aria-label="向量化筛选" value={filters.embedded} onChange={e => setFilters(f => ({ ...f, embedded: e.target.value, page: 1 }))}>
             <option value="all">向量化不限</option>
             <option value="yes">已向量化</option>
@@ -454,7 +461,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                   <td>
                     <span className="library-data-line">{product && <span className="library-icon"><Tags size={17} /></span>}<span><b>{row.fact}</b>
                     <span className="pm-muted mono">#{row.id} · {product && row.entity_slug ? `${row.entity_slug} · ` : ''}{row.source}</span>
-                    {factTtlHint(row.valid_until) ? <span className="pm-muted">{factTtlHint(row.valid_until)}</span> : null}
+                    {row.expired_at ? <span className="pm-muted">已失效</span> : factTtlHint(row.valid_until) ? <span className="pm-muted">{factTtlHint(row.valid_until)}</span> : null}
                     </span></span>
                   </td>
                   <td>{product && overview?.sources.some(source => source.id === row.source_id) ? sourceLabel(overview.sources.find(source => source.id === row.source_id)) : row.source_id}</td>

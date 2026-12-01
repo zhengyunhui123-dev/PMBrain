@@ -691,7 +691,7 @@
       "path": "src/core/facts/extract.ts",
       "upstream_path": "src/core/facts/extract.ts",
       "mode": "adapted",
-      "sha256": "858a640cd5ab46c91acdb81ce708b163c0b0962f74a38eba5f7383820337bd28",
+      "sha256": "149faca2001e9e06056172c38bee636476dee764a85bb35e97bb2e1c71f0cd28",
       "upstream_sha256": "1e9a5aec6a3f4c7ad159687d4d6f934519c29687a71ef757272971909da17978"
     },
     {
@@ -705,7 +705,7 @@
       "path": "src/core/facts/write-single.ts",
       "upstream_path": "src/core/facts/write-single.ts",
       "mode": "adapted",
-      "sha256": "faafb431262fe7f3a9916e5764d580d2667b82c09819223bf9aeebac55affabd",
+      "sha256": "eb7972ae1ae5d7d256ffebb810d5026176fe9b6f7f8d20f7443256e6c51f494e",
       "upstream_sha256": "1ed9011cecaab1354fe8e0968374f7b02dba9040b5741bccf9c499c2437791dc"
     },
     {
@@ -719,7 +719,7 @@
       "path": "src/core/cycle/phases/consolidate.ts",
       "upstream_path": "src/core/cycle/phases/consolidate.ts",
       "mode": "adapted",
-      "sha256": "54d8baef1c6c7bb1e410b771d297d814a84923ad5ae766beaff8c21e8ea87b89",
+      "sha256": "bceefa02a9144e41b6cc48f04ee3afa780910a09bf4452609d0741d1310e72ed",
       "upstream_sha256": "7f843fc1a1602da61a68c273ff6347d0a1e50095aced95af64a1c63af6766d5b"
     },
     {
@@ -747,7 +747,7 @@
       "path": "src/core/cycle/synthesize.ts",
       "upstream_path": "src/core/cycle/synthesize.ts",
       "mode": "adapted",
-      "sha256": "9ebd80fba5dcfbfc7e85365a8501c747a1b8ba4df73bb5a10e0fc40de10ab220",
+      "sha256": "ec24b7976180e9bf43fa7e1df59ec476b8d7e465eefd32fbfb16b12ec2b89a53",
       "upstream_sha256": "6ec1e0b7e59714e5f2fe078b1956b20218486c89fdccf9982e8b129ba2c03fda"
     },
     {
@@ -761,7 +761,7 @@
       "path": "src/core/cycle/transcript-discovery.ts",
       "upstream_path": "src/core/cycle/transcript-discovery.ts",
       "mode": "adapted",
-      "sha256": "eb3692b74c928fd400fd5b271b1263841cf0e04be8597d8a0fe648bd0272c744",
+      "sha256": "81ae7c4010bfb495931b7c5ca59013c896877ca473d0658c10d8f191a7033883",
       "upstream_sha256": "debfbe0ef26ab625c5671e0145083361e436867bc236cb7784f70bb13c206f11"
     },
     {

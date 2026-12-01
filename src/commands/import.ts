@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, isAbsolute } from 'path';
 import { cpus, totalmem } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
-import type { SyncFileRuntime, SyncFileOptions } from '../core/sync-file-runtime.ts';
+import { isMissingSyncPath, type SyncFileRuntime, type SyncFileOptions } from '../core/sync-file-runtime.ts';
 import { importOfficeFile, isOfficeFilePath } from '../core/office-import.ts';
 import type {DocumentRuntime} from '../core/document/resource-policy.ts';
 import { importSessionExport, isSessionExportPath } from '../core/conversation-parser/session-import.ts';
@@ -424,6 +424,12 @@ export async function runStructuredImport(
               activePack: importActivePack,
             })
         : await importFile(eng, filePath, relativePath, { noEmbed, sourceId, activePack: importActivePack });
+      if ('nextRound' in result && result.nextRound) {
+        skipped++;
+        processed++;
+        tickProgress();
+        return;
+      }
       if (opts.strictPaths && opts.excludePathPattern && isMarkdownFilePath(relativePath)
         && result.status === 'skipped' && !result.error && result.slug !== slugifyPath(relativePath)) {
         const [duplicate] = await eng.executeRaw<{ slug: string; source_path: string | null }>(
@@ -506,6 +512,7 @@ export async function runStructuredImport(
       }
     } catch (e: unknown) {
       opts.runtime?.signal.throwIfAborted();
+      if (opts.fileRuntime?.collectOnly) throw e;
       if (eng.kind === 'pglite' && isGinCorruptionError(e)) {
         if (ginRepaired) {
           throw e instanceof GinIndexUnusableError
@@ -752,6 +759,7 @@ interface CollectOpts {
   includeImages?: boolean;
   includeSessions?: boolean;
   strict?: boolean;
+  ignoreMissingEntries?: boolean;
   excludePathPattern?: string;
 }
 
@@ -825,6 +833,7 @@ export function collectSyncableFiles(dir: string, opts: CollectOpts = {}): strin
     try {
       entries = readdirSync(d);
     } catch (error) {
+      if (depth > 0 && opts.ignoreMissingEntries && isMissingSyncPath(error)) return;
       if (opts.strict) throw error;
       return;
     }
@@ -841,6 +850,7 @@ export function collectSyncableFiles(dir: string, opts: CollectOpts = {}): strin
       try {
         stat = lstatSync(full);
       } catch (error) {
+        if (opts.ignoreMissingEntries && isMissingSyncPath(error)) continue;
         if (opts.strict) throw error;
         console.warn(`[pmbrain import] Skipping unreadable path: ${full}`);
         continue;

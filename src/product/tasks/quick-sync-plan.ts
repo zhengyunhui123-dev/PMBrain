@@ -1,29 +1,34 @@
 import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import type { Stats } from 'node:fs';
+import { dirname, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
+import { isAfterSyncCutoff } from '../../core/sync-file-runtime.ts';
 import type { SyncFileInput, MaintenanceCheckpoint } from './types';
 import type { MaintenanceRoundProgress } from '../../../shared/maintenance-progress';
 import { quickScanLogPath } from './checkpoint.ts';
 import { loadQuickScanFingerprints, quickScanManifestKey, refreshedManifest, saveQuickScanFingerprints } from './quick-scan-index.ts';
 import type { SyncFileManifest } from './sync-file-queue.ts';
+import { matchesSyncFileStat, readSyncPath } from './resource-guard.ts';
 
 const LOG_BATCH = 32;
 
 type ScanLogLine =
   | { type: 'plan'; sourceId: string; root: string; paths: string[] }
-  | { type: 'file'; sourceId: string; unchanged: boolean; file: SyncFileInput };
+  | { type: 'file'; sourceId: string; unchanged: boolean; file: SyncFileInput }
+  | { type: 'nextRound'; sourceId: string; path: string };
 
 export class QuickSyncPlan {
   preparing = true;
   sourceId = 'default';
   private checked = new Map<string, Set<string>>();
+  private deferred = new Map<string, Set<string>>();
   private files = new Map<string, Map<string, SyncFileInput>>();
   private fingerprints = new Map<string, Map<string, SyncFileManifest>>();
   private refreshes = new Map<string, Map<string, string>>();
   private logBuffer: string[] = [];
   private logLines: ScanLogLine[] | null = null;
   private restored = new Set<string>();
-  constructor(private checkpoint: MaintenanceCheckpoint, private save: () => Promise<unknown>, readonly notify: (scan: MaintenanceRoundProgress['scan']) => void, private jobId: number | null = null) {
+  constructor(private checkpoint: MaintenanceCheckpoint, private save: () => Promise<unknown>, readonly notify: (scan: MaintenanceRoundProgress['scan']) => void, private jobId: number | null = null, private cutoffAt = Date.now()) {
     checkpoint.quickSync ??= { sources: {} };
   }
   get sources() { return this.checkpoint.quickSync!.sources; }
@@ -31,6 +36,25 @@ export class QuickSyncPlan {
   file(path: string) {
     if (!this.files.has(this.sourceId)) this.files.set(this.sourceId, new Map(this.current.entries.map(file => [file.path, file])));
     return this.files.get(this.sourceId)!.get(path);
+  }
+  isAfterCutoff(info: Stats): boolean {
+    return isAfterSyncCutoff(info, this.cutoffAt);
+  }
+  async plannedFile(path: string) {
+    const file = this.file(path);
+    if (!file || this.nextRoundPaths(this.sourceId).has(path) || !/^[a-f0-9]{64}$/.test(file.hash)) return null;
+    const info = await readSyncPath(path);
+    return matchesSyncFileStat(file, info) ? { hash: file.hash, size: info.size } : null;
+  }
+  async canReconcileMissing(root: string, path: string): Promise<boolean> {
+    const base = resolve(root);
+    const file = resolve(base, path);
+    if (file === base || !file.startsWith(base.endsWith(sep) ? base : base + sep) || await readSyncPath(file)) return false;
+    for (let parent = dirname(file); ; parent = dirname(parent)) {
+      const info = await readSyncPath(parent);
+      if (info) return info.isDirectory() && !this.isAfterCutoff(info);
+      if (parent === base) return false;
+    }
   }
   stored(sourceRoot: string, relativePath: string) {
     return this.fingerprints.get(this.sourceId)?.get(quickScanManifestKey(this.sourceId, sourceRoot, relativePath));
@@ -56,23 +80,22 @@ export class QuickSyncPlan {
     bucket.clear();
   }
   async restore(sourceId = this.sourceId) {
-    if (this.sources[sourceId] || this.restored.has(sourceId)) return;
+    if (this.restored.has(sourceId)) return;
     this.restored.add(sourceId);
     const lines = (await this.readLog()).filter(line => line.sourceId === sourceId);
     const planLine = [...lines].reverse().find(line => line.type === 'plan');
-    if (!planLine || planLine.type !== 'plan') return;
-    const plan = { root: planLine.root, paths: planLine.paths, checked: 0, checkedPaths: [] as string[], unchanged: 0, entries: [] as SyncFileInput[], complete: false };
-    const seen = new Set<string>();
-    for (const line of lines) {
-      if (line.type !== 'file' || seen.has(line.file.path)) continue;
-      seen.add(line.file.path);
-      plan.checkedPaths.push(line.file.path);
-      plan.checked++;
-      if (line.unchanged) plan.unchanged++;
-      else plan.entries.push(line.file);
+    if (!this.sources[sourceId] && planLine?.type === 'plan') {
+      this.sources[sourceId] = { root: planLine.root, paths: planLine.paths, checked: 0, checkedPaths: [], unchanged: 0, entries: [], complete: false };
     }
-    this.sources[sourceId] = plan;
-    this.checked.set(sourceId, seen);
+    const plan = this.sources[sourceId];
+    if (!plan) return;
+    for (const line of lines) {
+      if (line.type === 'nextRound') this.markDeferred(sourceId, line.path);
+      if (line.type === 'file' && this.markChecked(sourceId, line.file.path)) {
+        if (line.unchanged) plan.unchanged++;
+        else plan.entries.push(line.file);
+      }
+    }
   }
   async list(root: string, discover: () => string[]) {
     await this.restore();
@@ -87,24 +110,32 @@ export class QuickSyncPlan {
   }
   imports() {
     if (!this.current) return undefined;
-    if (!this.preparing) return this.current.entries.map(file => file.path);
-    const checked = this.checked.get(this.sourceId) ?? new Set(this.current.checkedPaths);
-    this.checked.set(this.sourceId, checked);
+    if (!this.preparing) {
+      const deferred = this.nextRoundPaths(this.sourceId);
+      return this.current.entries.map(file => file.path).filter(path => !deferred.has(path));
+    }
+    const checked = this.checkedPaths(this.sourceId);
     return this.current.paths.filter(path => !checked.has(path));
   }
   async record(file: SyncFileInput, unchanged: boolean) {
     const plan = this.current;
-    const checked = this.checked.get(this.sourceId) ?? new Set(plan.checkedPaths);
-    this.checked.set(this.sourceId, checked);
-    if (checked.has(file.path)) return;
-    checked.add(file.path);
-    plan.checkedPaths.push(file.path);
-    plan.checked++;
+    if (!this.markChecked(this.sourceId, file.path)) return;
     if (unchanged) plan.unchanged++;
     else plan.entries.push({ ...file, scanValidated: true });
     this.logBuffer.push(JSON.stringify({ type: 'file', sourceId: this.sourceId, unchanged, file: unchanged ? file : plan.entries.at(-1)! } satisfies ScanLogLine));
     if (this.logBuffer.length >= LOG_BATCH) await this.flushLog();
     this.notify(this.scan(false));
+  }
+  async defer(path: string) {
+    if (!this.markDeferred(this.sourceId, path)) return;
+    const line = JSON.stringify({ type: 'nextRound', sourceId: this.sourceId, path } satisfies ScanLogLine);
+    if (this.preparing) {
+      this.logBuffer.push(line);
+      if (this.logBuffer.length >= LOG_BATCH) await this.flushLog();
+      this.notify(this.scan(false));
+    } else {
+      await this.writeLog(line);
+    }
   }
   async finish() {
     await this.flushLog();
@@ -119,9 +150,36 @@ export class QuickSyncPlan {
   }
   scan(complete: boolean): MaintenanceRoundProgress['scan'] {
     const plans = Object.values(this.sources), scanned = plans.reduce((sum, plan) => sum + plan.checked, 0);
+    const nextRound = plans.reduce((sum, plan) => sum + (plan.nextRoundPaths?.length ?? 0), 0);
     return { scanned, unchanged: plans.reduce((sum, plan) => sum + plan.unchanged, 0),
-      incremental: complete ? plans.reduce((sum, plan) => sum + plan.entries.length, 0) : undefined,
-      total: complete ? scanned : undefined, complete };
+      incremental: complete ? Object.entries(this.sources).reduce((sum, [id, plan]) =>
+        sum + plan.entries.filter(file => !this.nextRoundPaths(id).has(file.path)).length, 0) : undefined,
+      total: complete ? scanned : undefined, complete, ...(nextRound ? { nextRound } : {}) };
+  }
+  private checkedPaths(sourceId: string) {
+    if (!this.checked.has(sourceId)) this.checked.set(sourceId, new Set(this.sources[sourceId].checkedPaths));
+    return this.checked.get(sourceId)!;
+  }
+  private markChecked(sourceId: string, path: string): boolean {
+    const checked = this.checkedPaths(sourceId);
+    if (checked.has(path)) return false;
+    checked.add(path);
+    const plan = this.sources[sourceId];
+    plan.checkedPaths.push(path);
+    plan.checked++;
+    return true;
+  }
+  private nextRoundPaths(sourceId: string) {
+    if (!this.deferred.has(sourceId)) this.deferred.set(sourceId, new Set(this.sources[sourceId].nextRoundPaths));
+    return this.deferred.get(sourceId)!;
+  }
+  private markDeferred(sourceId: string, path: string): boolean {
+    const deferred = this.nextRoundPaths(sourceId);
+    if (deferred.has(path)) return false;
+    deferred.add(path);
+    this.markChecked(sourceId, path);
+    (this.sources[sourceId].nextRoundPaths ??= []).push(path);
+    return true;
   }
   private async flushLog() {
     if (!this.logBuffer.length) return;

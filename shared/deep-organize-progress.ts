@@ -1,4 +1,5 @@
 import { dreamPhaseDetail, phaseHasPendingWork, type DreamPhaseState } from './dream-phase-state';
+import type { MaintenanceRoundProgress } from './maintenance-progress';
 
 export const DEEP_ORGANIZE_STAGES = [
   { id: 'check', title: '检查知识库', detail: '核对页面格式与反向链接', phases: ['lint', 'backlinks'] },
@@ -58,7 +59,7 @@ export interface DeepStageLogEntry {
 export interface DeepRoundProgress {
   stage: DeepStageId | 'done';
   stages: DeepStageResult[];
-  scan: { scanned: number; unchanged: number; incremental?: number; total?: number; complete: boolean };
+  scan: MaintenanceRoundProgress['scan'];
   current?: { result?: string; file?: string; startedAt?: string; elapsedMs?: number };
   log?: DeepStageLogEntry[];
 }
@@ -179,7 +180,7 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
     ...(synthesisWork || count(relevant, 'round_synthesis_remaining') ? [`综合本轮对话 ${count(relevant, 'round_synthesis_fresh')} 份，历史对话 ${count(relevant, 'round_synthesis_older')} 份，待综合 ${count(relevant, 'round_synthesis_remaining')} 份`] : []),
     ...(roundTimeReached ? ['本阶段时间额度已用完，剩余留到下一轮'] : []),
   ];
-  const detail = id === 'sync' && scan?.complete ? `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，失败 ${failedFiles}` : explained && tracked ? `${spec.detail}；${explained}` : spec.detail;
+  const detail = id === 'sync' && scan?.complete ? `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，失败 ${failedFiles}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` : explained && tracked ? `${spec.detail}；${explained}` : spec.detail;
   return {
     id, status, durationMs, result,
     detail: [detail, ...roundDetail].join('。'),
@@ -199,5 +200,5 @@ export function applyDeepSyncFileCounts(summary: DeepStageResult, scan: DeepRoun
   const unlisted = Math.max(0, (summary.failed ?? 0) - files.failed);
   const failed = files.failed + unlisted;
   const status = summary.status === 'failed' ? 'failed' : failed || files.remaining ? 'partial' : summary.status;
-  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}` };
+  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` };
 }
