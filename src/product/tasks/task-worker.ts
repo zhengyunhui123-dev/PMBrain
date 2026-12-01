@@ -1,4 +1,4 @@
-import { libraryFolderExclusionPattern } from '../../core/pmbrain-adapters/library-folder-policy.ts';
+import { libraryFolderSyncOptions } from '../../core/pmbrain-adapters/library-folder-policy.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import type { ProductTask, TaskWorkerMessage, MaintenanceCheckpoint } from './types.ts';
 import {DocumentOcrDeferred,validateDeferredDocument,cleanupDeferredDocument} from '../../core/pmbrain-adapters/deferred-document-ocr';
@@ -1161,13 +1161,18 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
       results.push(await performSync(engine, {
         sourceId: source.id, repoPath: source.local_path!,
         concurrency: 1, signal: abort.signal, noEmbed:true,
-        ...(libraryFolder ? { localPathOnly: true, noPull: true, noExtract: true, excludePathPattern: libraryFolderExclusionPattern(sourceConfig) } : {}),
+        ...(libraryFolder ? { localPathOnly: true, noPull: true, noExtract: true, ...libraryFolderSyncOptions(sourceConfig) } : {
+          strategy: sourceConfig.strategy as SyncStrategy | undefined,
+          includeOffice: sourceConfig.includeOffice === true,
+          includeImages: imageOcr,
+        }),
+        documentOcr: imageOcr,
         fileRuntime:{
           canReconcileMissing: libraryFolder ? async () => false : undefined,
           signal:abort.signal,
           importFile:async(path,relativePath,options)=>{
             const local=relative(source.local_path!,path);
-            const imported=await importSyncFile(engine,path,relativePath,{...options,deferDocumentOcr:true,deferredOcrVectors:true,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
             if(queueVectors&&!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
               const [pending]=await engine.executeRaw('SELECT 1 FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL AND c.embedding IS NULL LIMIT 1',[source.id,imported.slug]);
               if(pending)await rpc('task.searchOptimize',[source.id,[imported.slug]]);
@@ -1176,9 +1181,6 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
           },
           finish:async()=>{},
         },
-        strategy: libraryFolder ? 'markdown' : sourceConfig.strategy as SyncStrategy | undefined,
-        includeOffice: !libraryFolder && sourceConfig.includeOffice === true,
-        includeImages: !libraryFolder && imageOcr, documentOcr: !libraryFolder && imageOcr,
       }));
     }
     result = { results, errors: results.filter(row => ['blocked_by_failures', 'partial'].includes(row.status)).length };

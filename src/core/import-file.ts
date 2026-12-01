@@ -1850,6 +1850,7 @@ export interface ImportImageOptions {
   runtime?:DocumentRuntime;
   validate?:(engine:BrainEngine)=>Promise<void>;
   storagePath?:string;
+  sourcePath?: string;
   /** Override default OCR concurrency for tests. */
   ocrConcurrency?: number;
   /** Skip the embed call (for tests that want fast metadata-only inserts). */
@@ -1905,6 +1906,9 @@ export async function importImageFile(
   const hash = createHash('sha256').update(buf).digest('hex');
 
   const existing = await engine.getPage(imageSlug, { sourceId: opts.sourceId });
+  if (opts.sourcePath && existing?.content_hash === hash) {
+    await engine.executeRaw('UPDATE pages SET source_path = $2 WHERE id = $1 AND source_path IS NULL AND content_hash = $3', [existing.id, opts.sourcePath, hash]);
+  }
   const preserveExisting=!!opts.validate&&existing?.content_hash===hash;
   const chunkManifest=preserveExisting?await (await import('./document/chunk-manifest.ts')).readDocumentChunkManifest(engine,existing!.id):null;
   const gateway = await import('./ai/gateway.ts');
@@ -2035,6 +2039,7 @@ export async function importImageFile(
     page: {
       type: 'image',
       page_kind: 'image',
+      source_path: opts.sourcePath ?? null,
       title: preserveExisting?existing!.title:filename,
       compiled_truth: preserveExisting?[existing!.compiled_truth,ocrText].filter(Boolean).join('\n\n'):ocrText || '',
       timeline: preserveExisting?existing!.timeline:'',

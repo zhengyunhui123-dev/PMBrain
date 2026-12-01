@@ -85,7 +85,7 @@ export function LibraryFolders({ sources, scope, currentFolders, onSelect }: {
       <input aria-label="本机文件夹路径" placeholder="本机文件夹的绝对路径" value={path} onChange={event => setPath(event.target.value)} autoFocus />
       <button type="submit" disabled={busy || !path.trim()}>连接</button><button type="button" onClick={() => setPathOpen(false)} disabled={busy}>取消</button>
     </form> : <button type="button" className="library-folder-connect" disabled={busy} onClick={() => void connect()}><Plus size={15} /> {busy ? '正在连接…' : '连接文件夹'}</button>}
-    <p>连接一个常用文件夹，以后放进去的 Markdown 会自动入库。</p>
+    <p>连接一个常用文件夹，支持的文件新增或修改后会自动入库。</p>
     {folderError && <p className="pm-error-text" role="alert">{folderError}</p>}
   </nav>;
 }

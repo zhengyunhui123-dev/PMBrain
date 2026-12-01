@@ -15,6 +15,8 @@ async function exerciseLibraryFolders(engine: BrainEngine) {
     await mkdir(join(root, '项目甲'));
     await writeFile(join(root, '项目甲', '纪要.md'), '# 纪要');
     await writeFile(join(root, '项目甲', '扫描.pdf'), 'PDF');
+    await writeFile(join(root, '项目甲', '导图.xmind'), 'local only');
+    await writeFile(join(root, '项目甲', '图.png'), 'image');
     const sourceId = await connectLibraryFolder(engine, root);
     expect(await connectLibraryFolder(engine, root)).toBe(sourceId);
     const overlap = await connectLibraryFolder(engine, join(root, '项目甲')).catch(error => String(error));
@@ -26,7 +28,20 @@ async function exerciseLibraryFolders(engine: BrainEngine) {
       VALUES ($1, $2, '纪要', 'note', '隔离资料', $3), ('default', $2, '其他数据源', 'note', '隔离对照', NULL)`, [sourceId, '项目甲/纪要', '项目甲/纪要.md']);
     const before = await readLibraryFolder(engine, sourceId, '项目甲', '', 1, 10);
     expect(before.files.find(f => f.name === '纪要.md')?.status).toBe('imported');
-    expect(before.files.find(f => f.name === '扫描.pdf')?.status).toBe('local');
+    expect(before.files.find(f => f.name === '扫描.pdf')?.status).toBe('waiting');
+    expect(before.files.find(f => f.name === '图.png')?.status).toBe('waiting');
+    expect(before.files.find(f => f.name === '导图.xmind')?.status).toBe('local');
+    await engine.setConfig('sync.exclude', '项目甲/扫描.pdf');
+    expect((await readLibraryFolder(engine, sourceId, '项目甲', '', 1, 10)).files.find(f => f.name === '扫描.pdf')?.status).toBe('local');
+    await engine.setConfig('sync.exclude', '');
+    const task = JSON.stringify({ task: { type: 'sync', input: { sourceId } } });
+    const [job] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs (name, queue, status, data)
+      VALUES ('test-only', 'pmbrain-product', 'waiting', $1::text::jsonb) RETURNING id`, [task]);
+    expect((await readLibraryFolder(engine, sourceId, '', '', 1, 10)).syncStatus).toBe('queued');
+    await engine.executeRaw('UPDATE minion_jobs SET status = $1 WHERE id = $2', ['active', job.id]);
+    expect((await readLibraryFolder(engine, sourceId, '', '', 1, 10)).syncStatus).toBe('running');
+    await engine.executeRaw('UPDATE minion_jobs SET status = $1 WHERE id = $2', ['failed', job.id]);
+    expect((await readLibraryFolder(engine, sourceId, '', '', 1, 10)).syncStatus).toBe('incomplete');
     const badBatch = await trashLibraryMaterials(engine, [{sourceId, slug:'missing'}, {sourceId, slug:'项目甲/纪要'}]).catch(error => String(error));
     expect(badBatch).toContain('发生变化');
     expect(await engine.getPage('项目甲/纪要', {sourceId})).not.toBeNull();

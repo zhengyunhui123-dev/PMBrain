@@ -9,6 +9,7 @@ export type SyncFileOptions = {
   sourceId?: string;
   includeOffice?: boolean;
   includeImages?: boolean;
+  imageSourcePath?: string;
   documentOcr?: boolean;
   desktopDeepSync?: boolean;
   deferDocumentOcr?:boolean;

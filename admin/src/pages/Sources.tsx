@@ -209,7 +209,7 @@ export function SourceManagementSettings() {
                 {overview.sources.filter(s => showArchived || !s.archived).map(source => (
                   <tr key={source.id}>
                     <td>
-                      <b>{source.id}</b>
+                      <b title={source.id}>{source.name?.trim() || source.id}</b>
                       <div className="pm-muted">{source.archived ? 'archived' : source.federated ? 'federated' : 'isolated'}</div>
                       {source.archived && (
                         <div className="pm-hint">可恢复至 {formatDate(source.archive_expires_at ?? null)}</div>

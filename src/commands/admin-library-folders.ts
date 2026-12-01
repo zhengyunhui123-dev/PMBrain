@@ -4,13 +4,20 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { addSource } from '../core/sources-ops.ts';
 import { fetchSource, loadAllSources, parseSourceConfig } from '../core/sources-load.ts';
-import { isMarkdownFilePath, pruneDir } from '../core/sync.ts';
+import { isSyncable, pruneDir } from '../core/sync.ts';
 import { deriveSourceIdFromPath } from './natural-lang/api.ts';
 import { adminKnowledgeViewFilter } from './admin-knowledge-view.ts';
 import { collectSyncableFiles } from './import.ts';
-import { libraryExcludedPaths, libraryFolderExclusionPattern, libraryPath } from '../core/pmbrain-adapters/library-folder-policy.ts';
+import { libraryExcludedPaths, libraryFolderSyncOptions, libraryPath } from '../core/pmbrain-adapters/library-folder-policy.ts';
 import type { BrainPageRow } from '../../shared/contracts/brain.ts';
-import type { ProductTaskRuntime } from '../product/tasks/runtime.ts';
+import { PRODUCT_TASK_QUEUE, type ProductTaskRuntime } from '../product/tasks/runtime.ts';
+import { loadSyncFailures } from '../core/sync-failure-ledger.ts';
+import { isMissingSyncPath } from '../core/sync-file-runtime.ts';
+
+async function libraryFileStat(path: string) {
+  try { return await lstat(path); }
+  catch (error) { if (isMissingSyncPath(error)) return null; throw error; }
+}
 
 export async function connectLibraryFolder(engine: BrainEngine, path: string): Promise<string> {
   if (!isAbsolute(path)) throw new Error('请选择本机文件夹，或填写绝对路径。');
@@ -77,16 +84,36 @@ export async function readLibraryFolder(engine: BrainEngine, sourceId: string, p
     ORDER BY p.deleted_at NULLS FIRST, p.updated_at DESC, p.id DESC`, [...params, ...viewParams]) : [];
   const byPath = new Map<string, BrainPageRow>();
   for (const { file_path, ...row } of rows) if (!byPath.has(file_path)) byPath.set(file_path, row);
-  const excluded = new Set(libraryExcludedPaths(source.config));
-  const auto = parseSourceConfig(source.config).library_auto_sync === true && parseSourceConfig(source.config).syncEnabled !== false;
-  return {
-    folders, auto, total: names.length, page, pages, limit,
-    files: visible.map((name, index) => {
-      const row = byPath.get(paths[index]);
-      const status = row?.deleted_at || excluded.has(paths[index]) ? 'removed' : row ? 'imported' : auto && isMarkdownFilePath(name) ? 'waiting' : 'local';
-      return { name, status, row: status === 'imported' ? row! : null };
-    }),
-  };
+  const config = parseSourceConfig(source.config);
+  const excluded = new Set(libraryExcludedPaths(config));
+  const auto = config.library_auto_sync === true && config.syncEnabled !== false;
+  const [lastRun] = auto ? await engine.executeRaw<{ status: string }>(`SELECT status FROM minion_jobs
+    WHERE queue = $1 AND data->'task'->>'type' = 'sync' AND data->'task'->'input'->>'sourceId' = $2
+    ORDER BY id DESC LIMIT 1`, [PRODUCT_TASK_QUEUE, sourceId]) : [];
+  const state = lastRun?.status;
+  const syncStatus = state === 'active' || state === 'waiting-children' ? 'running'
+    : state === 'waiting' || state === 'delayed' ? 'queued'
+    : state === 'failed' || state === 'dead' || state === 'cancelled' ? 'incomplete' : 'idle';
+  const failures = new Map(auto && syncStatus !== 'queued' && syncStatus !== 'running' && paths.length
+    ? loadSyncFailures().filter(failure => failure.source_id === sourceId).map(failure => [libraryPath(failure.path), failure.error]) : []);
+  const syncOptions = libraryFolderSyncOptions(config, auto ? await engine.getConfig('sync.exclude') : null);
+  const files = await Promise.all(visible.map(async (name, index) => {
+    const path = paths[index];
+    const row = byPath.get(path);
+    if (row?.deleted_at || excluded.has(path)) return { name, status: 'removed' as const, row: null };
+    if (auto && isSyncable(path, syncOptions)) {
+      const error = failures.get(path);
+      if (error) return { name, status: 'failed' as const, row: row ?? null, error };
+      if (!row) return { name, status: 'waiting' as const, row: null };
+      const file = await libraryFileStat(join(directory, name));
+      if (file?.isFile() && Math.floor(Math.max(file.mtimeMs, file.ctimeMs)) > Date.parse(row.updated_at)) {
+        return { name, status: 'updating' as const, row };
+      }
+    }
+    return row ? { name, status: 'imported' as const, row } : { name, status: 'local' as const, row: null };
+  }));
+  return { folders, auto, syncStatus, lastSyncAt: source.last_sync_at ? new Date(source.last_sync_at).toISOString() : null,
+    total: names.length, page, pages, limit, files };
 }
 
 async function updateMaterialExclusion(engine: BrainEngine, sourceId: string, added: string[], removed: string[] = []) {
@@ -137,6 +164,7 @@ export function createLibraryFolderScheduler(engine: BrainEngine, tasks: Product
     if (checking) return;
     checking = true;
     try {
+      const storedExclusions = await engine.getConfig('sync.exclude');
       for (const source of await loadAllSources(engine)) {
         const config = parseSourceConfig(source.config);
         if (!source.local_path || config.library_auto_sync !== true || config.syncEnabled === false) continue;
@@ -147,14 +175,20 @@ export function createLibraryFolderScheduler(engine: BrainEngine, tasks: Product
           const root = source.local_path;
           if (!(await lstat(root)).isDirectory()) throw new Error('资料文件夹已不可用。');
           const hash = createHash('sha256');
-          const paths = collectSyncableFiles(root, { strategy: 'markdown', includeImages: false, strict: true, excludePathPattern: libraryFolderExclusionPattern(config) });
+          const syncOptions = libraryFolderSyncOptions(config, storedExclusions);
+          const paths = collectSyncableFiles(root, { ...syncOptions, strict: true, ignoreMissingEntries: true });
+          let eligible = 0;
           for (const path of paths) {
-            const file = await lstat(path);
-            hash.update(JSON.stringify([relative(root, path), file.size, file.mtimeMs, file.ctimeMs]));
+            const relativePath = libraryPath(relative(root, path));
+            if (!isSyncable(relativePath, syncOptions)) continue;
+            const file = await libraryFileStat(path);
+            if (!file?.isFile()) continue;
+            eligible++;
+            hash.update(JSON.stringify([relativePath, file.size, file.mtimeMs, file.ctimeMs]));
           }
           const fingerprint = hash.digest('hex');
           if (previous?.fingerprint === fingerprint && (run?.status === 'completed' || Date.now() - previous.submitted < 300_000)) continue;
-          if (!paths.length) continue;
+          if (eligible === 0) continue;
           const next = await tasks.submitSync(source.id);
           last.set(source.id, { fingerprint, runId: next.id, submitted: Date.now() });
         } catch (error) {

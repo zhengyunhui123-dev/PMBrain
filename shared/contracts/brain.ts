@@ -87,7 +87,9 @@ export const BrainPagesResponseSchema = z.object({
 export const LibraryFolderResponseSchema = z.object({
   folders: z.array(z.string()),
   auto: z.boolean(),
-  files: z.array(z.object({ name: z.string(), status: z.enum(['imported', 'waiting', 'local', 'removed']), row: BrainPageRowSchema.nullable() })),
+  syncStatus: z.enum(['idle', 'queued', 'running', 'incomplete']),
+  lastSyncAt: z.string().nullable(),
+  files: z.array(z.object({ name: z.string(), status: z.enum(['imported', 'waiting', 'updating', 'failed', 'local', 'removed']), row: BrainPageRowSchema.nullable(), error: z.string().optional() })),
   total: z.number().int().nonnegative(),
   page: z.number().int().positive(),
   pages: z.number().int().positive(),

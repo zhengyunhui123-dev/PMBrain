@@ -44,6 +44,22 @@ import type { LibraryFolderResponse } from '../../../shared/contracts/brain.ts';
 import './brain-data.css';
 
 const materialKey = (row: BrainPageRow) => JSON.stringify([row.source_id, row.slug]);
+const folderFileLabels = {
+  imported: ['ready', '已入库'], waiting: ['waiting', '等待同步'], updating: ['waiting', '更新待同步'],
+  failed: ['error', '同步失败'], local: ['local', '仅本地'], removed: ['local', '已移出知识库'],
+} as const;
+
+function folderFileStatus(file: LibraryFolderResponse['files'][number] | undefined) {
+  const [kind, label] = folderFileLabels[file?.status ?? 'imported'];
+  return <span className={`library-index-status ${kind}`} title={file?.error}>{label}</span>;
+}
+
+function folderSyncStatus(folder: LibraryFolderResponse) {
+  if (folder.syncStatus === 'queued') return <span className="library-index-status waiting">同步排队中</span>;
+  if (folder.syncStatus === 'running') return <span className="library-index-status waiting">正在同步</span>;
+  if (folder.syncStatus === 'incomplete') return <span className="library-index-status error" role="status">上次同步未完成</span>;
+  return <span className="library-index-status ready" title={folder.lastSyncAt ? `上次同步 ${formatDate(folder.lastSyncAt)}` : undefined}>{folder.lastSyncAt ? `上次同步 ${formatDate(folder.lastSyncAt)}` : '自动同步已开启 · 暂无同步记录'}</span>;
+}
 
 function factTtlHint(validUntil: string | null | undefined): string | null {
   if (!validUntil) return null;
@@ -83,11 +99,11 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
   const [chunksError, setChunksError] = useState('');
   const [pageError, setPageError] = useState('');
   const [filters, setFilters] = useState({
-    view: product && !initialGraphTarget.current ? 'materials' : 'all',
-    source: initialGraphTarget.current?.source ?? 'all',
+    view: product ? 'materials' : 'all',
+    source: product ? 'all' : initialGraphTarget.current?.source ?? 'all',
     type: 'all',
     embedded: 'all',
-    q: initialGraphTarget.current?.slug ?? '',
+    q: product ? '' : initialGraphTarget.current?.slug ?? '',
     page: 1,
     pageSize: 10,
     factScope: 'useful',
@@ -235,14 +251,29 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
 
   useEffect(() => {
     const target = initialGraphTarget.current;
-    if (!target || selected || rows.length === 0) return;
+    if (product || !target || selected || rows.length === 0) return;
     const match = rows.find(row => row.source_id === target.source && row.slug === target.slug);
     if (match) {
       setSelected(match);
       initialGraphTarget.current = null;
       window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#data`);
     }
-  }, [rows, selected]);
+  }, [rows, selected, product]);
+
+  useEffect(() => {
+    const target = initialGraphTarget.current;
+    if (!product || !target) return;
+    let active = true;
+    const query = new URLSearchParams({ source: target.source, q: target.slug });
+    void api.brainPages(`?${query}`).then(data => {
+      if (!active) return;
+      const match = data.rows.find(row => row.source_id === target.source && row.slug === target.slug);
+      if (match) setSelected(match);
+      initialGraphTarget.current = null;
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#data`);
+    }).catch(error => { if (active) setPageError(error instanceof Error ? error.message : String(error)); });
+    return () => { active = false; };
+  }, [product]);
 
   useEffect(() => {
     if (selectedFact) {
@@ -409,7 +440,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
 
   const browseSources = overview?.sources.filter(source => source.local_path && !source.archived) ?? [];
   const currentFolder = directory && browseSources.find(source => source.id === directory.sourceId);
-  const fileByPage = new Map(fileRows.flatMap(file => file.row ? [[materialKey(file.row), file.name] as const] : []));
+  const fileByPage = new Map(fileRows.flatMap(file => file.row ? [[materialKey(file.row), file] as const] : []));
   const materialRows = directory ? fileRows.flatMap(file => file.row ? [file.row] : []) : materials && loadedScope !== scopeKey ? [] : visibleRows;
   const batch = materials && multiSelect;
   const renderFilters = () => <div className="filter-bar">
@@ -451,7 +482,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
       <div className="pm-card">
         <div className="knowledge-view-tabs" role="tablist" aria-label="知识数据范围">
           {[
-            ['all', product ? '全部内容' : '全部'],
+            ...(product ? [] : [['all', '全部']]),
             ['materials', '原始资料'],
             ['structured', '结构化知识'],
             ['facts', '事实'],
@@ -487,7 +518,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
         <div className={materials ? 'library-material-grid' : undefined}>
           {materials && <LibraryFolders sources={browseSources} scope={directory} currentFolders={loadedScope === scopeKey ? folderData?.folders : undefined} onSelect={selectFolder} />}
           <div className={materials ? 'library-material-results' : undefined}>
-        {directory && <div className="library-folder-current"><strong title={currentFolder ? `${currentFolder.local_path}${directory.path ? '/' + directory.path : ''}` : undefined}>{currentFolder?.name || directory.sourceId}{directory.path && ` / ${directory.path.replaceAll('/', ' / ')}`}</strong>{folderData?.auto && loadedScope === scopeKey && <span className="library-index-status ready">自动同步</span>}</div>}
+        {directory && <div className="library-folder-current"><strong title={currentFolder ? `${currentFolder.local_path}${directory.path ? '/' + directory.path : ''}` : undefined}>{currentFolder?.name || directory.sourceId}{directory.path && ` / ${directory.path.replaceAll('/', ' / ')}`}</strong>{folderData?.auto && loadedScope === scopeKey && folderSyncStatus(folderData)}</div>}
         {renderFilters()}
         {notice && <p className="library-bulk-note" role="status">{notice}</p>}
         {batch && <div className="library-bulk-bar"><strong role="status">已选 {selectedRows.length} 份</strong><div><button type="button" onClick={() => { setMultiSelect(false); setPicked(new Set()); }}>退出多选</button><button type="button" className="library-trash-action" disabled={!selectedRows.length} onClick={() => { setTrashError(''); setTrashRows(selectedRows); }}>移到回收站</button></div></div>}
@@ -579,19 +610,19 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                   const checked = event.target.checked;
                   setPicked(previous => { const next = new Set(previous); if (checked) next.add(materialKey(row)); else next.delete(materialKey(row)); return next; });
                 }} /></td>}
-                <td><span className="library-data-line">{product && <span className="library-icon">{filters.view === 'structured' ? <Link2 size={17} /> : <FileText size={17} />}</span>}<span><b>{fileByPage.get(materialKey(row)) ?? (row.title || row.slug)}</b>{!directory && <span className="pm-muted mono">{materials && row.preview ? row.preview.split(/\r?\n/).find(line => line.trim() && !line.trim().startsWith('#'))?.trim().slice(0, 100) || row.slug : row.slug}</span>}</span></span></td>
+                <td><span className="library-data-line">{product && <span className="library-icon">{filters.view === 'structured' ? <Link2 size={17} /> : <FileText size={17} />}</span>}<span><b>{fileByPage.get(materialKey(row))?.name ?? (row.title || row.slug)}</b>{!directory && <span className="pm-muted mono">{materials && row.preview ? row.preview.split(/\r?\n/).find(line => line.trim() && !line.trim().startsWith('#'))?.trim().slice(0, 100) || row.slug : row.slug}</span>}</span></span></td>
                 <td>{directory ? directory.path.split('/').at(-1) || currentFolder?.name || directory.sourceId : overview?.sources.some(source => source.id === row.source_id) ? sourceLabel(overview.sources.find(source => source.id === row.source_id)) : row.source_id}</td>
                 <td><span className="pm-pill" title={pageTypeTitle(row.type)}>{pageTypeLabel(row.type)}</span></td>
                 {!product && <td>{row.chunk_count}</td>}
                 {!product && <td>{row.embedded_chunks}/{row.chunk_count}</td>}
                 <td>{formatDate(filters.view === 'trash' ? row.deleted_at : row.updated_at)}</td>
-                {directory ? <td><span className="library-index-status ready">已入库</span></td> : product && <td><span className={`library-index-status ${row.chunk_count > 0 && row.embedded_chunks >= row.chunk_count ? 'ready' : 'waiting'}`}>{row.chunk_count > 0 && row.embedded_chunks >= row.chunk_count ? '已就绪' : '待补齐'}</span><small className="library-index-count">{row.embedded_chunks}/{row.chunk_count} 分块</small></td>}
+                {directory ? <td>{folderFileStatus(fileByPage.get(materialKey(row)))}</td> : product && <td><span className={`library-index-status ${row.chunk_count > 0 && row.embedded_chunks >= row.chunk_count ? 'ready' : 'waiting'}`}>{row.chunk_count > 0 && row.embedded_chunks >= row.chunk_count ? '已就绪' : '待补齐'}</span><small className="library-index-count">{row.embedded_chunks}/{row.chunk_count} 分块</small></td>}
               </tr>
             ))}
             {directory && fileRows.filter(file => !file.row).map(file => <tr key={file.name} className="library-local-file">
               {batch && <td className="library-check" />}<td><span className="library-data-line"><span className="library-icon"><FileText size={17} /></span><span><b>{file.name}</b></span></span></td>
               <td>{directory.path.split('/').at(-1) || currentFolder?.name || directory.sourceId}</td><td><span className="pm-pill">{file.name.split('.').length > 1 ? file.name.split('.').at(-1)?.toUpperCase() : '文件'}</span></td><td>—</td>
-              <td><span className={`library-index-status ${file.status === 'waiting' ? 'waiting' : 'local'}`}>{file.status === 'waiting' ? '等待同步' : file.status === 'removed' ? '已移出知识库' : '仅本地'}</span></td>
+              <td>{folderFileStatus(file)}</td>
             </tr>)}
             {product && !isFactsView && !materialRows.length && !fileRows.length && !importingRows.length && <tr><td colSpan={batch ? 6 : 5}><div className="pm-empty compact-empty library-empty"><FileText size={28} aria-hidden="true" /><strong>{pageError ? '知识列表读取失败' : filters.view === 'trash' ? '回收站是空的' : '没有符合条件的内容'}</strong><span>{pageError ? '请查看上方错误信息。' : filters.view === 'trash' ? '移出的内容会在这里保留 3 天。' : directory && !filters.q && folderData?.folders.length ? '选择左侧的子文件夹查看资料。' : '换个关键词，或调整上方筛选条件。'}</span></div></td></tr>}
           </tbody>

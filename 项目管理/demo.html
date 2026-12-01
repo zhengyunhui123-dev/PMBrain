@@ -398,7 +398,7 @@ function startupCreatePage(){
       <small>${w.databasePath===startupDefaults.databasePath?'已填好默认位置，可以直接创建。':'已选择自定义位置。'}</small></div>
       <div class="actions">${button(w.busy?'正在创建…':'创建并继续','startup-create',w.busy?'disabled':'','primary-btn')}</div>`;
   }else if(w.step==='sources'){
-    body=`<h1>选择资料文件夹</h1><p>选一个平时放资料的文件夹。以后放进去的 Markdown 会自动入库。</p>
+    body=`<h1>选择资料文件夹</h1><p>选一个平时放资料的文件夹。支持的文件新增或修改后会自动入库。</p>
       <div class="actions">${button(ico('folder')+' 选择文件夹','folder-pick','data-from="wizard"','primary-btn')}${button('先跳过','startup-build','','ghost')}</div>`;
   }else if(w.step==='build'){
     body=`<h1>开始构建</h1><p>正在导入 · ${esc(w.items[0])}</p>${startupBuildList(['导入资料','读取和整理','建立索引'].map((name,i)=>[name,i<w.buildStep?'done':i===w.buildStep?'current':'pending']))}`;
@@ -610,7 +610,7 @@ const folderCatalog={
 };
 const folderContext=()=>{
   S.folderPreviews??={};
-  return S.folderPreviews[launch.id]??={folders:launch.id.startsWith('old')&&launch.id!=='old-empty'?{work:{mode:'markdown',imported:[2,3],lastSync:'今天 09:45'}}:{},trash:[]};
+  return S.folderPreviews[launch.id]??={folders:launch.id.startsWith('old')&&launch.id!=='old-empty'?{work:{mode:'supported',imported:[2,3,12],lastSync:'今天 09:45'}}:{},trash:[]};
 };
 let folderSelection=null;
 const collapsedFolders=new Set();
@@ -628,7 +628,7 @@ function updateFolderImport(key,folder){
 function connectFolder(key){
   const context=folderContext();
   if(context.folders[key])return;
-  const folder=context.folders[key]={mode:'markdown',imported:[]};
+  const folder=context.folders[key]={mode:'supported',imported:[]};
   updateFolderImport(key,folder);
   folderSelection={key,branch:''};collapsedFolders.delete(key);
   saveDemo();
@@ -666,7 +666,7 @@ function folderTree(){
     return `<li><div class="folder-tree-row"><button data-action="folder-toggle" data-key="${key}" aria-label="${expanded?'折叠':'展开'}${item.name}" aria-expanded="${expanded}" aria-controls="folderChildren-${key}">${ico('right')}</button>${selectFolder(item.name)}</div>
       <ul id="folderChildren-${key}" ${expanded?'':'hidden'}>${item.branches.map(child=>`<li class="folder-tree-row">${selectFolder(child.name,child.id)}</li>`).join('')}</ul></li>`;
   }).join('');
-  const hint=active.length?'把转好的 Markdown 放进已连接的文件夹，就会自动入库。':'连接一个常用文件夹，以后放进去的 Markdown 会自动入库。';
+  const hint=active.length?'新增或修改文件后，后台会自动入库。':'连接一个常用文件夹，支持的文件新增或修改后会自动入库。';
   return `<ul>${all}${tree}</ul><div class="folder-connect">${button(ico('plus')+' 连接文件夹','folder-pick','','ghost small')}<p class="folder-tip">${hint}</p></div>`;
 }
 function folderHeader(){
@@ -743,7 +743,7 @@ function libraryPage(){
   const sources=['全部数据源',...new Set(libraryEntries().map(doc=>doc.source).filter(source=>!archived.includes(source)))];
   if(!sources.includes(librarySource))librarySource='全部数据源';
   const material=activeLibrary==='materials';
-  const tabs=[['all','全部内容'],['materials','原始资料'],['structured','结构化知识'],['facts','事实'],['insights','观点与总结'],['trash','回收站']];
+  const tabs=[['materials','原始资料'],['structured','结构化知识'],['facts','事实'],['insights','观点与总结'],['trash','回收站']];
   const controls=activeLibrary==='trash'?'':`<div class="toolbar"><label class="search-box">${ico('search')}<input type="search" id="librarySearch" aria-label="搜索知识" value="${esc(libraryQuery)}" placeholder="${material?'搜索资料':'搜索标题、内容或关键词'}"></label>
     ${material?libraryBatch?'':button('批量删除','library-batch','','ghost'):`<label class="sr-only" for="librarySource">数据源</label>${select(sources,'librarySource',librarySource)}${activeLibrary==='facts'?select(['常用事实','全部有效事实','全部记录（含历史）'],'libraryFactScope',libraryFactScope):''}<label class="sr-only" for="libraryVector">索引状态</label>${select(['向量化不限','已向量化','未完成向量化'],'libraryVector',libraryVector)}`}</div>`;
   const bulk=libraryBatch?`<div class="library-bulk-bar"><strong id="libraryPickedCount" role="status">已选 0 份</strong><div class="actions">${button('退出多选','library-batch-exit','','ghost small')}${button('移到回收站','library-delete','disabled','stop-button small')}</div></div>`:'';

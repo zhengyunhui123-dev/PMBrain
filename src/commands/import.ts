@@ -112,7 +112,7 @@ export interface StructuredImportInput {
 
 export async function importSyncFile(engine: BrainEngine, path: string, relativePath: string, options: SyncFileOptions,documentRuntime?:DocumentRuntime) {
   if (options.session && isSessionExportPath(relativePath)) return importSessionExport(engine, path, relativePath, options);
-  if (options.includeImages && isImageFilePath(relativePath)) return importImageFile(engine, path, relativePath, { ...options, forceOcr: options.documentOcr });
+  if (options.includeImages && isImageFilePath(relativePath)) return importImageFile(engine, path, relativePath, { ...options, sourcePath: options.imageSourcePath, forceOcr: options.documentOcr });
   if (options.includeOffice && isOfficeFilePath(relativePath)) return importOfficeFile(engine, path, relativePath, {...options,runtime:documentRuntime});
   return importFile(engine, path, relativePath, options);
 }
