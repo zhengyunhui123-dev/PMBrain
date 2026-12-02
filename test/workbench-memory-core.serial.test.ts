@@ -174,7 +174,20 @@ test('问句、确认语与引用不提炼，临时事实到期不召回', async
     expect(calls).toBe(0);
   }
   const f = await turn('我今天在北京');
-  await runWorkbenchMemoryTask(engine, f.input, new AbortController().signal, { extract: (async () => [{ fact: '今天在北京', kind: 'fact', entity_slug: null, embedding: null, valid_until: new Date(Date.now() - 1000) }]) as any });
+  await runWorkbenchMemoryTask(engine, f.input, new AbortController().signal, {
+    extract: async ({ source }) => [{
+      fact: '今天在北京',
+      kind: 'fact',
+      entity_slug: null,
+      source,
+      embedding: null,
+      valid_until: new Date(Date.now() + 60 * 60_000),
+    }],
+  });
+  const active = await engine.listFactsBySession('work', f.conversation.id, { activeOnly: true });
+  expect(active).toHaveLength(1);
+  expect((await recallWorkbenchMemory(engine, { sourceId: 'work', query: '北京' })).map(row => row.snippet)).toContain('今天在北京');
+  await engine.executeRaw("UPDATE facts SET valid_until=now()-interval '1 second' WHERE source_id=$1 AND id=$2", ['work', active[0]!.id]);
   expect(await recallWorkbenchMemory(engine, { sourceId: 'work', query: '北京' })).toHaveLength(0);
   expect(await engine.listFactsBySession('work', f.conversation.id, { activeOnly: false })).toHaveLength(1);
 }, 60000);

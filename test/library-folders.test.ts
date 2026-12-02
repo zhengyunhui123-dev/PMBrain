@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -12,7 +12,6 @@ import { getAdminBrainBrowse, listAdminBrainPages } from '../src/commands/admin-
 async function exerciseLibraryFolders(engine: BrainEngine) {
   const root = await mkdtemp(join(tmpdir(), 'pmbrain-library-test-'));
   try {
-    await engine.initSchema();
     await mkdir(join(root, '项目甲'));
     await writeFile(join(root, '项目甲', '纪要.md'), '# 纪要');
     await writeFile(join(root, '项目甲', '扫描.pdf'), 'PDF');
@@ -64,24 +63,36 @@ async function exerciseLibraryFolders(engine: BrainEngine) {
     await engine.transaction(tx => restoreLibraryMaterialPath(tx, sourceId, '项目甲/纪要'));
     expect((await readLibraryFolder(engine, sourceId, '项目甲', '', 1, 10)).files.find(f => f.name === '纪要.md')?.status).toBe('imported');
   } finally {
-    await engine.disconnect();
     await rm(root, {recursive:true, force:true});
   }
 }
 
-test('PGLite 连接目录、读取子目录、按数据源移出资料并保留原件', async () => {
-  const engine = new PGLiteEngine();
-  await engine.connect({});
-  await exerciseLibraryFolders(engine);
-}, 60_000);
+describe('PGLite 资料目录', () => {
+  let engine: PGLiteEngine;
+  beforeAll(async () => {
+    engine = new PGLiteEngine();
+    await engine.connect({});
+    await engine.initSchema();
+  }, 60_000);
+  afterAll(async () => { await engine.disconnect(); });
+
+  test('连接目录、读取子目录、按数据源移出资料并保留原件', async () => {
+    await exerciseLibraryFolders(engine);
+  }, 60_000);
+});
 
 const testPostgresUrl = process.env.PMBRAIN_LIBRARY_TEST_POSTGRES_URL;
 if (testPostgresUrl) {
   test('PostgreSQL 连接目录、读取子目录、按数据源移出资料并保留原件', async () => {
     assertSafeE2eDatabaseUrl(testPostgresUrl);
     const engine = new PostgresEngine();
-    await engine.connect({ database_url: testPostgresUrl, poolSize: 2 });
-    await exerciseLibraryFolders(engine);
+    try {
+      await engine.connect({ database_url: testPostgresUrl, poolSize: 2 });
+      await engine.initSchema();
+      await exerciseLibraryFolders(engine);
+    } finally {
+      await engine.disconnect();
+    }
   }, 60_000);
 }
 
