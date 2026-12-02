@@ -281,7 +281,7 @@ export async function getAdminBrainOverview(
 }
 export async function listAdminBrainPages(
   engine: BrainEngine,
-  query: { source?: string; type?: string; view?: string; q?: string; embedded?: string; page?: string; limit?: string },
+  query: { source?: string; type?: string; view?: string; q?: string; embedded?: string; page?: string; limit?: string; compact?: boolean },
 ) {
   const page = Math.max(1, Number.parseInt(query.page ?? '1', 10) || 1);
   const requestedLimit = Number.parseInt(query.limit ?? '10', 10) || 10;
@@ -318,17 +318,23 @@ export async function listAdminBrainPages(
   }
 
   const where = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
-  const baseSql = `
-    FROM pages p
-    LEFT JOIN (
+  const filterEmbedding = query.embedded === 'yes' || query.embedded === 'no';
+  const baseSql = `FROM pages p ${filterEmbedding ? `LEFT JOIN (
       SELECT page_id,
              COUNT(*)::int AS chunk_count,
              COUNT(*) FILTER (WHERE embedding IS NOT NULL)::int AS embedded_chunks
         FROM content_chunks
        GROUP BY page_id
-    ) cc ON cc.page_id = p.id
-    ${where}
-  `;
+    ) cc ON cc.page_id = p.id` : ''} ${where}`;
+  const order = `ORDER BY ${isTrash ? 'p.deleted_at' : 'p.updated_at'} DESC, p.id DESC`;
+  const pagination = `LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+  const pageSql = filterEmbedding ? `${baseSql} ${order} ${pagination}` : `
+    FROM (SELECT p.id ${baseSql} ${order} ${pagination}) visible
+    JOIN pages p ON p.id = visible.id
+    CROSS JOIN LATERAL (
+      SELECT COUNT(*)::int AS chunk_count, COUNT(embedding)::int AS embedded_chunks
+      FROM content_chunks WHERE page_id = p.id
+    ) cc ${order}`;
 
   const rows = await engine.executeRaw<{
     id: number;
@@ -349,11 +355,9 @@ export async function listAdminBrainPages(
             COALESCE(cc.chunk_count, 0)::int AS chunk_count,
             COALESCE(cc.embedded_chunks, 0)::int AS embedded_chunks,
             (SELECT COUNT(*)::int FROM tags t WHERE t.page_id = p.id) AS tag_count,
-            p.frontmatter,
-            LEFT(p.compiled_truth, 8000) AS preview
-       ${baseSql}
-      ORDER BY ${isTrash ? 'p.deleted_at' : 'p.updated_at'} DESC, p.id DESC
-      LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+            ${query.compact ? 'NULL' : 'p.frontmatter'} AS frontmatter,
+            LEFT(p.compiled_truth, ${query.compact ? 1024 : 8000}) AS preview
+       ${pageSql}`,
     [...params, limit, offset],
   );
   const [count] = await engine.executeRaw<{ total: number }>(
@@ -367,6 +371,15 @@ export async function listAdminBrainPages(
     page,
     limit,
     pages: Math.max(1, Math.ceil((count?.total ?? 0) / limit)),
+  };
+}
+
+export async function getAdminBrainBrowse(engine: BrainEngine) {
+  const sources = await loadAllSources(engine, { includeArchived: true });
+  const types = await engine.executeRaw<{ type: string }>('SELECT DISTINCT type FROM pages WHERE deleted_at IS NULL ORDER BY type');
+  return {
+    sources: sources.map(({ id, name, local_path, archived }) => ({ id, name, local_path, archived })),
+    types: types.map(({ type }) => type),
   };
 }
 

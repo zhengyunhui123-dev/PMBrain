@@ -25,8 +25,9 @@ export function LoadingBlock({ text = '正在读取 PMBrain 状态...' }: { text
   return <div className="pm-card pm-empty">{text}</div>;
 }
 
-export function useOverview(options: { includeSourceGitStatus?: boolean } = {}) {
+export function useOverview(options: { includeSourceGitStatus?: boolean; enabled?: boolean } = {}) {
   const includeSourceGitStatus = options.includeSourceGitStatus === true;
+  const enabled = options.enabled !== false;
   const [overview, setOverview] = useState<BrainOverview | null>(null);
   const [error, setError] = useState('');
   const [pgliteBusy, setPgliteBusy] = useState(false);
@@ -42,16 +43,16 @@ export function useOverview(options: { includeSourceGitStatus?: boolean } = {}) 
     }
   }, [includeSourceGitStatus]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { if (enabled) void load(); }, [enabled, load]);
   useEffect(() => {
-    if (!pgliteBusy) return;
+    if (!enabled || !pgliteBusy) return;
     const timer = window.setInterval(() => void load(), 1500);
     return () => window.clearInterval(timer);
-  }, [load, pgliteBusy]);
+  }, [enabled, load, pgliteBusy]);
   return { overview, error, pgliteBusy, reload: load };
 }
 
-export function sourceLabel(source?: SourceSummary): string {
+export function sourceLabel(source?: Pick<SourceSummary, 'id' | 'name'>): string {
   if (!source) return 'default';
   return source.name && source.name !== source.id ? `${source.name} (${source.id})` : source.id;
 }

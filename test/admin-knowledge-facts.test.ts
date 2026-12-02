@@ -38,8 +38,8 @@ describe('Knowledge data classification and facts inventory', () => {
     expect(brainDataSource).toContain('api.brainFacts');
     expect(brainDataSource).toContain('知识页、热记忆事实');
     expect(brainDataSource).toContain('还没有可显示的热记忆事实');
-    expect(brainDataSource).toContain('setPageError(message)');
-    expect(brainDataSource).toContain('if (requestId !== listRequestId.current) return;');
+    expect(brainDataSource).toContain('setPageError(error instanceof Error ? error.message : String(error))');
+    expect(brainDataSource).toContain('if (requests.current.get(scopeKey) !== request) return;');
   });
 
   test('page view predicates use provenance before pagination', async () => {
@@ -57,6 +57,8 @@ describe('Knowledge data classification and facts inventory', () => {
     expect(statements[0]).toContain('dream_generated');
     expect(statements[0]).toContain('ORDER BY p.updated_at DESC, p.id DESC');
     expect(statements[0]).not.toContain('"note"');
+    expect(statements[0].indexOf(') visible')).toBeLessThan(statements[0].indexOf('FROM content_chunks'));
+    expect(statements[1]).not.toContain('content_chunks');
 
     statements.length = 0;
     await listAdminBrainPages(engine, { view: 'structured' });

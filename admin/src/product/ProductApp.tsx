@@ -18,6 +18,7 @@ import { MaintenanceDialog, StatusChip } from './MaintenanceStatus';
 import './home.css';
 
 const ExistingPages = React.lazy(() => import('../App').then(module => ({ default: module.App })));
+const BrainDataPage = React.lazy(() => import('../pages/BrainData').then(module => ({ default: module.BrainDataPage })));
 const ImportMaterials = React.lazy(() => import('./ImportMaterials').then(module => ({ default: module.ImportMaterials })));
 const ConnectionCenterPage = React.lazy(() => import('../pages/Connection').then(module => ({ default: module.ConnectionCenterPage })));
 const ModelServices = React.lazy(() => import('./ModelServices').then(module => ({ default: module.ModelServices })));
@@ -107,7 +108,7 @@ export function ProductApp() {
   const menuMcp = Boolean(desktop) && page === 'mcp' && !isSettings;
   const settingsDesktop = Boolean(desktop) && isSettings && (category === 'general' || (category !== 'integrations' && desktopPanels.includes(category)));
   const desktopPanel = menuMcp ? 'integrations' : category === 'general' ? 'desktop-behavior' : (desktopPanels.includes(category) ? category : 'models');
-  const visited = useRef({ models: false, assistant: false, desktop: false, importing: false });
+  const visited = useRef({ models: false, assistant: false, desktop: false, importing: false, library: false });
   visited.current.models ||= isSettings && ['models', 'model-roles'].includes(category);
   visited.current.assistant ||= readyForAssistant();
   visited.current.desktop ||= menuMcp || settingsDesktop;
@@ -140,6 +141,7 @@ export function ProductApp() {
     setHostReady(true);
   }, [desktop, activeSlot]);
   const ready = availability.serviceReady;
+  visited.current.library ||= ready && page === 'data';
   useEffect(() => {
     const target = sessionStorage.getItem(IMPORT_RETURN_KEY);
     if (!isSettings && target && currentPage() === target.split('?')[0]) {
@@ -225,7 +227,8 @@ export function ProductApp() {
   if (legacyMobile || (page === 'login' && !desktop)) return <React.Suspense fallback={<p role="status">正在打开页面…</p>}><ExistingPages /></React.Suspense>;
   const visibleSettings = visibleSettingItems(settingItems, filter, Boolean(desktop));
   const settingGroups = settingGroupNames(visibleSettings);
-  const showEmbedded = ready && !isSettings && !shellPages.has(page) && !menuMcp;
+  const showEmbedded = ready && !isSettings && page !== 'data' && !shellPages.has(page) && !menuMcp;
+  const showLibrary = ready && page === 'data';
   const status = maintenance.visible
     ? <StatusChip kind="busy" label={maintenance.title} onClick={() => setMaintenanceOpen(true)} />
     : mode === 'ready' && availability.databaseReady
@@ -266,7 +269,8 @@ export function ProductApp() {
       </div>
       {!isSettings && page === 'docs' && <HelpPage />}
       {ready && visited.current.importing && <ImportMaterials open={importOpen} onClose={() => setImportOpen(false)} onConfigureModels={() => { sessionStorage.setItem(IMPORT_RETURN_KEY, window.location.hash.slice(1) || 'home'); setImportOpen(false); navigate('settings-model-roles'); }} />}
-      {showEmbedded && <div className="product-existing"><ExistingPages embedded /></div>}
+      {showEmbedded && <div className="product-existing"><React.Suspense fallback={<p className="pm-empty" role="status">正在打开页面…</p>}><ExistingPages embedded /></React.Suspense></div>}
+      {visited.current.library && <div hidden={!showLibrary} className="product-existing"><div className="app"><div className="main"><React.Suspense fallback={<p className="pm-empty" role="status">正在打开知识库…</p>}><BrainDataPage product active={showLibrary} /></React.Suspense></div></div></div>}
       <div ref={bind.menu} className="product-mcp-page" hidden={!menuMcp} />
       <div ref={bind.park} className="desktop-settings-park" hidden />
       {desktop && visited.current.desktop && hostReady && host.current && createPortal(<DesktopSettings theme={desktopTheme ?? theme} panel={desktopPanel} visible={menuMcp || settingsDesktop} />, host.current)}

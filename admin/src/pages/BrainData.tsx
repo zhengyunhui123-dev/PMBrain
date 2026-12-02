@@ -70,8 +70,20 @@ function factTtlHint(validUntil: string | null | undefined): string | null {
   return `临时记忆 · 还有 ${days} 天过期`;
 }
 
-export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
-  const { overview, reload: reloadOverview } = useOverview();
+type BrowseSnapshot = {
+  rows?: BrainPageRow[];
+  facts?: BrainFactRow[];
+  folder?: LibraryFolderResponse;
+  meta: { total: number; page: number; pages: number; limit: number };
+};
+
+export function BrainDataPage({ product = false, active = true }: { product?: boolean; active?: boolean } = {}) {
+  const { overview, reload: reloadOverview } = useOverview({ enabled: !product });
+  const [browse, setBrowse] = useState<Awaited<ReturnType<typeof api.brainBrowse>>>();
+  const reloadBrowse = useCallback(async () => {
+    if (product) setBrowse(await api.brainBrowse());
+    else await reloadOverview();
+  }, [product, reloadOverview]);
   const tasks = useProductTasks();
   const previousImports = useRef(new Map<string, string>());
   const refreshingImports = useRef(false);
@@ -85,9 +97,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     const slug = params.get('slug');
     return source && slug ? { source, slug } : null;
   })());
-  const [rows, setRows] = useState<BrainPageRow[]>([]);
-  const [factRows, setFactRows] = useState<BrainFactRow[]>([]);
-  const [meta, setMeta] = useState({ total: 0, page: 1, pages: 1, limit: 10 });
+  const [snapshots, setSnapshots] = useState(() => new Map<string, BrowseSnapshot>());
   const [selected, setSelected] = useState<BrainPageRow | null>(null);
   const [selectedFact, setSelectedFact] = useState<BrainFactRow | null>(null);
   const [detail, setDetail] = useState<BrainPageDetail | null>(null);
@@ -110,20 +120,21 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
   });
   const [gotoPage, setGotoPage] = useState('1');
   const [folderScope, setFolderScope] = useState<FolderScope | null>(null);
-  const [folderData, setFolderData] = useState<LibraryFolderResponse | null>(null);
+  useEffect(() => {
+    if (browse) setFolderScope(current => current && !browse.sources.some(source => source.id === current.sourceId && source.local_path && !source.archived) ? null : current);
+  }, [browse]);
   const [multiSelect, setMultiSelect] = useState(false);
   const [picked, setPicked] = useState(new Set<string>());
   const [trashRows, setTrashRows] = useState<BrainPageRow[]>([]);
   const [trashBusy, setTrashBusy] = useState(false);
   const [trashError, setTrashError] = useState('');
   const [notice, setNotice] = useState('');
-  const [loadedScope, setLoadedScope] = useState('');
   const selectAll = useRef<HTMLInputElement>(null);
-  const listRequestId = useRef(0);
+  const requests = useRef(new Map<string, Promise<void>>());
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!product || (!selected && !selectedFact)) return;
+    if (!product || !active || (!selected && !selectedFact)) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogRef.current?.querySelector<HTMLButtonElement>('.drawer-close')?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
@@ -145,49 +156,79 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
       window.removeEventListener('keydown', onKeyDown);
       if (previous?.isConnected) previous.focus();
     };
-  }, [product, selected, selectedFact]);
+  }, [product, active, selected, selectedFact]);
+
+  useEffect(() => {
+    if (active) return;
+    setSelected(null);
+    setSelectedFact(null);
+    setTrashRows([]);
+    setMultiSelect(false);
+    setPicked(new Set());
+  }, [active]);
 
   const isFactsView = filters.view === 'facts';
   const materials = product && filters.view === 'materials';
   const directory = materials ? folderScope : null;
   const scopeKey = JSON.stringify([filters, directory]);
-  const loadRows = useCallback(async () => {
-    const requestId = ++listRequestId.current;
-    const qs = new URLSearchParams();
-    qs.set('page', String(filters.page));
-    qs.set('limit', String(filters.pageSize));
-    if (filters.source !== 'all') qs.set('source', filters.source);
-    if (filters.type !== 'all') qs.set('type', filters.type);
-    if (filters.embedded !== 'all') qs.set('embedded', filters.embedded);
-    if (filters.q.trim()) qs.set('q', filters.q.trim());
-    setPageError('');
-    if (directory) {
-      const data = await api.libraryFolder(directory.sourceId, directory.path, filters.q.trim(), filters.page, filters.pageSize);
-      if (requestId !== listRequestId.current) return;
-      setFolderData(data);
-      setRows(data.files.flatMap(file => file.row ? [file.row] : []));
-      setMeta({ total: data.total, page: data.page, pages: data.pages, limit: data.limit });
-      setLoadedScope(scopeKey);
-      return;
-    }
-    if (filters.view === 'facts') {
-      if (product) qs.set('factScope', filters.factScope);
-      const data = await api.brainFacts(`?${qs.toString()}`);
-      if (requestId !== listRequestId.current) return;
-      setFactRows(data.rows);
-      setRows([]);
-      setMeta({ total: data.total, page: data.page, pages: data.pages, limit: data.limit ?? filters.pageSize });
-      return;
-    }
-    if (filters.view !== 'all') qs.set('view', filters.view);
-    const data = await api.brainPages(`?${qs.toString()}`);
-    if (requestId !== listRequestId.current) return;
-    setRows(data.rows);
-    setFactRows([]);
-    if (filters.page > data.pages) { setFilters(previous => ({ ...previous, page: data.pages })); return; }
-    setMeta({ total: data.total, page: data.page, pages: data.pages, limit: data.limit ?? filters.pageSize });
-    setLoadedScope(scopeKey);
+  const currentScope = useRef(scopeKey);
+  currentScope.current = scopeKey;
+  const snapshot = snapshots.get(scopeKey);
+  const rows = snapshot?.rows ?? [];
+  const factRows = snapshot?.facts ?? [];
+  const folderData = snapshot?.folder;
+  const meta = snapshot?.meta ?? { total: 0, page: 1, pages: 1, limit: filters.pageSize };
+  const loadRows = useCallback(() => {
+    const pending = requests.current.get(scopeKey);
+    if (pending) return pending;
+    const read = async (): Promise<BrowseSnapshot> => {
+      const qs = new URLSearchParams({ page: String(filters.page), limit: String(filters.pageSize) });
+      if (filters.source !== 'all') qs.set('source', filters.source);
+      if (filters.type !== 'all') qs.set('type', filters.type);
+      if (filters.embedded !== 'all') qs.set('embedded', filters.embedded);
+      if (filters.q.trim()) qs.set('q', filters.q.trim());
+      if (directory) {
+        const data = await api.libraryFolder(directory.sourceId, directory.path, filters.q.trim(), filters.page, filters.pageSize);
+        return { folder: data, rows: data.files.flatMap(file => file.row ? [file.row] : []), meta: { total: data.total, page: data.page, pages: data.pages, limit: data.limit } };
+      }
+      if (filters.view === 'facts') {
+        if (product) qs.set('factScope', filters.factScope);
+        const { rows: facts, total, page, pages, limit } = await api.brainFacts(`?${qs}`);
+        return { facts, meta: { total, page, pages, limit: limit ?? filters.pageSize } };
+      }
+      if (filters.view !== 'all') qs.set('view', filters.view);
+      if (product) qs.set('compact', '1');
+      const { rows: pagesRows, total, page, pages, limit } = await api.brainPages(`?${qs}`);
+      return { rows: pagesRows, meta: { total, page, pages, limit: limit ?? filters.pageSize } };
+    };
+    const request = read().then(data => {
+      if (requests.current.get(scopeKey) !== request) return;
+      setSnapshots(previous => {
+        const next = new Map(previous);
+        next.delete(scopeKey);
+        next.set(scopeKey, data);
+        if (next.size > 32) next.delete(next.keys().next().value!);
+        return next;
+      });
+      if (currentScope.current === scopeKey) {
+        setPageError('');
+        if (!directory && filters.view !== 'facts' && filters.page > data.meta.pages) setFilters(previous => ({ ...previous, page: data.meta.pages }));
+      }
+    }).catch(error => {
+      if (requests.current.get(scopeKey) === request && currentScope.current === scopeKey) setPageError(error instanceof Error ? error.message : String(error));
+      throw error;
+    }).finally(() => {
+      if (requests.current.get(scopeKey) === request) requests.current.delete(scopeKey);
+    });
+    requests.current.set(scopeKey, request);
+    return request;
   }, [filters, product, directory, scopeKey]);
+
+  const refreshAfterMutation = () => {
+    requests.current.clear();
+    setSnapshots(new Map());
+    return loadRows();
+  };
 
   useEffect(() => {
     const imports = tasks.rows.filter(run => run.kind === 'import_path');
@@ -197,57 +238,57 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
   }, [tasks.rows]);
   useEffect(() => {
     const terminal = finishingImports.filter(run => !reconciledImports.current.has(run.id));
-    if ((!activeImports.length && !terminal.length) || refreshingImports.current) return;
+    if (!active || ((!activeImports.length || directory) && !terminal.length) || refreshingImports.current) return;
     refreshingImports.current = true;
     void loadRows().then(() => {
       terminal.forEach(run => reconciledImports.current.add(run.id));
       if (terminal.some(run => run.status === 'completed')) setFinishingImports(current => current.filter(run => run.status !== 'completed' || !terminal.some(finished => finished.id === run.id)));
-      if (terminal.length) void reloadOverview();
-    }).catch(error => setPageError(String(error))).finally(() => { refreshingImports.current = false; });
-  }, [tasks.rows, finishingImports, loadRows, reloadOverview]);
+      if (terminal.length) void reloadBrowse().catch(() => undefined);
+    }).catch(() => undefined).finally(() => { refreshingImports.current = false; });
+  }, [active, tasks.rows, finishingImports, directory, loadRows, reloadBrowse]);
 
   const importingRows = directory ? [] : pendingMaterialRows([...activeImports, ...finishingImports], tasks.imports, rows, filters);
   const visibleRows = rows.filter(row => !importingRows.some(pending => pending.existing === row));
-  const fileRows = directory && loadedScope === scopeKey ? folderData?.files ?? [] : [];
-  const selectableRows = materials && loadedScope === scopeKey && !pageError ? visibleRows : [];
+  const fileRows = folderData?.files ?? [];
+  const selectableRows = materials && snapshot && !pageError ? visibleRows : [];
   const selectedRows = selectableRows.filter(row => picked.has(materialKey(row)));
   useEffect(() => {
     if (selectAll.current) selectAll.current.indeterminate = selectedRows.length > 0 && selectedRows.length < selectableRows.length;
   }, [selectedRows.length, selectableRows.length, multiSelect]);
   useEffect(() => {
-    if (!materials) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden') void loadRows().catch(error => setPageError(error instanceof Error ? error.message : String(error)));
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [materials, loadRows]);
+    if (!active || !materials) return;
+    const refresh = () => { if (document.visibilityState !== 'hidden') void loadRows().catch(() => undefined); };
+    const timer = window.setInterval(refresh, 5000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [active, materials, loadRows]);
 
   const selectFolder = (scope: FolderScope | null) => {
     setPicked(new Set());
     setNotice('');
     setFolderScope(scope);
-    setFolderData(null);
-    setRows([]);
     setFilters(current => ({ ...current, source: 'all', type: 'all', embedded: 'all', page: 1 }));
-    void reloadOverview();
   };
 
   useEffect(() => {
-    const refresh = () => { void Promise.all([loadRows(), reloadOverview()]).catch(error => setPageError(error instanceof Error ? error.message : String(error))); };
+    if (!active) return;
+    const refresh = () => { void Promise.all([loadRows(), reloadBrowse()]).catch(() => undefined); };
     window.addEventListener('pmbrain:materials-imported', refresh);
     return () => window.removeEventListener('pmbrain:materials-imported', refresh);
-  }, [loadRows, reloadOverview]);
+  }, [active, loadRows, reloadBrowse]);
 
   useEffect(() => {
-    void loadRows().catch(error => {
-      const message = error instanceof Error ? error.message : String(error);
-      setPageError(message);
-      if (filters.view === 'facts') {
-        setFactRows([]);
-        setMeta({ total: 0, page: 1, pages: 1, limit: filters.pageSize });
-      }
-    });
-  }, [loadRows]);
+    if (!active) return;
+    setPageError('');
+    void loadRows().catch(() => undefined);
+  }, [active, loadRows]);
+
+  useEffect(() => {
+    if (active && product) void reloadBrowse().catch(error => setPageError(error instanceof Error ? error.message : String(error)));
+  }, [active, product, reloadBrowse]);
 
   useEffect(() => {
     const target = initialGraphTarget.current;
@@ -261,19 +302,27 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
   }, [rows, selected, product]);
 
   useEffect(() => {
-    const target = initialGraphTarget.current;
-    if (!product || !target) return;
-    let active = true;
-    const query = new URLSearchParams({ source: target.source, q: target.slug });
-    void api.brainPages(`?${query}`).then(data => {
-      if (!active) return;
-      const match = data.rows.find(row => row.source_id === target.source && row.slug === target.slug);
-      if (match) setSelected(match);
-      initialGraphTarget.current = null;
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#data`);
-    }).catch(error => { if (active) setPageError(error instanceof Error ? error.message : String(error)); });
-    return () => { active = false; };
-  }, [product]);
+    if (!product || !active) return;
+    let live = true;
+    const openTarget = () => {
+      const hash = window.location.hash;
+      const [page, query = ''] = hash.split('?');
+      if (page !== '#data') return;
+      const params = new URLSearchParams(query);
+      const source = params.get('source');
+      const slug = params.get('slug');
+      if (!source || !slug) return;
+      void api.brainPages(`?${new URLSearchParams({ source, q: slug, compact: '1' })}`).then(data => {
+        if (!live || window.location.hash !== hash) return;
+        const match = data.rows.find(row => row.source_id === source && row.slug === slug);
+        if (match) setSelected(match);
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#data`);
+      }).catch(error => { if (live && window.location.hash === hash) setPageError(error instanceof Error ? error.message : String(error)); });
+    };
+    openTarget();
+    window.addEventListener('hashchange', openTarget);
+    return () => { live = false; window.removeEventListener('hashchange', openTarget); };
+  }, [product, active]);
 
   useEffect(() => {
     if (selectedFact) {
@@ -315,8 +364,8 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
 
   const types = useMemo(() => {
     if (filters.view === 'facts') return [...FACT_KINDS];
-    return Object.keys(overview?.stats.pages_by_type ?? {}).filter(type => knowledgePageViewAllowsType(filters.view, type)).sort();
-  }, [overview, filters.view]);
+    return (browse?.types ?? Object.keys(overview?.stats.pages_by_type ?? {})).filter(type => knowledgePageViewAllowsType(filters.view, type)).sort();
+  }, [browse, overview, filters.view]);
   const chunkBlocks = useMemo(() => {
     if (chunks.length > 0) return chunks.map(chunk => ({ index: chunk.chunk_index, embedded: chunk.embedded }));
     if (!selected) return [];
@@ -400,7 +449,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
       if (materials) await api.trashLibraryMaterials([{ sourceId: selected.source_id, slug: selected.slug }]);
       else await api.deleteBrainPage(selected.source_id, selected.slug);
       setSelected(null);
-      await loadRows();
+      await refreshAfterMutation();
     } catch (error) {
       setPageError(error instanceof Error ? error.message : String(error));
     }
@@ -411,7 +460,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     setPageError('');
     try {
       await api.restoreBrainPage(selected.source_id, selected.slug);
-      await loadRows();
+      await refreshAfterMutation();
       setSelected(null);
     } catch (error) {
       setPageError(error instanceof Error ? error.message : String(error));
@@ -434,14 +483,14 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     setTrashRows([]);
     setMultiSelect(false);
     setPicked(new Set());
-    setRows([]);
-    await loadRows().catch(error => setPageError(error instanceof Error ? error.message : String(error)));
+    await refreshAfterMutation().catch(() => undefined);
   };
 
-  const browseSources = overview?.sources.filter(source => source.local_path && !source.archived) ?? [];
+  const sources = useMemo(() => browse?.sources ?? overview?.sources ?? [], [browse, overview]);
+  const browseSources = useMemo(() => sources.filter(source => source.local_path && !source.archived), [sources]);
   const currentFolder = directory && browseSources.find(source => source.id === directory.sourceId);
   const fileByPage = new Map(fileRows.flatMap(file => file.row ? [[materialKey(file.row), file] as const] : []));
-  const materialRows = directory ? fileRows.flatMap(file => file.row ? [file.row] : []) : materials && loadedScope !== scopeKey ? [] : visibleRows;
+  const materialRows = directory ? rows : visibleRows;
   const batch = materials && multiSelect;
   const renderFilters = () => <div className="filter-bar">
     {product ? <label className="library-search"><Search size={16} aria-hidden="true" /><input aria-label="搜索知识" value={filters.q} onChange={e => {
@@ -450,7 +499,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
     {materials ? !batch && <button type="button" className="library-secondary" onClick={() => { setNotice(''); setMultiSelect(true); }}>批量删除</button> : <>
       <select aria-label="数据源筛选" value={filters.source} onChange={e => setFilters(f => ({ ...f, source: e.target.value, page: 1 }))}>
         <option value="all">{product ? '全部数据源' : '全部 source'}</option>
-        {overview?.sources.map(s => <option key={s.id} value={s.id}>{product ? sourceLabel(s) : s.id}</option>)}
+        {sources.map(s => <option key={s.id} value={s.id}>{product ? sourceLabel(s) : s.id}</option>)}
       </select>
       <select aria-label="类型筛选" value={filters.type} onChange={e => setFilters(f => ({ ...f, type: e.target.value, page: 1 }))}>
         <option value="all">{isFactsView ? '全部事实类型' : '全部类型'}</option>
@@ -503,9 +552,6 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                 setSelected(null);
                 setSelectedFact(null);
                 setPageError('');
-                setFactRows([]);
-                setRows([]);
-                setMeta({ total: 0, page: 1, pages: 1, limit: filters.pageSize });
                 setFilters(current => ({ ...current, view: value, type: 'all', page: 1, ...(value === 'materials' && product ? { source: 'all', embedded: 'all' } : {}) }));
               }}
             >{label}</button>
@@ -516,9 +562,9 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
         {filters.view === 'structured' && <p className="trash-retention-note">{product ? '从资料中整理出的人物、组织机构、项目、概念和笔记。' : '实体识别、快速维护或深度整理生成的人物、组织机构、项目、概念和整理笔记，按已保存的加工来源分类。'}</p>}
         {filters.view === 'facts' && <p className="trash-retention-note">{product ? '可查看事实和出处。常用事实收起低价值的旧自动记录，切换筛选可查看全部记录。' : '事实来自 facts 热记忆表，不是 Markdown 页面。由 remember / extract_facts / Dream 写入，可被 recall 读回。'}</p>}
         <div className={materials ? 'library-material-grid' : undefined}>
-          {materials && <LibraryFolders sources={browseSources} scope={directory} currentFolders={loadedScope === scopeKey ? folderData?.folders : undefined} onSelect={selectFolder} />}
+          {product && <LibraryFolders visible={materials} active={active && materials} sources={browseSources} scope={directory} currentFolders={folderData?.folders} onSelect={selectFolder} onConnected={reloadBrowse} />}
           <div className={materials ? 'library-material-results' : undefined}>
-        {directory && <div className="library-folder-current"><strong title={currentFolder ? `${currentFolder.local_path}${directory.path ? '/' + directory.path : ''}` : undefined}>{currentFolder?.name || directory.sourceId}{directory.path && ` / ${directory.path.replaceAll('/', ' / ')}`}</strong>{folderData?.auto && loadedScope === scopeKey && folderSyncStatus(folderData)}</div>}
+        {directory && <div className="library-folder-current"><strong title={currentFolder ? `${currentFolder.local_path}${directory.path ? '/' + directory.path : ''}` : undefined}>{currentFolder?.name || directory.sourceId}{directory.path && ` / ${directory.path.replaceAll('/', ' / ')}`}</strong>{folderData?.auto && folderSyncStatus(folderData)}</div>}
         {renderFilters()}
         {notice && <p className="library-bulk-note" role="status">{notice}</p>}
         {batch && <div className="library-bulk-bar"><strong role="status">已选 {selectedRows.length} 份</strong><div><button type="button" onClick={() => { setMultiSelect(false); setPicked(new Set()); }}>退出多选</button><button type="button" className="library-trash-action" disabled={!selectedRows.length} onClick={() => { setTrashError(''); setTrashRows(selectedRows); }}>移到回收站</button></div></div>}
@@ -542,7 +588,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
               return <tr key={`import:${row.id}`} className="material-import-row" aria-label={`导入 ${row.name}`}>
                 {batch && <td className="library-check" />}
                 <td><span className="library-data-line">{product && <span className="library-icon"><FileText size={17} /></span>}<span><b>{row.name}</b><span className={row.error ? 'pm-error-text' : 'pm-muted'}>{stage}{row.run?.id.startsWith('task-') && <button type="button" className="material-task-link" onClick={() => taskLink(row.run!)}>查看任务</button>}</span></span></span></td>
-                <td>{overview?.sources.some(source => source.id === row.sourceId) ? sourceLabel(overview.sources.find(source => source.id === row.sourceId)) : row.sourceId}</td>
+                <td>{sources.some(source => source.id === row.sourceId) ? sourceLabel(sources.find(source => source.id === row.sourceId)) : row.sourceId}</td>
                 <td>{row.type ? <span className="pm-pill">{row.type === 'directory' ? '目录' : pageTypeLabel(row.type)}</span> : '—'}</td>
                 {!product && <td>{waiting ? <span className="material-cell-progress" role="status" aria-label="知识分块处理中"><LoaderCircle size={16} /></span> : row.existing?.chunk_count ?? '—'}</td>}
                 {!product && <td>{waiting ? <span className="material-cell-progress" role="status" aria-label="向量化处理中"><LoaderCircle size={16} /></span> : row.existing ? `${row.existing.embedded_chunks}/${row.existing.chunk_count}` : '—'}</td>}
@@ -557,7 +603,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                     <td colSpan={product ? 5 : 6}>
                       <div className="pm-empty compact-empty">
                         {pageError
-                          ? '事实列表读取失败，见上方错误。'
+                          ? '事实列表读取失败，见上方错误。' : !snapshot ? '正在读取事实…'
                           : product ? '还没有可显示的热记忆事实。对话和知识整理中记下的事实会出现在这里。' : '还没有可显示的热记忆事实。Agent 调用 remember，或对会话页执行 extract_facts 后会出现在这里。'}
                       </div>
                     </td>
@@ -583,7 +629,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                     {row.expired_at ? <span className="pm-muted">已失效</span> : factTtlHint(row.valid_until) ? <span className="pm-muted">{factTtlHint(row.valid_until)}</span> : null}
                     </span></span>
                   </td>
-                  <td>{product && overview?.sources.some(source => source.id === row.source_id) ? sourceLabel(overview.sources.find(source => source.id === row.source_id)) : row.source_id}</td>
+                  <td>{product && sources.some(source => source.id === row.source_id) ? sourceLabel(sources.find(source => source.id === row.source_id)) : row.source_id}</td>
                   <td><span className="pm-pill">{factKindLabel(row.kind)}</span></td>
                   {!product && <td>{row.entity_slug || '—'}</td>}
                   {!product && <td>{row.embedded ? '1/1' : '0/1'}</td>}
@@ -611,7 +657,7 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
                   setPicked(previous => { const next = new Set(previous); if (checked) next.add(materialKey(row)); else next.delete(materialKey(row)); return next; });
                 }} /></td>}
                 <td><span className="library-data-line">{product && <span className="library-icon">{filters.view === 'structured' ? <Link2 size={17} /> : <FileText size={17} />}</span>}<span><b>{fileByPage.get(materialKey(row))?.name ?? (row.title || row.slug)}</b>{!directory && <span className="pm-muted mono">{materials && row.preview ? row.preview.split(/\r?\n/).find(line => line.trim() && !line.trim().startsWith('#'))?.trim().slice(0, 100) || row.slug : row.slug}</span>}</span></span></td>
-                <td>{directory ? directory.path.split('/').at(-1) || currentFolder?.name || directory.sourceId : overview?.sources.some(source => source.id === row.source_id) ? sourceLabel(overview.sources.find(source => source.id === row.source_id)) : row.source_id}</td>
+                <td>{directory ? directory.path.split('/').at(-1) || currentFolder?.name || directory.sourceId : sources.some(source => source.id === row.source_id) ? sourceLabel(sources.find(source => source.id === row.source_id)) : row.source_id}</td>
                 <td><span className="pm-pill" title={pageTypeTitle(row.type)}>{pageTypeLabel(row.type)}</span></td>
                 {!product && <td>{row.chunk_count}</td>}
                 {!product && <td>{row.embedded_chunks}/{row.chunk_count}</td>}
@@ -624,14 +670,14 @@ export function BrainDataPage({ product = false }: { product?: boolean } = {}) {
               <td>{directory.path.split('/').at(-1) || currentFolder?.name || directory.sourceId}</td><td><span className="pm-pill">{file.name.split('.').length > 1 ? file.name.split('.').at(-1)?.toUpperCase() : '文件'}</span></td><td>—</td>
               <td>{folderFileStatus(file)}</td>
             </tr>)}
-            {product && !isFactsView && !materialRows.length && !fileRows.length && !importingRows.length && <tr><td colSpan={batch ? 6 : 5}><div className="pm-empty compact-empty library-empty"><FileText size={28} aria-hidden="true" /><strong>{pageError ? '知识列表读取失败' : filters.view === 'trash' ? '回收站是空的' : '没有符合条件的内容'}</strong><span>{pageError ? '请查看上方错误信息。' : filters.view === 'trash' ? '移出的内容会在这里保留 3 天。' : directory && !filters.q && folderData?.folders.length ? '选择左侧的子文件夹查看资料。' : '换个关键词，或调整上方筛选条件。'}</span></div></td></tr>}
+            {product && !isFactsView && !materialRows.length && !fileRows.length && !importingRows.length && <tr><td colSpan={batch ? 6 : 5}><div className="pm-empty compact-empty library-empty">{!snapshot && !pageError ? <span role="status">正在读取{materials ? '资料' : '知识'}…</span> : <><FileText size={28} aria-hidden="true" /><strong>{pageError ? '知识列表读取失败' : filters.view === 'trash' ? '回收站是空的' : '没有符合条件的内容'}</strong><span>{pageError ? '请查看上方错误信息。' : filters.view === 'trash' ? '移出的内容会在这里保留 3 天。' : directory && !filters.q && folderData?.folders.length ? '选择左侧的子文件夹查看资料。' : '换个关键词，或调整上方筛选条件。'}</span></>}</div></td></tr>}
           </tbody>
         </table></div>
-        {renderPagination()}
+        {(snapshot || importingRows.length > 0) && renderPagination()}
           </div>
         </div>
       </div>
-      {!!trashRows.length && <LibraryTrashDialog titles={trashRows.map(row => row.title || row.slug)} busy={trashBusy} error={trashError} onClose={() => setTrashRows([])} onConfirm={() => void trashSelected()} />}
+      {active && !!trashRows.length && <LibraryTrashDialog titles={trashRows.map(row => row.title || row.slug)} busy={trashBusy} error={trashError} onClose={() => setTrashRows([])} onConfirm={() => void trashSelected()} />}
       {selectedFact && (
         <>
           <div className="drawer-overlay" onClick={() => setSelectedFact(null)} />

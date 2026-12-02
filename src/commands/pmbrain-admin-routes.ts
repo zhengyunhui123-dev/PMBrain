@@ -65,6 +65,7 @@ import {
 import {
   executePreview,
   getAdminBrainOverview,
+  getAdminBrainBrowse,
   getAdminBrainFact,
   getAdminBrainPageDetail,
   getAdminBrainPageChunks,
@@ -219,8 +220,8 @@ export interface PmbrainAdminRouteOptions {
   productTasks: ProductTaskRuntime;
 }
 
-import { connectLibraryFolder, createLibraryFolderScheduler, readLibraryFolder, restoreLibraryMaterialPath, trashLibraryMaterials } from './admin-library-folders.ts';
-import { LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashRequestSchema, LibraryTrashResponseSchema } from '../../shared/contracts/brain.ts';
+import { connectLibraryFolder, createLibraryFolderScheduler, readLibraryChildren, readLibraryFolder, restoreLibraryMaterialPath, trashLibraryMaterials } from './admin-library-folders.ts';
+import { BrainBrowseResponseSchema, LibraryChildrenResponseSchema, LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashRequestSchema, LibraryTrashResponseSchema } from '../../shared/contracts/brain.ts';
 
 export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
   checkScheduledDream: (now?: Date) => Promise<void>;
@@ -367,6 +368,14 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
       }));
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : 'overview_failed' });
+    }
+  });
+
+  app.get('/admin/api/brain/browse', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      sendAdminContract(res, BrainBrowseResponseSchema, await getAdminBrainBrowse(engine));
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'browse_failed' });
     }
   });
 
@@ -1359,7 +1368,12 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
     const { path, q, page, limit } = req.query;
     const pageSize = [10, 20, 40].includes(Number(limit)) ? Number(limit) : 10;
     try {
-      const data = await readLibraryFolder(engine, String(sourceId), typeof path === 'string' ? path : '', typeof q === 'string' ? q : '', Math.max(1, parseInt(String(page), 10) || 1), pageSize);
+      const parent = typeof path === 'string' ? path : '';
+      if (req.query.tree === '1') {
+        sendAdminContract(res, LibraryChildrenResponseSchema, await readLibraryChildren(engine, String(sourceId), parent));
+        return;
+      }
+      const data = await readLibraryFolder(engine, String(sourceId), parent, typeof q === 'string' ? q : '', Math.max(1, parseInt(String(page), 10) || 1), pageSize, req.query.compact === '1');
       sendAdminContract(res, LibraryFolderResponseSchema, data);
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'folder_read_failed' });
@@ -1395,6 +1409,7 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
         embedded: req.query.embedded as string | undefined,
         page: req.query.page as string | undefined,
         limit: req.query.limit as string | undefined,
+        compact: req.query.compact === '1',
       }));
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : 'pages_failed' });

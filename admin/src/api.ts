@@ -122,7 +122,7 @@ async function apiUploadFile<T>(path: string, file: File, schema: ContractParser
   return schema.parse(await res.json()) as T;
 }
 
-import { LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashResponseSchema } from '../../shared/contracts/brain.ts';
+import { BrainBrowseResponseSchema, LibraryChildrenResponseSchema, LibraryConnectResponseSchema, LibraryFolderResponseSchema, LibraryTrashResponseSchema, type LibraryFolderResponse } from '../../shared/contracts/brain.ts';
 
 export const api = {
   login: (token: string) => apiFetch('/admin/login', { method: 'POST', body: JSON.stringify({ token }) }),
@@ -141,9 +141,13 @@ export const api = {
   ),
   theme: () => apiFetch('/admin/api/theme'),
   docs: () => apiFetch('/admin/api/docs'),
-  libraryFolder: (sourceId: string, path: string, q = '', page = 1, limit = 10) => {
-    const query = new URLSearchParams({ path, q, page: String(page), limit: String(limit) });
-    return apiFetch(`/admin/api/library/folders/${encodeURIComponent(sourceId)}?${query}`, undefined, LibraryFolderResponseSchema);
+  brainBrowse: () => apiFetch<ReturnType<typeof BrainBrowseResponseSchema.parse>>('/admin/api/brain/browse', undefined, BrainBrowseResponseSchema),
+  libraryChildren: (sourceId: string, path: string) => apiFetch<ReturnType<typeof LibraryChildrenResponseSchema.parse>>(
+    `/admin/api/library/folders/${encodeURIComponent(sourceId)}?${new URLSearchParams({ path, tree: '1' })}`, undefined, LibraryChildrenResponseSchema,
+  ),
+  libraryFolder: (sourceId: string, path: string, q: string, page: number, limit: number) => {
+    const query = new URLSearchParams({ path, q, page: String(page), limit: String(limit), compact: '1' });
+    return apiFetch<LibraryFolderResponse>(`/admin/api/library/folders/${encodeURIComponent(sourceId)}?${query}`, undefined, LibraryFolderResponseSchema);
   },
   connectLibraryFolder: (path: string) => apiFetch('/admin/api/library/folders', { method: 'POST', body: JSON.stringify({ path }) }, LibraryConnectResponseSchema),
   trashLibraryMaterials: (pages: Array<{ sourceId: string; slug: string }>) => apiFetch('/admin/api/library/trash', { method: 'POST', body: JSON.stringify({ pages }) }, LibraryTrashResponseSchema),

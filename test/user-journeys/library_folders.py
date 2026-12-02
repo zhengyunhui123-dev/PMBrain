@@ -80,8 +80,17 @@ def run(artifacts):
                 page = context.new_page()
                 errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)))
+                held_first = []
+                def hold_first(route):
+                    held_first.append(route)
+                page.route('**/admin/api/brain/pages?**', hold_first)
                 page.goto(origin + '/admin/#data')
                 print('Opened', origin + '/admin/#data', flush=True)
+                expect(page.get_by_text('正在读取资料…', exact=True)).to_be_visible(timeout=10000)
+                expect(page.get_by_text('没有符合条件的内容', exact=True)).to_have_count(0)
+                for request in held_first[:]:
+                    request.continue_()
+                page.unroute('**/admin/api/brain/pages?**', hold_first)
                 tree = page.get_by_role('navigation', name='资料目录')
                 expect(tree.get_by_role('button', name='全部资料')).to_be_visible()
                 expect(page.get_by_role('tab', name='原始资料')).to_have_attribute('aria-selected', 'true')
@@ -95,6 +104,31 @@ def run(artifacts):
                 tree.get_by_role('button', name='会议纪要', exact=True).click()
                 expect(page.get_by_role('row', name='查看 项目甲').get_by_text('已入库')).to_be_visible(timeout=45000)
                 expect(page.get_by_role('row', name='查看 项目乙').get_by_text('已入库')).to_be_visible()
+                tree.get_by_role('button', name='折叠测试资料').click()
+                with page.expect_response(lambda response: 'tree=1' in response.url and '/admin/api/library/folders/' in response.url) as children:
+                    tree.get_by_role('button', name='展开测试资料').click()
+                assert children.value.json() == {'folders': ['会议纪要']}
+                navigation = page.get_by_role('navigation', name='PMBrain 主导航')
+                def navigation_style():
+                    return navigation.get_by_role('button', name='首页').evaluate('button => { const style = getComputedStyle(button); return [style.fontSize, style.fontFamily, getComputedStyle(button.querySelector("svg")).width, button.closest("aside").getBoundingClientRect().width]; }')
+                library_style = navigation_style()
+                navigation.get_by_role('button', name='知识图谱').click()
+                expect(page.get_by_role('heading', name='知识图谱')).to_be_visible()
+                graph_style = navigation_style()
+                (meetings / '离开时新增.md').write_text('# 离开时新增\n\n后台刷新应发现这份资料。', encoding='utf-8')
+                held = []
+                def hold_refresh(route):
+                    held.append(route)
+                page.route('**/admin/api/library/folders/*', hold_refresh)
+                navigation.get_by_role('button', name='知识库').click()
+                expect(tree.get_by_role('button', name='会议纪要', exact=True)).to_be_visible(timeout=2500)
+                expect(page.get_by_role('row', name='查看 项目甲').get_by_text('已入库')).to_be_visible(timeout=2500)
+                assert graph_style == library_style, (graph_style, library_style)
+                for request in held[:]:
+                    request.continue_()
+                page.unroute('**/admin/api/library/folders/*', hold_refresh)
+                expect(page.get_by_role('row', name='查看 离开时新增').get_by_text('已入库')).to_be_visible(timeout=55000)
+                print('Cached folder and shared graph navigation passed', flush=True)
                 def file_row(name):
                     return page.get_by_text(name, exact=True).locator('xpath=ancestor::tr')
                 for name in ['报告.pdf', '备忘.docx', '汇总.xlsx', '图片.png']:

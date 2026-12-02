@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Folder, List, Plus } from 'lucide-react';
 import { api } from '../api';
 import { desktopApi } from '../lib/product-fetch';
@@ -8,35 +8,73 @@ export type FolderScope = { sourceId: string; path: string };
 
 const folderKey = (sourceId: string, path: string) => JSON.stringify([sourceId, path]);
 
-export function LibraryFolders({ sources, scope, currentFolders, onSelect }: {
-  sources: SourceSummary[];
+export function LibraryFolders({ visible, active, sources, scope, currentFolders, onSelect, onConnected }: {
+  visible: boolean;
+  active: boolean;
+  sources: Pick<SourceSummary, 'id' | 'name'>[];
   scope: FolderScope | null;
   currentFolders: string[] | undefined;
   onSelect: (scope: FolderScope | null) => void;
+  onConnected: () => Promise<void>;
 }) {
-  const [opened, setOpened] = useState(new Set<string>());
+  const [opened, setOpened] = useState(new Map<string, FolderScope>());
   const [children, setChildren] = useState<Record<string, string[]>>({});
   const [folderError, setFolderError] = useState('');
   const [busy, setBusy] = useState(false);
   const [pathOpen, setPathOpen] = useState(false);
   const [path, setPath] = useState('');
   const [connected, setConnected] = useState<{ id: string; name: string }>();
+  const pending = useRef(new Map<string, Promise<void>>());
+
+  const saveChildren = useCallback((key: string, folders: string[]) => {
+    setChildren(previous => previous[key]?.length === folders.length && folders.every((name, index) => previous[key][index] === name)
+      ? previous : { ...previous, [key]: folders });
+  }, []);
+  useEffect(() => {
+    if (scope && currentFolders) saveChildren(folderKey(scope.sourceId, scope.path), currentFolders);
+  }, [scope, currentFolders, saveChildren]);
+
+  const loadChildren = useCallback((sourceId: string, path: string) => {
+    const key = folderKey(sourceId, path);
+    const existing = pending.current.get(key);
+    if (existing) return existing;
+    const request = api.libraryChildren(sourceId, path).then(result => saveChildren(key, result.folders)).finally(() => pending.current.delete(key));
+    pending.current.set(key, request);
+    return request;
+  }, [saveChildren]);
 
   useEffect(() => {
-    if (scope && currentFolders) setChildren(previous => ({ ...previous, [folderKey(scope.sourceId, scope.path)]: currentFolders }));
-  }, [scope, currentFolders]);
+    if (!active || !opened.size) return;
+    let live = true;
+    let checking = false;
+    const refresh = async () => {
+      if (checking || document.visibilityState === 'hidden') return;
+      checking = true;
+      try {
+        for (const folder of opened.values()) {
+          if (!live) break;
+          if (folder.sourceId === scope?.sourceId && folder.path === scope.path) continue;
+          const parts = folder.path ? folder.path.split('/') : [];
+          if (!parts.every((_, index) => opened.has(folderKey(folder.sourceId, parts.slice(0, index).join('/'))))) continue;
+          if (sources.some(source => source.id === folder.sourceId)) await loadChildren(folder.sourceId, folder.path).catch(() => undefined);
+        }
+      } finally { checking = false; }
+    };
+    const timer = window.setInterval(() => void refresh(), 15000);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [active, opened, sources, scope, loadChildren]);
 
   const toggle = async (sourceId: string, path: string) => {
     const key = folderKey(sourceId, path);
     if (opened.has(key)) {
-      setOpened(previous => { const next = new Set(previous); next.delete(key); return next; });
+      setOpened(previous => { const next = new Map(previous); next.delete(key); return next; });
       return;
     }
+    setOpened(previous => new Map(previous).set(key, { sourceId, path }));
+    if (scope?.sourceId === sourceId && scope.path === path && currentFolders) return;
     setFolderError('');
     try {
-      const result = await api.libraryFolder(sourceId, path);
-      setChildren(previous => ({ ...previous, [key]: result.folders }));
-      setOpened(previous => new Set(previous).add(key));
+      await loadChildren(sourceId, path);
     } catch (error) {
       setFolderError(error instanceof Error ? error.message : String(error));
     }
@@ -52,10 +90,11 @@ export function LibraryFolders({ sources, scope, currentFolders, onSelect }: {
       if (!selected) return;
       const { sourceId } = await api.connectLibraryFolder(selected);
       setConnected({ id: sourceId, name: selected.split(/[\\/]/).filter(Boolean).at(-1) || sourceId });
-      setOpened(previous => new Set(previous).add(folderKey(sourceId, '')));
+      setOpened(previous => new Map(previous).set(folderKey(sourceId, ''), { sourceId, path: '' }));
       setPath('');
       setPathOpen(false);
       onSelect({ sourceId, path: '' });
+      void onConnected().then(() => setConnected(undefined)).catch(error => setFolderError(error instanceof Error ? error.message : String(error)));
     } catch (error) {
       setFolderError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -78,7 +117,7 @@ export function LibraryFolders({ sources, scope, currentFolders, onSelect }: {
   };
 
   const roots = connected && !sources.some(source => source.id === connected.id) ? [...sources, connected] : sources;
-  return <nav className="library-folders" aria-label="资料目录">
+  return <nav hidden={!visible} className="library-folders" aria-label="资料目录">
     <ul><li className="library-folder-node"><button type="button" aria-current={!scope ? 'true' : undefined} onClick={() => onSelect(null)}><List size={15} /><span>全部资料</span></button></li>
       {roots.map(source => renderFolder(source.id, '', source.name || source.id))}</ul>
     {pathOpen ? <form className="library-folder-path" onSubmit={event => { event.preventDefault(); void connect(); }}>

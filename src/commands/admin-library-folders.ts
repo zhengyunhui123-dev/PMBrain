@@ -47,7 +47,9 @@ export async function connectLibraryFolder(engine: BrainEngine, path: string): P
   });
 }
 
-export async function readLibraryFolder(engine: BrainEngine, sourceId: string, parent: string, query: string, page: number, limit: number) {
+const libraryNameOrder = new Intl.Collator('zh-CN', { numeric: true });
+
+async function resolveLibraryDirectory(engine: BrainEngine, sourceId: string, parent: string) {
   const source = await fetchSource(engine, sourceId);
   if (!source?.local_path || source.archived) throw new Error('资料文件夹已不可用。');
   const parts = parent ? parent.split('/') : [];
@@ -63,9 +65,21 @@ export async function readLibraryFolder(engine: BrainEngine, sourceId: string, p
   directory = await realpath(directory);
   const relativePath = relative(root, directory);
   if (isAbsolute(relativePath) || relativePath === '..' || relativePath.startsWith(`..${sep}`)) throw new Error('资料目录路径无效。');
-  const entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+  return { source, directory };
+}
+
+export async function readLibraryChildren(engine: BrainEngine, sourceId: string, parent: string) {
+  const { directory } = await resolveLibraryDirectory(engine, sourceId, parent);
+  const entries = await readdir(directory, { withFileTypes: true });
+  return { folders: entries.filter(entry => entry.isDirectory() && pruneDir(entry.name)).map(entry => entry.name).sort(libraryNameOrder.compare) };
+}
+
+export async function readLibraryFolder(engine: BrainEngine, sourceId: string, parent: string, query: string, page: number, limit: number, compact = false) {
+  const { source, directory } = await resolveLibraryDirectory(engine, sourceId, parent);
+  const entries = (await readdir(directory, { withFileTypes: true })).sort((a, b) => libraryNameOrder.compare(a.name, b.name));
   const folders = entries.filter(entry => entry.isDirectory() && pruneDir(entry.name)).map(entry => entry.name);
-  const names = entries.filter(entry => entry.isFile() && !entry.name.startsWith('.') && entry.name.toLowerCase().includes(query.toLowerCase())).map(entry => entry.name);
+  const search = query.toLowerCase();
+  const names = entries.filter(entry => entry.isFile() && !entry.name.startsWith('.') && entry.name.toLowerCase().includes(search)).map(entry => entry.name);
   const pages = Math.max(1, Math.ceil(names.length / limit));
   page = Math.min(page, pages);
   const visible = names.slice((page - 1) * limit, page * limit);
@@ -75,7 +89,7 @@ export async function readLibraryFolder(engine: BrainEngine, sourceId: string, p
   const view = adminKnowledgeViewFilter('materials', viewParams)!.replace(/\$(\d+)/g, (_, index) => `$${Number(index) + params.length}`);
   const rows = paths.length ? await engine.executeRaw<BrainPageRow & { file_path: string }>(`
     SELECT p.id, p.slug, p.title, p.source_id, p.type, p.updated_at::text, p.deleted_at::text,
-           p.frontmatter, LEFT(p.compiled_truth, 8000) AS preview, 0 AS tag_count,
+           ${compact ? "NULL AS frontmatter, ''" : 'p.frontmatter, LEFT(p.compiled_truth, 8000)'} AS preview, 0 AS tag_count,
            counts.chunk_count, counts.embedded_chunks, replace(p.source_path, chr(92), '/') AS file_path
     FROM pages p CROSS JOIN LATERAL (
       SELECT COUNT(*)::int AS chunk_count, COUNT(embedding)::int AS embedded_chunks

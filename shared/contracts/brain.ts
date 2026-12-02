@@ -84,6 +84,13 @@ export const BrainPagesResponseSchema = z.object({
   pages: z.number().int().positive(),
 });
 
+export const BrainBrowseResponseSchema = z.object({
+  sources: z.array(SourceSummarySchema.pick({ id: true, name: true, local_path: true, archived: true }).strip()),
+  types: z.array(z.string()),
+});
+
+export const LibraryChildrenResponseSchema = z.object({ folders: z.array(z.string()) });
+
 export const LibraryFolderResponseSchema = z.object({
   folders: z.array(z.string()),
   auto: z.boolean(),
