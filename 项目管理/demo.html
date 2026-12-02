@@ -198,13 +198,6 @@ a{color:var(--accent);text-decoration:none}button,input,textarea,select{font:inh
 .folder-file-head{padding:14px 16px 0;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
 .folder-crumb{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.folder-crumb .ico{width:13px;height:13px;color:var(--muted)}
 .folder-path{display:block;color:var(--quiet);font-size:11px;line-height:1.5;margin-top:5px;overflow-wrap:anywhere}
-.folder-setting{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:15px;padding:18px;border-bottom:1px solid var(--line-soft)}
-.folder-setting:last-child{border-bottom:0}.folder-setting h3{margin:0;display:flex;align-items:center;flex-wrap:wrap;gap:10px;font-size:14px}
-.folder-settings-advanced{margin-top:22px;background:var(--side);border:1px solid var(--line-soft);border-radius:10px}
-.folder-settings-advanced summary{cursor:pointer;padding:14px 17px;font-size:13px}
-.folder-settings-advanced #originalSettings{height:560px;border-top:1px solid var(--line-soft)}
-.folder-setting small{display:block;margin-top:7px}.folder-mode{display:flex;gap:8px;align-items:center;font-size:12px;margin-top:13px;color:var(--muted)}
-.folder-mode select{padding:5px 8px;font-size:12px}
 .folder-choices{margin:14px 0;padding:0;border:0}.folder-choices legend{font-size:13px;font-weight:600;margin-bottom:7px}
 .folder-option{display:flex;align-items:center;gap:9px;padding:10px 12px;margin:6px 0;border:1px solid var(--line);border-radius:8px}
 .folder-option:has(:checked){border-color:var(--accent);background:var(--accent-surface)}.folder-option input{accent-color:var(--accent-strong)}
@@ -214,7 +207,6 @@ a{color:var(--accent);text-decoration:none}button,input,textarea,select{font:inh
 .library-delete-list{max-height:180px;overflow:auto;list-style:none;padding:0;margin:14px 0;border:1px solid var(--line);border-radius:8px}
 .library-delete-list li{display:flex;gap:12px;justify-content:space-between;padding:9px 12px;border-bottom:1px solid var(--line-soft)}
 .library-delete-list li:last-child{border-bottom:0}
-@media(max-width:1020px){.folder-setting{grid-template-columns:1fr}.folder-setting>.actions{justify-content:flex-start}}
 </style></head><body data-theme="dark" data-nav="collapsed"><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/></symbol>
 <symbol id="database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
@@ -404,7 +396,7 @@ function startupCreatePage(){
     body=`<h1>开始构建</h1><p>正在导入 · ${esc(w.items[0])}</p>${startupBuildList(['导入资料','读取和整理','建立索引'].map((name,i)=>[name,i<w.buildStep?'done':i===w.buildStep?'current':'pending']))}`;
   }else{
     const destination={import:['继续导入','import'],organize:['去知识整理','dream'],ask:['去知识助手','assistant'],'':['进入首页','home']}[w.intent];
-    const result=w.skipped?'知识库已创建，可以稍后从首页导入资料。':w.keyword?'资料已保存，可用关键词搜索。配置模型后可使用 AI 整理、语义搜索和问答。':'导入成功，资料已保存。知识向量化将在空闲时自动进行。';
+    const result=w.skipped?'知识库已创建，可以稍后从首页导入资料。':w.syncDraft?'文件夹已连接，支持的文件会在后台入库。':w.keyword?'资料已保存，可用关键词搜索。配置模型后可使用 AI 整理、语义搜索和问答。':'导入成功，资料已保存。知识向量化将在空闲时自动进行。';
     body=`<h1>知识库已经可以使用</h1><p>${result}</p><div class="actions">${button(destination[0],'startup-finish',`data-target="${destination[1]}"`,'primary-btn')}${destination[1]!=='home'?button('进入首页','startup-finish','data-target="home"'):''}${w.syncDraft?button('查看资料','folder-view'):button('打开导入','startup-finish','data-target="import"')}</div>`;
   }
   return `<section class="page startup-create">${navButton('返回首页','home','ghost')}<ol class="startup-steps" aria-label="创建知识库步骤">${tabs}</ol>${body}</section>`;
@@ -510,7 +502,12 @@ function startupConfigure(target,from){
   go('settings-'+target);
 }
 function startupSettingsFrame(key){
-  const html=SETTINGS_PREVIEW_HTML.replace('data-section="general"','data-section="'+key+'"');
+  let html=SETTINGS_PREVIEW_HTML.replace('data-section="general"','data-section="'+key+'"');
+  if(key==='knowledge')html=html
+    .replace(')),J},setDefaultSource:async(J)=>', ')),parent.folderPreviewOverview(J)},setDefaultSource:async(J)=>')
+    .replace('O0.jsx("b",{children:x.id})','O0.jsx("b",{title:x.id,children:x.name?.trim()||x.id})')
+    .replace('archiveSource:async(J)=>{bQ.archived=', 'archiveSource:async(J)=>{if(parent.setFolderPreviewArchived(J,true))return;bQ.archived=')
+    .replace('restoreSource:async(J)=>{bQ.archived=', 'restoreSource:async(J)=>{if(parent.setFolderPreviewArchived(J,false))return;bQ.archived=');
   if(!launchSettings)return html;
   const fixture=`<script>
     const desktop=window.pmbrainDesktop;
@@ -595,53 +592,97 @@ function toggleKnowledge(){S.knowledge=!S.knowledge;saveDemo();$$('[data-kb-togg
 function validRoute(r){return r==='settings-recovery'||Object.hasOwn(routeNames,r)||settingGroups.some(g=>g[1].some(x=>'settings-'+x[0]===r))}
 function go(r){captureStartupDatabase();if(!validRoute(r))r='home';if(!route.startsWith('settings-')&&r.startsWith('settings-'))sessionStorage.setItem('pmbrain-demo-settings-return',route);closeDialog();if(location.hash.slice(1)===r){route=r;render()}else location.hash=r}
 function render(){$('#toast').hidden=true;route=validRoute(location.hash.slice(1))?location.hash.slice(1):'home';document.body.dataset.page=route;const settings=route.startsWith('settings-');$('#globalHeader').hidden=route==='assistant';$('#startupHeader').innerHTML=route==='home'?startupHeader():'';$('#pageLabel').textContent=settings?'设置 / '+settingName(route.slice(9)):routeNames[route];$$('.primary [data-route]').forEach(b=>{const active=b.dataset.route===route||(b.dataset.route==='settings-models'&&settings);b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});$('#pageRoot').innerHTML=settings?settingsPage(route.slice(9)):{home:homePage,create:startupCreatePage,assistant:chatPage,data:libraryPage,graph:graphPage,dream:dreamPage,tasks:tasksPage,mcp:mcpPage,artifacts:artifactsPage,import:importPage,dashboard:dashboardPage,health:dashboardPage,log:dashboardPage,agents:dashboardPage,docs:helpPage,guide:guidePage}[route]();$('#pageRoot').scrollTop=0;if(route==='assistant')hydrateChat();if(route==='graph')bindGraph();if(route==='data')syncLibrarySelection();if(route==='settings-models')$('#originalModels').srcdoc=startupModelFrame();if($('#originalSettings'))$('#originalSettings').srcdoc=startupSettingsFrame(route.slice(9));if($('#originalMcp'))$('#originalMcp').srcdoc=MCP_PREVIEW_HTML;if($('#originalOverview'))$('#originalOverview').srcdoc=OVERVIEW_PREVIEW_HTML.replace('data-page="dashboard"','data-page="'+route+'"');$('.preview-badge').textContent=['settings-models','mcp','settings-integrations','dashboard','health','log','agents'].includes(route)?'原有界面 · 示例数据':'设计预览 · 示例数据';applyNavigation();applyTheme()}
-const folderModes={markdown:'只同步 Markdown',supported:'同步支持的文件'};
 const folderCatalog={
-  work:{name:'工作资料',path:startupDefaults.knowledgeDirectory,sampleId:20,branches:[
-    {id:'reviews',name:'项目甲',files:[['项目沟通纪要.md',2],['项目评审扫描件.pdf',12,'PDF']]},
+  work:{name:'工作资料',sourceId:'work',path:startupDefaults.knowledgeDirectory,sampleId:20,updateId:15,branches:[
+    {id:'',name:'工作资料',files:[['项目评审扫描件.pdf',12,'PDF'],['工作备忘.docx',15,'Word'],['进度清单.xlsx',16,'Excel'],['项目截图.png',17,'图片'],['项目导图.xmind',18,'XMind']]},
+    {id:'reviews',name:'项目甲',files:[['项目沟通纪要.md',2]]},
     {id:'weekly',name:'每周记录',files:[['本周工作记录.md',3]]}
   ]},
-  project:{name:'项目资料',path:startupFolder,sampleId:21,branches:[
-    {id:'retros',name:'交付复盘',files:[['项目交付复盘.md',11],['现场记录.pdf',13,'PDF']]}
+  project:{name:'项目资料',sourceId:'source-demo-project',path:startupFolder,sampleId:21,updateId:13,branches:[
+    {id:'',name:'项目资料',files:[['现场记录.pdf',13,'PDF'],['损坏的扫描件.pdf',19,'PDF','文件无法解析']]},
+    {id:'retros',name:'交付复盘',files:[['项目交付复盘.md',11]]}
   ]},
-  notes:{name:'读书笔记',path:'D:\\示例\\读书笔记',sampleId:22,branches:[
-    {id:'reading',name:'阅读摘录',files:[['知识管理读书笔记.md',14]]}
+  notes:{name:'读书笔记',sourceId:'source-demo-reading',path:'D:\\示例\\读书笔记',sampleId:22,updateId:14,branches:[
+    {id:'',name:'读书笔记',files:[['知识管理读书笔记.md',14]]}
   ]}
 };
 const folderContext=()=>{
   S.folderPreviews??={};
-  return S.folderPreviews[launch.id]??={folders:launch.id.startsWith('old')&&launch.id!=='old-empty'?{work:{mode:'supported',imported:[2,3,12],lastSync:'今天 09:45'}}:{},trash:[]};
+  return S.folderPreviews[launch.id]??={folders:launch.id.startsWith('old')&&launch.id!=='old-empty'?{work:{imported:[2,3,12,15,16,17],lastSync:'2026-12-02T01:45:00.000Z'}}:{},trash:[]};
 };
 let folderSelection=null;
 const collapsedFolders=new Set();
+const folderPreviewJobs=new WeakSet();
 const folderFiles=(key,folder)=>folderCatalog[key].branches.flatMap((branch,index)=>{
-  const sample=['11 月项目评审.md',folderCatalog[key].sampleId];
+  const sample=['新增项目评审.pdf',folderCatalog[key].sampleId,'PDF'];
   const files=index===0&&folder.sample?[...branch.files,sample]:branch.files;
-  return files.map(([name,id,type='Markdown'])=>({name,id,type,branch}));
+  return files.map(([name,id,type='Markdown',error])=>({name,id,type,error,branch}));
 });
-function updateFolderImport(key,folder){
-  const inScope=folderFiles(key,folder).filter(file=>file.type==='Markdown'||folder.mode==='supported');
-  folder.imported=[...new Set([...folder.imported,...inScope.map(file=>file.id)])];
-  folder.lastSync='刚刚';
-  if(folder.sample)folder.sample='ready';
-}
 function connectFolder(key){
   const context=folderContext();
   if(context.folders[key])return;
-  const folder=context.folders[key]={mode:'supported',imported:[]};
-  updateFolderImport(key,folder);
+  context.folders[key]={imported:[]};
   folderSelection={key,branch:''};collapsedFolders.delete(key);
-  saveDemo();
+  scheduleFolderPreview(key,context);
 }
 function scheduleFolderPreview(key,context=folderContext()){
   const folder=context.folders[key];
-  if(folder?.sample!=='waiting'||folder.paused||folder.archivedAt)return;
+  if(!folder||folder.archivedAt||folderPreviewJobs.has(folder))return;
+  const pending=folderFiles(key,folder).filter(file=>file.type!=='XMind'&&!context.trash.includes(file.id)&&!folder.imported.includes(file.id)&&!(folder.failed??[]).includes(file.id));
+  if(!pending.length&&folder.update!=='pending')return;
+  folderPreviewJobs.add(folder);
+  const refresh=()=>{
+    saveDemo();
+    if(context===folderContext()&&route==='data'&&activeLibrary==='materials')refreshFolderState();
+  };
+  folder.syncStatus='queued';refresh();
   setTimeout(()=>{
-    if(folder.sample!=='waiting'||folder.paused||folder.archivedAt)return;
-    updateFolderImport(key,folder);saveDemo();
-    if(context===folderContext()&&(route==='settings-basic'||route==='data'&&activeLibrary==='materials'))refreshFolderState();
-  },1400);
+    if(folder.archivedAt){folderPreviewJobs.delete(folder);return}
+    folder.syncStatus='running';refresh();
+    setTimeout(()=>{
+      folderPreviewJobs.delete(folder);
+      if(folder.archivedAt)return;
+      const completedAt=new Date().toISOString();
+      const updatedAt=folder.updatedAt??={};
+      for(const file of pending){
+        if(context.trash.includes(file.id))continue;
+        if(file.error)(folder.failed??=[]).push(file.id);
+        else {folder.imported.push(file.id);updatedAt[file.id]=completedAt}
+      }
+      if(folder.update==='pending'){
+        const id=folderCatalog[key].updateId;
+        if(context.trash.includes(id))delete folder.update;
+        else {folder.update='ready';updatedAt[id]=completedAt}
+      }
+      const incomplete=folder.failed?.length>0;
+      folder.syncStatus=incomplete?'incomplete':'idle';
+      if(!incomplete)folder.lastSync=completedAt;
+      refresh();
+    },1600);
+  },750);
 }
+function folderPreviewOverview(overview){
+  const connected=Object.entries(folderContext().folders).map(([key,folder])=>{
+    const fixture=folderCatalog[key];
+    const archived=Boolean(folder.archivedAt);
+    return {id:fixture.sourceId,name:fixture.name,local_path:fixture.path,page_count:folder.imported.filter(id=>!folderContext().trash.includes(id)).length,
+      federated:true,git_repo:false,git_has_changes:false,archived,last_sync_at:folderLastSync(folder),
+      archive_expires_at:archived?new Date(folder.archivedAt+72*3600000).toISOString():null};
+  });
+  const sources=overview.sources.filter(source=>!connected.some(folder=>folder.id===source.id));
+  return {...overview,sources:[...sources,...connected]};
+}
+function setFolderPreviewArchived(sourceId,archived){
+  const match=Object.entries(folderContext().folders).find(([key])=>folderCatalog[key].sourceId===sourceId);
+  if(!match)return false;
+  const [key,folder]=match;
+  if(archived)folder.archivedAt=Date.now();
+  else {delete folder.archivedAt;scheduleFolderPreview(key)}
+  saveDemo();return true;
+}
+const folderLastSync=folder=>folder.lastSync&&Number.isFinite(Date.parse(folder.lastSync))?folder.lastSync:null;
+const folderTime=stamp=>new Date(stamp).toLocaleString('zh-CN',{hour12:false});
+const folderSyncTime=folder=>folderLastSync(folder)?folderTime(folder.lastSync):'无记录';
 function pickFolder(from){
   const available=Object.entries(folderCatalog).filter(([key])=>!folderContext().folders[key]);
   if(!available.length){openDialog('连接文件夹','<p>示例文件夹都已连接。</p>',button('关闭','close-dialog'));return}
@@ -653,7 +694,7 @@ function refreshFolderState(focusSelector){
     $('#libraryFolderHeader').innerHTML=folderHeader();
     $('#libraryResults').innerHTML=libraryResults();
     syncLibrarySelection();
-  }else if(route==='settings-basic')$('#folderSettings').innerHTML=folderSettingsContent();
+  }
   if(focusSelector)$(focusSelector)?.focus();
 }
 function folderTree(){
@@ -664,7 +705,7 @@ function folderTree(){
     const item=folderCatalog[key], expanded=!collapsedFolders.has(key);
     const selectFolder=(title,child='')=>`<button data-action="folder-select" data-key="${key}" data-branch="${child}" ${folderSelection?.key===key&&folderSelection.branch===child?'aria-current="true"':''}>${ico('folder')}<span>${title}</span></button>`;
     return `<li><div class="folder-tree-row"><button data-action="folder-toggle" data-key="${key}" aria-label="${expanded?'折叠':'展开'}${item.name}" aria-expanded="${expanded}" aria-controls="folderChildren-${key}">${ico('right')}</button>${selectFolder(item.name)}</div>
-      <ul id="folderChildren-${key}" ${expanded?'':'hidden'}>${item.branches.map(child=>`<li class="folder-tree-row">${selectFolder(child.name,child.id)}</li>`).join('')}</ul></li>`;
+      <ul id="folderChildren-${key}" ${expanded?'':'hidden'}>${item.branches.filter(child=>child.id).map(child=>`<li class="folder-tree-row">${selectFolder(child.name,child.id)}</li>`).join('')}</ul></li>`;
   }).join('');
   const hint=active.length?'新增或修改文件后，后台会自动入库。':'连接一个常用文件夹，支持的文件新增或修改后会自动入库。';
   return `<ul>${all}${tree}</ul><div class="folder-connect">${button(ico('plus')+' 连接文件夹','folder-pick','','ghost small')}<p class="folder-tip">${hint}</p></div>`;
@@ -672,28 +713,20 @@ function folderTree(){
 function folderHeader(){
   if(!folderSelection)return '';
   const {key,branch}=folderSelection,fixture=folderCatalog[key],folder=folderContext().folders[key];
-  const name=fixture.branches.find(item=>item.id===branch)?.name;
-  return `<div class="folder-file-head"><div class="folder-crumb" title="${esc(fixture.path)}"><strong>${fixture.name}</strong>${name?ico('right')+'<span>'+name+'</span>':''}</div>${status(folder.paused?'同步已暂停':'自动同步',folder.paused?'wait':'')}</div>`;
+  const name=branch&&fixture.branches.find(item=>item.id===branch)?.name;
+  const current={queued:['同步排队中','wait'],running:['正在同步','working'],incomplete:['上次同步未完成','error']}[folder.syncStatus];
+  const label=current??[folderLastSync(folder)?'上次同步 '+folderSyncTime(folder):'自动同步已开启 · 暂无同步记录',''];
+  return `<div class="folder-file-head"><div class="folder-crumb" title="${esc(fixture.path)}"><strong>${fixture.name}</strong>${name?ico('right')+'<span>'+name+'</span>':''}</div><span role="status">${status(...label)}</span></div>`;
 }
-function folderExampleButton(){
-  if(!folderSelection)return '';
-  const {key,branch}=folderSelection,folder=folderContext().folders[key];
-  return !folder.paused&&!folder.sample&&(!branch||branch===folderCatalog[key].branches[0].id)?button('模拟放入 Markdown','folder-simulate',`data-key="${key}"`,'ghost small'):'';
-}
-function folderSettingsContent(){
-  const folders=Object.entries(folderContext().folders);
-  const active=folders.filter(([,folder])=>!folder.archivedAt), archived=folders.filter(([,folder])=>folder.archivedAt);
-  const rows=(entries)=>entries.map(([key,folder])=>{
-    const fixture=folderCatalog[key];
-    return `<article class="folder-setting"><div><h3>${ico('folder')}${fixture.name} ${status(folder.archivedAt?'已归档':folder.paused?'已暂停':'同步已开启',folder.archivedAt?'idle':folder.paused?'wait':'')}</h3>
-      <span class="folder-path">${esc(fixture.path)}</span>${folder.archivedAt?'<small class="caption">可在 72 小时内恢复。</small>':`<label class="folder-mode">导入范围<select data-folder-mode="${key}" aria-label="${fixture.name}导入范围">${Object.entries(folderModes).map(([id,label])=>`<option value="${id}" ${folder.mode===id?'selected':''}>${label}</option>`).join('')}</select></label><small class="caption">上次同步 ${folder.lastSync}</small>`}</div>
-      <div class="actions">${folder.archivedAt?button('恢复数据源','folder-unarchive',`data-key="${key}"`,'ghost'):button(folder.paused?'继续同步':'暂停同步','folder-pause',`data-key="${key}"`,'ghost')+button('归档','folder-archive',`data-key="${key}"`,'ghost')}</div></article>`;
-  }).join('');
-  return `<div class="section-title"><h2>已连接的数据源</h2></div><div class="card">${active.length?rows(active):'<div class="empty-state">还没有连接本地文件夹</div>'}</div>
-    ${archived.length?`<div class="section-title"><h2>已归档的数据源</h2></div><div class="card">${rows(archived)}</div>`:''}`;
-}
-function archiveFolder(key){
-  openDialog('归档「'+folderCatalog[key].name+'」',`<p class="stop-explanation">归档后会停止同步，并从目录树和搜索中隐藏该数据源。你可以在 72 小时内恢复。电脑上的文件会保留。</p>`,button('取消','close-dialog')+button('归档','folder-archive-confirm',`data-key="${key}"`,'stop-button'));
+function folderExampleButtons(){
+  if(!folderSelection||folderSelection.branch)return '';
+  const {key}=folderSelection,fixture=folderCatalog[key],context=folderContext(),folder=context.folders[key];
+  if(folderPreviewJobs.has(folder))return '';
+  const attrs=`data-key="${key}"`;
+  const add=!folder.sample?button('模拟新增 PDF','folder-simulate-add',attrs,'ghost small'):'';
+  const update=!folder.update&&folder.imported.includes(fixture.updateId)&&!context.trash.includes(fixture.updateId)
+    ?button('模拟修改文件','folder-simulate-update',attrs,'ghost small'):'';
+  return `<div class="actions">${add}${update}</div>`;
 }
 function homePage(){
   if(!launch.created)return startupWelcome();
@@ -711,7 +744,11 @@ function resetLibraryBatch(){libraryBatch=false;libraryPicked.clear()}
 function libraryEntries(){
   const synced=Object.entries(folderContext().folders).flatMap(([key,folder])=>folderFiles(key,folder)
     .filter(file=>file.id>10&&folder.imported.includes(file.id))
-    .map(file=>({id:file.id,title:file.name.slice(0,file.name.lastIndexOf('.')),source:folderCatalog[key].name,kind:'materials',type:file.type,when:folder.lastSync,ready:true,desc:'从本地文件夹同步的示例资料'})));
+    .map(file=>{
+      const stamp=folder.updatedAt?.[file.id]??folderLastSync(folder);
+      return {id:file.id,title:file.name.slice(0,file.name.lastIndexOf('.')),source:folderCatalog[key].name,kind:'materials',type:file.type,
+        when:stamp?folderTime(stamp):'—',ready:true,desc:folder.update==='ready'&&file.id===folderCatalog[key].updateId?'已同步修改后的文件内容。示例正文补充了本轮进度和待确认事项。':'从本地文件夹同步的示例资料'};
+    }));
   return [...docs,...synced];
 }
 function libraryRows(){
@@ -722,22 +759,25 @@ function libraryRows(){
   const matches=d=>!query||d.title.includes(query)||d.desc.includes(query)||d.filename?.includes(query);
   if(activeLibrary==='materials'&&folderSelection){
     const {key,branch}=folderSelection,folder=folders[key];
-    return folderFiles(key,folder).filter(file=>!branch||file.branch.id===branch).map(file=>{
+    return folderFiles(key,folder).filter(file=>file.branch.id===branch).map(file=>{
       const doc=entries.find(entry=>entry.id===file.id);
       const imported=folder.imported.includes(file.id);
-      const folderState=trash.includes(file.id)?'已移出知识库':imported?'已入库':file.type!=='Markdown'&&folder.mode==='markdown'?'仅本地':'等待同步';
-      return {...doc,id:file.id,title:doc?.title??file.name,desc:doc?.desc??'',filename:file.name,source:file.branch.name,type:file.type,folderState};
+      const failed=folder.syncStatus==='incomplete'&&folder.failed?.includes(file.id);
+      const updating=folder.update==='pending'&&file.id===folderCatalog[key].updateId;
+      const folderState=trash.includes(file.id)?'已移出知识库':failed?'同步失败':updating?'更新待同步':imported?'已入库':file.type==='XMind'?'仅本地':'等待同步';
+      return {...doc,id:file.id,title:doc?.title??file.name,desc:doc?.desc??'',filename:file.name,source:file.branch.name,type:file.type,
+        folderState,folderError:failed?file.error:undefined,removable:imported&&!trash.includes(file.id)};
     }).filter(matches);
   }
   const archived=archivedFolderSources();
   return entries.filter(d=>!trash.includes(d.id)&&!archived.includes(d.source)
-    &&(activeLibrary==='all'||d.kind===activeLibrary)
+    &&d.kind===activeLibrary
     &&(d.kind!=='facts'||libraryFactScope==='全部记录（含历史）'||!d.expired&&(libraryFactScope==='全部有效事实'||!d.detailOnly))
     &&matches(d)
     &&(activeLibrary==='materials'||((librarySource==='全部数据源'||d.source===librarySource)
     &&(libraryVector==='向量化不限'||(d.ready?'已向量化':'未完成向量化')===libraryVector))));
 }
-const libraryCanRemove=d=>!d.folderState||d.folderState==='已入库';
+const libraryCanRemove=d=>d.removable??true;
 function libraryPage(){
   const archived=archivedFolderSources();
   const sources=['全部数据源',...new Set(libraryEntries().map(doc=>doc.source).filter(source=>!archived.includes(source)))];
@@ -754,13 +794,14 @@ function libraryPage(){
 }
 function libraryResults(){
   const rows=libraryRows(),trash=activeLibrary==='trash',scoped=activeLibrary==='materials'&&folderSelection;
-  if(!rows.length)return `<div class="empty-state">${ico('book')}<strong>${trash?'回收站是空的':libraryQuery?'没有符合条件的内容':'这里还没有资料'}</strong>${trash?'移出的内容可以在 3 天内恢复。':libraryQuery?'换个关键词或调整筛选条件。':''}</div>`;
+  if(!rows.length)return `<div class="empty-state">${ico('book')}<strong>${trash?'回收站是空的':libraryQuery?'没有符合条件的内容':'这里还没有资料'}</strong>${trash?'移出的内容可以在 3 天内恢复。':libraryQuery?'换个关键词或调整筛选条件。':scoped&&!folderSelection.branch&&folderCatalog[folderSelection.key].branches.length>1?'选择左侧的子文件夹查看资料。':''}</div>`;
   return `${trash?'<div class="card-head"><span class="caption">移出的内容保留 3 天，可在此恢复。</span></div>':''}<div class="table-wrap"><table class="table"><thead><tr>${libraryBatch?`<th class="library-check" scope="col"><input type="checkbox" id="librarySelectAll" aria-label="全选当前结果" title="全选当前结果" ${rows.some(libraryCanRemove)?'':'disabled'}></th>`:''}<th scope="col">名称</th><th scope="col">${scoped?'所在文件夹':'数据源'}</th><th scope="col">类型</th><th scope="col">${trash?'保留期限':'更新时间'}</th><th scope="col">${trash?'操作':scoped?'入库状态':'索引状态'}</th></tr></thead><tbody>${rows.map(d=>{
     const removable=libraryCanRemove(d);
     const name=`<span class="data-line"><span class="icon-tile">${ico(d.kind==='structured'?'graph':d.kind==='facts'?'pin':'document')}</span><span><strong>${esc(d.filename??d.title)}</strong>${!scoped&&d.desc?`<small>${esc(d.desc.slice(0,24))}</small>`:''}</span></span>`;
-    const operation=trash?button('恢复','library-restore',`data-id="${d.id}"`,'ghost small'):scoped?status(d.folderState,d.folderState==='已入库'?'':d.folderState==='等待同步'?'wait':'idle'):status(d.ready?'已就绪':'待补齐',d.ready?'':'wait');
+    const flag={'已入库':'','等待同步':'wait','更新待同步':'wait','同步失败':'error'}[d.folderState]??'idle';
+    const operation=trash?button('恢复','library-restore',`data-id="${d.id}"`,'ghost small'):scoped?`<span ${d.folderError?`title="${esc(d.folderError)}"`:''}>${status(d.folderState,flag)}</span>`:status(d.ready?'已就绪':'待补齐',d.ready?'':'wait');
     return `<tr>${libraryBatch?`<td class="library-check">${removable?`<input type="checkbox" data-library-pick="${d.id}" aria-label="选择 ${esc(d.title)}">`:''}</td>`:''}<td>${removable?`<button class="text-btn" data-action="open-document" data-id="${d.id}">${name}</button>`:name}</td><td>${esc(d.source)}</td><td><span class="tag">${d.type}</span></td><td>${trash?'3 天内':d.when??'—'}</td><td>${operation}</td></tr>`;
-  }).join('')}</tbody></table></div><div class="table-footer"><span>共 ${rows.length} ${scoped?'个文件':'条内容'}</span>${scoped?folderExampleButton():''}</div>`;
+  }).join('')}</tbody></table></div><div class="table-footer"><span>共 ${rows.length} ${scoped?'个文件':'条内容'}</span>${scoped?folderExampleButtons():''}</div>`;
 }
 function syncLibrarySelection(){
   if(!libraryBatch)return;
@@ -802,14 +843,13 @@ function switchInput(id,on,label){return `<input id="${id}" type="checkbox" ${on
 function settingsNavigation(key,query=''){const q=query.trim().toLowerCase();const groups=settingGroups.map(g=>[g[0],g[1].filter(x=>!q||x[1].toLowerCase().includes(q)||g[0].toLowerCase().includes(q))]).filter(g=>g[1].length);return groups.length?groups.map(g=>`<section><h3>${g[0]}</h3>${g[1].map(x=>`<button data-action="nav" data-route="settings-${x[0]}" class="${key===x[0]?'active':''}">${ico(x[2])}${x[1]}</button>`).join('')}</section>`).join(''):'<p class="caption">没有匹配的设置</p>'}
 function settingsPage(key){
   const original=`<iframe id="originalSettings" title="${settingName(key)}：原有完整内容，使用示例配置" referrerpolicy="no-referrer"></iframe>`;
-  const body=key==='basic'?`<section class="page narrow">${pageHead('资料目录','在这里调整自动同步，或归档已经不用的文件夹。',button(ico('plus')+' 连接文件夹','folder-pick','','primary-btn'))}<div id="folderSettings">${folderSettingsContent()}</div>
-    <details class="folder-settings-advanced" ${launchSettings?'open':''}><summary>数据库与主目录高级设置</summary>${original}</details></section>`:key==='models'?'<iframe id="originalModels" title="模型服务：原有完整界面，使用示例配置" referrerpolicy="no-referrer"></iframe>':original;
+  const body=key==='models'?'<iframe id="originalModels" title="模型服务：原有完整界面，使用示例配置" referrerpolicy="no-referrer"></iframe>':original;
   return `<div class="settings-layout"><aside class="settings-nav" aria-label="设置分类"><button data-action="settings-back" class="settings-back">${ico('right')}返回</button><h2>设置</h2><label class="settings-search">${ico('search')}<input id="settingsSearch" aria-label="搜索设置" placeholder="搜索设置…"></label><div id="settingsNavigation">${settingsNavigation(key)}</div></aside><div class="settings-main models-host">${body}</div></div>`;
 }
 function mcpContent(){return `<div class="original-host"><iframe id="originalMcp" title="MCP / API 配置助手：原有界面，使用示例配置" referrerpolicy="no-referrer"></iframe></div>`}
 function mcpPage(){return mcpContent()}
 function helpPage(){return `<section class="page narrow">${pageHead('帮助支持','从入门使用到问题处理，在这里找到下一步。')}<div class="help-grid"><article class="card help-card"><div><div class="kicker">产品动态</div><h2>关注开发者公众号</h2><p>获取使用方法和最新信息。</p></div><img class="qr" src="${ASSETS.official}" alt="PMBrain 开发者公众号二维码"></article><article class="card help-card"><div><div class="kicker">问题处理</div><h2>添加客服好友</h2><p>遇到问题，联系产品客服。</p></div><img class="qr" src="${ASSETS.service}" alt="PMBrain 客服二维码"></article></div><div class="section-title"><h2>常见问题</h2></div>${[['从哪里开始？','先在模型服务中配置普通模型，再添加资料。可以从首页直接提问，也可以进入知识助手。'],['没有向量模型，还能用吗？','可以保存资料，并使用关键词和标题搜索。语义检索需要另外配置向量模型。'],['任务还没结束，可以离开页面吗？','可以。任务由后台服务执行，进度和结果在任务中心查看。'],['知识库开关控制什么？','开启时先检索你的知识库；关闭时进行普通对话。开关同时显示文字和滑动状态。']].map(x=>`<details class="faq"><summary>${x[0]}</summary><p>${x[1]}</p></details>`).join('')}<div class="notice" style="margin-top:25px">${ico('heart')}<span>愿意支持 PMBrain？你的支持帮助产品持续更新。</span>${button('赞赏支持','donate','','ghost small')}</div></section>`}
-function guidePage(){return `<section class="page narrow">${pageHead('PMBrain 界面设计基线','这份 demo 用于确定界面和交互，再开展正式产品开发。')}<div class="card"><div class="card-head"><h2>后续的固定工作方式</h2><span class="tag">项目管理 / demo.html</span></div><div class="card-body"><ol class="guide-list"><li>先核对现有页面和功能，确认这次需要调整的范围。</li><li>在这份 HTML 中更新页面、控件和必要状态，形成可操作的设计稿。</li><li>由用户确认视觉与交互，再开发正式页面。</li><li>正式实现复用现有 Core / Operation / Admin API，并核对与 demo 的差异。</li></ol><p class="caption">用户当前明确指令优先。此约定针对界面设计调整，不把已授权的紧急修复变成额外审批流程。</p></div></div><div class="section-title"><h2>统一样式</h2></div><div class="token-swatches">${[['导航','#171a20'],['页面','#20232c'],['浮层','#292d37'],['强调','#8999f5'],['正文','#edeef4'],['辅助','#a0a5b3']].map(x=>`<span><i style="background:${x[1]}"></i>${x[0]} ${x[1]}</span>`).join('')}</div><p class="caption">桌面优先。主导航默认折叠为 64 px，可手动展开至 196 px；对话助手栏 248 px。正文 14–15 px，页面标题 25 px，圆角 8–16 px。全局支持深色和浅色。</p><div class="section-title"><h2>已设计的页面</h2></div><div class="card"><table class="table"><thead><tr><th>页面</th><th>本轮覆盖</th></tr></thead><tbody>${[['首页与启动','新用户欢迎页和五步建库，老用户主页、模型补配、导入侧栏、升级与恢复'],['知识助手','启用状态、引用、全部复制、上下文清理、五类助手配置'],['知识库与添加资料','本地文件夹、资料状态、批量移到回收站和恢复'],['知识图谱','节点选择、搜索、平移缩放、全屏查看与退出、异常空状态'],['知识整理与任务中心','保留快速维护、AI 深度整理和整理记录；任务列表与详情支持停止，向量化保留暂停'],['工作成果与总体概览','文档预览与继续修改；总体概览复用原有健康、统计、分布、活动与趋势组件'],['MCP 与帮助','MCP 恢复原配置助手、16 个客户端、两种凭证模式、深度接入与成员管理；帮助入口保留'],['全部设置分类','保留原有分类，资料同步与归档并入数据库与资料目录']].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</tbody></table></div><div class="section-title"><h2>设计与实现边界</h2></div><p class="caption">所有业务数据均为示例；模型调用、导入、数据库操作、任务执行和外部接入未连接后端。复制、导航、筛选、主题和配置表单为本地预览交互。配置只保存在 demo 的会话存储中。首页右上角可切换启动场景，预览首次建库、已有库、补配模型、首次导入和升级恢复。登录仍属独立流程。</p><p class="caption">相对当前产品：新增“复制全部对话”是用户本轮要求；首页恢复原有六个入口，去掉新增的最近工作和知识库近况；主导航恢复默认折叠。模型服务直接复用现有界面，完整保留服务商、密钥、端点、模型同步与设置。模型页配置仅在当前预览内生效，连接检测不请求真实服务。设置中的 MCP 接入恢复连接中心、端点和 Agent 凭证；左侧 MCP 保留客户端配置助手。全部设置复用原组件或模板，统一样式，示例数据与正式服务隔离。知识整理恢复用户要求的两个直接操作按钮，移除新增的整理成果和提醒卡片。停止演示任务会保留当前进度，刷新后仍可查看。</p></section>`}
+function guidePage(){return `<section class="page narrow">${pageHead('PMBrain 界面设计基线','这份 demo 用于确定界面和交互，再开展正式产品开发。')}<div class="card"><div class="card-head"><h2>后续的固定工作方式</h2><span class="tag">项目管理 / demo.html</span></div><div class="card-body"><ol class="guide-list"><li>先核对现有页面和功能，确认这次需要调整的范围。</li><li>在这份 HTML 中更新页面、控件和必要状态，形成可操作的设计稿。</li><li>由用户确认视觉与交互，再开发正式页面。</li><li>正式实现复用现有 Core / Operation / Admin API，并核对与 demo 的差异。</li></ol><p class="caption">用户当前明确指令优先。此约定针对界面设计调整，不把已授权的紧急修复变成额外审批流程。</p></div></div><div class="section-title"><h2>统一样式</h2></div><div class="token-swatches">${[['导航','#171a20'],['页面','#20232c'],['浮层','#292d37'],['强调','#8999f5'],['正文','#edeef4'],['辅助','#a0a5b3']].map(x=>`<span><i style="background:${x[1]}"></i>${x[0]} ${x[1]}</span>`).join('')}</div><p class="caption">桌面优先。主导航默认折叠为 64 px，可手动展开至 196 px；对话助手栏 248 px。正文 14–15 px，页面标题 25 px，圆角 8–16 px。全局支持深色和浅色。</p><div class="section-title"><h2>已设计的页面</h2></div><div class="card"><table class="table"><thead><tr><th>页面</th><th>本轮覆盖</th></tr></thead><tbody>${[['首页与启动','新用户欢迎页和五步建库，老用户主页、模型补配、导入侧栏、升级与恢复'],['知识助手','启用状态、引用、全部复制、上下文清理、五类助手配置'],['知识库与添加资料','目录自动同步、新增与修改状态、批量移到回收站和恢复'],['知识图谱','节点选择、搜索、平移缩放、全屏查看与退出、异常空状态'],['知识整理与任务中心','保留快速维护、AI 深度整理和整理记录；任务列表与详情支持停止，向量化保留暂停'],['工作成果与总体概览','文档预览与继续修改；总体概览复用原有健康、统计、分布、活动与趋势组件'],['MCP 与帮助','MCP 恢复原配置助手、16 个客户端、两种凭证模式、深度接入与成员管理；帮助入口保留'],['设置','知识库设置按数据源名称展示连接与归档状态']].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</tbody></table></div><div class="section-title"><h2>设计与实现边界</h2></div><p class="caption">所有业务数据均为示例；模型调用、导入、数据库操作、任务执行和外部接入未连接后端。复制、导航、筛选、主题和配置表单为本地预览交互。配置只保存在 demo 的会话存储中。首页右上角可切换启动场景，预览首次建库、已有库、补配模型、首次导入和升级恢复。登录仍属独立流程。快速维护的阶段及结果独立演示。回收站中的资料在目录自动同步演示中保持移出状态。1.6.28 的快速维护同步阶段可能重新导入仍在本地的原文件。</p><p class="caption">相对当前产品：新增“复制全部对话”是用户本轮要求；首页恢复原有六个入口，去掉新增的最近工作和知识库近况；主导航恢复默认折叠。模型服务直接复用现有界面，完整保留服务商、密钥、端点、模型同步与设置。模型页配置仅在当前预览内生效，连接检测不请求真实服务。设置中的 MCP 接入恢复连接中心、端点和 Agent 凭证；左侧 MCP 保留客户端配置助手。全部设置复用原组件或模板，统一样式，示例数据与正式服务隔离。知识整理恢复用户要求的两个直接操作按钮，移除新增的整理成果和提醒卡片。停止演示任务会保留当前进度，刷新后仍可查看。</p></section>`}
 
 // 本轮固定清单的设计样例；全部数值仅用于预览，不读取资料或提交任务。
 const maintenanceDemoCases={
@@ -1084,22 +1124,11 @@ case 'folder-select':{
   const {key,branch}=b.dataset;
   folderSelection=key?{key,branch}:null;libraryPicked.clear();refreshFolderState(`[data-action=folder-select][data-key="${key}"][data-branch="${branch}"]`);break;
 }
-case 'folder-simulate':{
-  const key=b.dataset.key;
-  folderContext().folders[key].sample='waiting';saveDemo();refreshFolderState('#librarySearch');scheduleFolderPreview(key);break;
-}
-case 'folder-pause':{
+case 'folder-simulate-add':
+case 'folder-simulate-update':{
   const key=b.dataset.key,folder=folderContext().folders[key];
-  folder.paused=!folder.paused;
-  if(!folder.paused){if(folder.sample==='waiting')scheduleFolderPreview(key);else updateFolderImport(key,folder)}
-  saveDemo();refreshFolderState(`[data-action=folder-pause][data-key="${key}"]`);break;
-}
-case 'folder-archive':archiveFolder(b.dataset.key);break;
-case 'folder-archive-confirm':{
-  closeDialog();folderContext().folders[b.dataset.key].archivedAt=Date.now();saveDemo();refreshFolderState(`[data-action=folder-unarchive][data-key="${b.dataset.key}"]`);toast('示例数据源已归档。');break;
-}
-case 'folder-unarchive':{
-  delete folderContext().folders[b.dataset.key].archivedAt;saveDemo();scheduleFolderPreview(b.dataset.key);refreshFolderState(`[data-action=folder-pause][data-key="${b.dataset.key}"]`);toast('示例数据源已恢复。');break;
+  if(action==='folder-simulate-add')folder.sample=true;else folder.update='pending';
+  scheduleFolderPreview(key);$('#librarySearch')?.focus();break;
 }
 case 'library-tab':resetLibraryBatch();activeLibrary=b.dataset.value;render();$(`[data-action=library-tab][data-value="${activeLibrary}"]`).focus();break;
 case 'library-batch':
@@ -1152,12 +1181,6 @@ case 'donate':openDialog('支持 PMBrain',`<p class="caption">沿用当前产品
 document.addEventListener('input',e=>{const el=e.target;if(el.id==='messageInput'){S.drafts[S.agent]=el.value;$('#sendButton').disabled=!el.value.trim();saveDemo()}if(el.id==='librarySearch'){libraryQuery=el.value;refreshLibraryResults()}if(el.id==='graphSearch'){const q=el.value.trim();$$('[data-node]').forEach(n=>n.style.opacity=!q||graphNodes[Number(n.dataset.node)].n.includes(q)?'1':'.2')}});
 document.addEventListener('change',e=>{
   const field=e.target;
-  if(field.dataset.folderMode){
-    const key=field.dataset.folderMode,folder=folderContext().folders[key];
-    folder.mode=field.value;
-    if(!folder.paused&&folder.sample!=='waiting')updateFolderImport(key,folder);
-    saveDemo();refreshFolderState(`[data-folder-mode="${key}"]`);toast('示例导入范围已保存。');
-  }
   if(field.id==='librarySelectAll'){
     libraryPicked.clear();if(field.checked)libraryRows().filter(libraryCanRemove).forEach(doc=>libraryPicked.add(doc.id));syncLibrarySelection();
   }

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
+import { loadConfig } from '../core/config.ts';
 import { addSource } from '../core/sources-ops.ts';
 import { fetchSource, loadAllSources, parseSourceConfig } from '../core/sources-load.ts';
 import { isSyncable, pruneDir } from '../core/sync.ts';
@@ -158,13 +159,14 @@ export async function restoreLibraryMaterialPath(engine: BrainEngine, sourceId: 
 }
 
 export function createLibraryFolderScheduler(engine: BrainEngine, tasks: ProductTaskRuntime) {
-  const last = new Map<string, { fingerprint: string; runId: string; submitted: number }>();
+  const last = new Map<string, { fingerprint: string; runId: string; submitted: number; embeddingConfigured: boolean }>();
   let checking = false;
   return async () => {
     if (checking) return;
     checking = true;
     try {
       const storedExclusions = await engine.getConfig('sync.exclude');
+      const embeddingConfigured = Boolean(loadConfig()?.embedding_model?.trim());
       for (const source of await loadAllSources(engine)) {
         const config = parseSourceConfig(source.config);
         if (!source.local_path || config.library_auto_sync !== true || config.syncEnabled === false) continue;
@@ -187,10 +189,11 @@ export function createLibraryFolderScheduler(engine: BrainEngine, tasks: Product
             hash.update(JSON.stringify([relativePath, file.size, file.mtimeMs, file.ctimeMs]));
           }
           const fingerprint = hash.digest('hex');
-          if (previous?.fingerprint === fingerprint && (run?.status === 'completed' || Date.now() - previous.submitted < 300_000)) continue;
+          if (previous?.fingerprint === fingerprint && (previous.embeddingConfigured || !embeddingConfigured)
+            && (run?.status === 'completed' || Date.now() - previous.submitted < 300_000)) continue;
           if (eligible === 0) continue;
           const next = await tasks.submitSync(source.id);
-          last.set(source.id, { fingerprint, runId: next.id, submitted: Date.now() });
+          last.set(source.id, { fingerprint, runId: next.id, submitted: Date.now(), embeddingConfigured });
         } catch (error) {
           console.error('[library folder sync]', source.id, error instanceof Error ? error.message : error);
         }

@@ -585,8 +585,12 @@ export class ProductTaskRuntime {
     const state = await loadSearchOptimize(this.engine);
     if (state.paused || !state.items.length) return;
     const job = await this.findSearchOptimizeJob();
-    if (job && !['completed','cancelled'].includes(job.status)
-      && (!['failed','dead'].includes(job.status) || !vectorizationInterrupted(job.error_text ?? ''))) return;
+    if (job && !['completed', 'cancelled'].includes(job.status)) {
+      const error = job.error_text ?? '';
+      const retryCount = Number(job.data.vectorRetryCount ?? 0);
+      if (!['failed', 'dead'].includes(job.status)
+        || (!vectorizationInterrupted(error) && vectorizationRetryDelay(error, retryCount) === null)) return;
+    }
     await this.ensureSearchOptimizeJob();
   }
 
