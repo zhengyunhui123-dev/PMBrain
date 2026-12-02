@@ -578,6 +578,7 @@ export interface NewFact {
 /** Options shared by list-facts methods. */
 export interface FactListOpts {
   unconsolidatedOnly?: boolean;
+  consolidationEligibleOnly?: boolean;
   /** Hide expired_at IS NOT NULL rows. Default true. */
   activeOnly?: boolean;
   limit?: number;

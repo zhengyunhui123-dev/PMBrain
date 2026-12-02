@@ -275,6 +275,7 @@ export function rewriteChunkedSlug(slug: string, hash6: string, idx: number): st
 
 export interface SynthesizePhaseOpts {
   since?:string;
+  syncCutoffAt?: number;
   brainDir: string;
   dryRun: boolean;
   /** Generic in-cycle keepalive for cycle-lock TTL renewal during long waits. */
@@ -390,14 +391,16 @@ export async function runPhaseSynthesize(
     // them. Best-effort — a probe that's never run is a normal early state.
     const priorContradictionsBlock = await loadPriorContradictionsBlock(engine);
 
-    const explicitInputIsDirectory = opts.inputFile ? statSync(opts.inputFile).isDirectory() : false;
+    const explicitInputIsDirectory = opts.inputFile
+      ? statSync(opts.inputFile, { throwIfNoEntry: opts.syncCutoffAt === undefined })?.isDirectory() === true : false;
 
     // Discover.
     const rawTranscripts = await withConversationPages(engine,opts,config,opts.inputFile
-      ? loadAdHocTranscript(opts.inputFile, config.minChars, config.excludePatterns, opts.bypassDreamGuard)
+      ? loadAdHocTranscript(opts.inputFile, config.minChars, config.excludePatterns, opts.bypassDreamGuard, opts.syncCutoffAt)
       : !config.corpusDir ? [] : discoverTranscripts({
           corpusDir: config.corpusDir!,
           since:opts.since,
+          syncCutoffAt: opts.syncCutoffAt,
           meetingTranscriptsDir: config.meetingTranscriptsDir ?? undefined,
           minChars: config.minChars,
           excludePatterns: config.excludePatterns,
@@ -1578,18 +1581,22 @@ function loadAdHocTranscript(
   minChars: number,
   excludePatterns: string[],
   bypassGuard?: boolean,
+  syncCutoffAt?: number,
 ): DiscoveredTranscript[] {
-  if (statSync(filePath).isDirectory()) {
+  const info = statSync(filePath, { throwIfNoEntry: syncCutoffAt === undefined });
+  if (!info) return [];
+  if (info.isDirectory()) {
     const { discoverTranscripts } = require('./transcript-discovery.ts') as typeof import('./transcript-discovery.ts');
     return discoverTranscripts({
       corpusDir: filePath,
       minChars,
       excludePatterns,
       bypassGuard,
+      syncCutoffAt,
     });
   }
   const { readSingleTranscript } = require('./transcript-discovery.ts') as typeof import('./transcript-discovery.ts');
-  const t = readSingleTranscript(filePath, { minChars, excludePatterns, bypassGuard });
+  const t = readSingleTranscript(filePath, { minChars, excludePatterns, bypassGuard, syncCutoffAt });
   return t ? [t] : [];
 }
 

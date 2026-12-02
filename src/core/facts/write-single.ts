@@ -38,6 +38,7 @@ export interface SingleFactInput {
   remote?: boolean;
   canWrite?: (engine?: BrainEngine) => Promise<boolean>;
   databaseOnly?: boolean;
+  explicitReplacementOnly?: boolean;
 }
 
 export interface SingleFactResult {
@@ -127,7 +128,7 @@ async function writeSingleFactCore(
   }
 
   let supersedeId: number | null = input.supersedeId ?? null;
-  if (input.supersedeId == null && resolvedSlug && embedding) {
+  if (!input.explicitReplacementOnly && input.supersedeId == null && resolvedSlug && embedding) {
     const candidates = await engine.findCandidateDuplicates(sourceId, resolvedSlug, factText, {
       embedding,
       k: DEDUP_CANDIDATE_LIMIT,

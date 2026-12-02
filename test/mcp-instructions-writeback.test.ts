@@ -26,8 +26,9 @@ describe('MCP 长期记忆合同', () => {
 
   test('全部事实更积极，但仍排除寒暄凭证和推测', () => {
     const s = buildAmbientWritebackSection({ ...BASE_OPTS, mode: 'all' });
-    expect(s).toContain('every direct factual statement');
-    expect(s).toContain('secrets or credentials');
+    expect(s).toContain('minor direct statements');
+    expect(s).toContain('one-off task requests');
+    expect(s).toContain('ambient: true');
     expect(s).toContain('Never store your own inference');
   });
 
@@ -41,7 +42,8 @@ describe('MCP 长期记忆合同', () => {
 
   test('开启后先告诉宿主准确写入工具，再保留基础合同', () => {
     const out = buildMcpInstructions({ writeback: BASE_OPTS });
-    expect(out.slice(0, 512)).toContain('Save with remember');
+    expect(out.slice(0, 512)).toContain('For explicit saves, use remember');
+    expect(out.slice(0, 512)).toContain('extract_facts with ambient: true');
     expect(out.slice(0, 512)).toContain('not facts_add');
     expect(out).toContain(PMBRAIN_MCP_INSTRUCTIONS);
     expect(out).toContain('Ambient memory writeback');

@@ -1,3 +1,4 @@
+import { libraryFolderSyncOptions } from '../../core/pmbrain-adapters/library-folder-policy.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import type { ProductTask, TaskWorkerMessage, MaintenanceCheckpoint } from './types.ts';
 import {DocumentOcrDeferred,validateDeferredDocument,cleanupDeferredDocument} from '../../core/pmbrain-adapters/deferred-document-ocr';
@@ -20,16 +21,16 @@ import { maintenanceFailure } from './maintenance-orchestration.ts';
 import { fetchSource, loadAllSources, parseSourceConfig } from '../../core/sources-load.ts';
 import { resolveSourceId } from '../../core/source-resolver.ts';
 import { EmbedPreflightSession, runEmbedCore } from '../../commands/embed.ts';
-import { assignSearchOptimizeAcceptance, vectorizationRetryDelay, type SearchOptimizeAcceptance } from './search-optimize.ts';
+import { assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationRetryDelay, type SearchOptimizeAcceptance } from './search-optimize.ts';
 import { parentPort } from 'node:worker_threads';
 import { format } from 'node:util';
 import { stat } from 'node:fs/promises';
 import { setImmediate as yieldExecution, setTimeout as waitForBatch } from 'node:timers/promises';
 import type { VectorizationSchedule } from '../../../shared/background-vectorization';
 import {DocumentRuntime,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
-import { streamFileHash, assertImportFileSize, isOversizedImportError, resourceProtectionAbortsTask } from './resource-guard.ts';
+import { streamFileHash, assertImportFileSize, isOversizedImportError, resourceProtectionAbortsTask, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
 import { relative, isAbsolute, join } from 'node:path';
-import { SyncFilesDeferred, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
+import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
 import {EntityCaptureWindowDeferred} from '../../core/pmbrain-adapters/entity-capture-window.ts';
 import {mergeCaptureWindow} from './capture-window.ts';
 import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizationDeferred,type MaintenanceVectorizationState} from './maintenance-vectorization.ts';
@@ -154,7 +155,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   const syncPlan = ((input.preset==='quick' || stagedFull) && !input.dryRun) ? new QuickSyncPlan(checkpoint,()=>rpc('task.maintenanceCheckpoint',[checkpoint]),scan=>{
     if (input.preset==='quick') { round.scan=scan; notifyRound(); }
     if (deepRound) { deepRound.scan=scan; if (deepRound.stage==='sync') deepRound.current={...deepRound.current,result:`已扫描 ${scan.scanned}，未变化 ${scan.unchanged}`}; notifyDeep(); }
-  },ownerJobId) : undefined;
+  },ownerJobId,input.syncCutoffAt) : undefined;
   const quickPlan = input.preset==='quick' ? syncPlan : undefined;
   let pauseForDocumentOcr = true;
   const legacyQuickSources = input.preset === 'quick' ? [...new Set([...Object.keys(checkpoint.phases), ...Object.keys(checkpoint.reports)])].filter(sourceId => {
@@ -214,12 +215,15 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       return paths;
     } : undefined,
     importFiles: syncPlan ? ()=>syncPlan.imports() : undefined,
+    plannedFile: syncPlan ? path => syncPlan.plannedFile(path) : undefined,
+    canReconcileMissing: syncPlan ? (root, path) => syncPlan.canReconcileMissing(root, path) : undefined,
     workingTree: input.preset === 'quick' || stagedFull || (await engine.getConfig('sync.include_working_tree')) === 'true',
     importFile: async (path, relativePath, options) => {
       if(syncPlan&&!syncPlan.preparing){
         const file=syncPlan.file(path);
         if(!file)throw new Error('资料不属于本轮固定清单');
-        const result=await rpc('task.syncFile',[file]) as import('../../core/import-file.ts').ImportResult & {deferred?:boolean};
+        const result=await rpc('task.syncFile',[{...file,scanValidated:true}]) as import('../../core/import-file.ts').ImportResult & {deferred?:boolean;nextRound?:boolean};
+        if(result.nextRound)await syncPlan.defer(path);
         if(result.deferred)pendingFiles=true;
         return result;
       }
@@ -231,7 +235,14 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       const sourceRoot = roots.get(sourceId)!;
       const local = sourceRoot ? relative(sourceRoot, path) : '..';
       const originalPath = local.startsWith('..') || isAbsolute(local) ? undefined : path;
-      const snapshot = await stat(path);
+      const snapshot = syncPlan?.preparing ? await readSyncPath(path) : await stat(path);
+      const nextRound = async () => {
+        await syncPlan!.defer(path);
+        scanned++;
+        return { slug: '', status: 'skipped' as const, chunks: 0, nextRound: true };
+      };
+      if (syncPlan?.preparing && (!snapshot?.isFile() || syncPlan.isAfterCutoff(snapshot))) return nextRound();
+      if (!snapshot) throw new Error('原始资料不存在');
       let oversized=false;
       try{assertImportFileSize(relativePath,snapshot.size);}catch{oversized=true;}
       send({type:'progress',syncScan:{scanned,unchanged,path:relativePath,bytes:snapshot.size,updatedAt:new Date().toISOString(),active:true}});
@@ -257,7 +268,11 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         const statDecision=classifyQuickScanStat(stored,snapshot.size,snapshot.mtimeMs,fingerprint,compatible,snapshot.ctimeMs);
         if(statDecision==='unchanged')return remember({...base,hash:stored!.hash},true);
         if(statDecision==='same-bytes')return remember({...base,hash:stored!.hash},false);
-        const hash=await streamFileHash(path,abort.signal);
+        const hash=await streamFileHash(path,abort.signal).catch(error=>{
+          if(isMissingSyncPath(error))return null;
+          throw error;
+        });
+        if(hash===null||!matchesSyncFileStat(base,await readSyncPath(path)))return nextRound();
         const hashed=classifyQuickScanHash(stored,hash,fingerprint,compatible,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
         if(hashed.unchanged&&!stored?.repairRequired){
           if(hashed.refresh)syncPlan!.noteRefresh(sourceRoot,relativePath,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
@@ -378,6 +393,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   if (sourceId && (await fetchSource(engine, sourceId))?.archived) throw new Error(`Source ${sourceId} is archived`);
   const quickBrainDir = async (id?: string) => (id ? (await fetchSource(engine, id))?.local_path : null) ?? await resolveBrainDir(engine, null, id);
   const common = {
+    syncCutoffAt: syncPlan ? input.syncCutoffAt : undefined,
     afterSync: input.preset === 'quick' && !input.dryRun ? (sourceId: string, root: string, result: import('../../commands/sync.ts').SyncResult) => rpc('task.gitCommit', [sourceId, root, result]) : undefined,
     dryRun: input.dryRun, sourceId,
     captureEntitySlugs:input.slugs,
@@ -423,22 +439,6 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   if(quickPlan){
     notifyRound();
     const startedAt=new Date();
-    if(input.refreshPendingSync){
-      const completed=await rpc('task.quickCompletedFiles',[]) as Array<{sourceId:string;relativePath:string;hash:string}>;
-      const saved=new Set(completed.map(file=>JSON.stringify([file.sourceId,file.relativePath,file.hash])));
-      for(const [sourceId,plan] of Object.entries(quickPlan.sources))for(const file of plan.entries){
-        if(saved.has(JSON.stringify([sourceId,file.relativePath,file.hash])))continue;
-        delete checkpoint.reports[sourceId];
-        checkpoint.phases[sourceId]=[];
-        abort.signal.throwIfAborted();
-        const info=await stat(file.path);
-        file.originalSize=info.size;file.originalMtime=info.mtimeMs;file.originalCtime=info.ctimeMs;
-        let oversized=false;try{assertImportFileSize(file.relativePath,info.size);}catch{oversized=true;}
-        file.hash=oversized?`oversize:${info.size}:${info.mtimeMs}`:await streamFileHash(file.path,abort.signal);
-        file.scanValidated=false;
-      }
-      input.refreshPendingSync=false;await rpc('task.maintenanceCheckpoint',[checkpoint,true]);
-    }
     const available=(await loadAllSources(engine)).filter(source=>parseSourceConfig(source.config).syncEnabled!==false);
     const ids=checkpoint.quickSync!.sourceIds??(input.allSources?available.map(source=>source.id):[sourceId??'default']);
     checkpoint.quickSync!.sourceIds=ids;
@@ -497,7 +497,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         const extracted=report.phases.find(phase=>phase.phase==='extract');
         if(group.id==='relations'&&extracted&&!previous.has('extract'))extracted.duration_ms=Date.now()-before;
         reports.set(source.id,report);
-        completed+=group.id==='sync'?(quickPlan.current?.entries.length??0):group.id==='relations'&&Array.isArray(extracted?.details.relationCompletedSlugs)?extracted.details.relationCompletedSlugs.length:scopeSlugs(source.id).length;
+        completed+=group.id==='sync'?(quickPlan.imports()?.length??0):group.id==='relations'&&Array.isArray(extracted?.details.relationCompletedSlugs)?extracted.details.relationCompletedSlugs.length:scopeSlugs(source.id).length;
         round.current={completed,total:round.current!.total};
         if(group.id==='relations')round.entities=await rpc('task.quickEntityStats',[scopes()]) as MaintenanceRoundProgress['entities'];
         notifyRound();
@@ -508,7 +508,9 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       const result:MaintenanceStageResult={id:group.id,status:partial?'partial':phases.every(phase=>phase.status==='skipped')?'skipped':'completed',completed,total:round.current!.total,durationMs:phases.reduce((sum,phase)=>sum+phase.duration_ms,0)};
       if(group.id==='sync'){
         const counts=await rpc('task.maintenanceFileCounts',[]) as {completed:number;failed:number;remaining:number};
-        Object.assign(result,{added:number('added'),modified:number('modified'),failed:counts.failed,completed:counts.completed});
+        round.scan=quickPlan.scan(true);
+        Object.assign(result,{total:round.scan.incremental??0,added:number('added'),modified:number('modified'),failed:counts.failed,completed:counts.completed,
+          ...(round.scan.nextRound?{detail:`${round.scan.nextRound} 份变化留到下一轮`}:{})});
         if(counts.failed||counts.remaining)result.status='partial';
       }
       if(group.id==='relations')Object.assign(result,{links:round.entities.links,entities:round.entities.total,
@@ -525,6 +527,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       checkpoint.reports[source.id]={...report};
     }
     round.stage='done';round.current=undefined;notifyRound();await rpc('task.maintenanceCheckpoint',[checkpoint]);
+    await quickPlan.discardLog();
     const entries=[...reports].map(([sourceId,report])=>({sourceId,report}));
     const combined=combineQuickMaintenanceReports(entries,startedAt);
     const vectors=entries.flatMap(({report})=>{const receipt=(report as typeof report&{quickVector?:unknown}).quickVector;return receipt?[receipt]:[];});
@@ -825,6 +828,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       paused?: boolean;
       done?: number;
       total?: number;
+      skippedMissingPages?: number;
       items?: Array<{ sourceId?: string; slug?: string; revision?: string }>;
       schedule?: VectorizationSchedule;
     };
@@ -841,7 +845,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       await rpc('task.searchOptimizeRelease', []);
       const total = Math.max(done, Number.isFinite(state.total) ? Number(state.total) : done);
       send({ type: 'progress', event: { phase: 'embed', event: 'finish', done, total, unit: '份资料' } });
-      send({ type: 'result', result: { searchOptimize: true, status: 'ok' } });
+      send({ type: 'result', result: { searchOptimize: true, status: 'ok', ...(state.skippedMissingPages ? { skippedMissingPages: state.skippedMissingPages } : {}) } });
       return;
     }
     if (schedule?.mode === 'waiting' || Date.now() >= windowEndsAt) {
@@ -849,15 +853,23 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       return;
     }
     const next = items[0]!;
-    const [ocrPending]=await engine.executeRaw(`SELECT 1 FROM pages p
-      WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND p.frontmatter->>'document_ocr_deferred'='true'
-        AND NOT EXISTS (
-          SELECT 1 FROM minion_jobs j
-          WHERE j.id=(CASE WHEN p.frontmatter->>'document_ocr_task_id' ~ '^[0-9]{1,10}$' THEN p.frontmatter->>'document_ocr_task_id' END)::bigint
-            AND j.status='completed'
-        )`,[next.slug,next.sourceId]);
-    if(ocrPending){send({type:'deferred',phase:'search_optimize'});return;}
     const revision = next.revision;
+    const skipMissing = async () => {
+      const skipped = await rpc('task.searchOptimizeSkipMissing', [next.sourceId, next.slug, revision]);
+      if (skipped) {
+        stalePageAttempts = 0;
+        console.warn(`跳过失效资料 ${next.sourceId}:${next.slug}`);
+      }
+      return skipped === true;
+    };
+    const [page] = await engine.executeRaw<{ ocr_pending: boolean | null }>(`SELECT
+      p.frontmatter->>'document_ocr_deferred'='true' AND NOT EXISTS (
+        SELECT 1 FROM minion_jobs j
+        WHERE j.id=(CASE WHEN p.frontmatter->>'document_ocr_task_id' ~ '^[0-9]{1,10}$' THEN p.frontmatter->>'document_ocr_task_id' END)::bigint
+          AND j.status='completed'
+      ) AS ocr_pending FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`, [next.slug, next.sourceId]);
+    if (!page) { await skipMissing(); continue; }
+    if (page.ocr_pending) { send({ type: 'deferred', phase: 'search_optimize' }); return; }
     const total = Number.isFinite(state.total) ? Number(state.total) : done + items.length;
     send({ type: 'progress', background: schedule, event: { phase: 'embed', done, total, unit: '份资料', stage: schedule?.reason, file: next.slug } });
     await rpc('task.searchOptimizeForgetPage', [next.sourceId, next.slug]);
@@ -889,6 +901,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
         throw reason instanceof Error ? reason : new Error(typeof reason === 'string' ? reason : 'service_shutdown: 本地服务关闭');
       }
       const message = error instanceof Error ? error.message : String(error);
+      if ((isSearchOptimizePageMissing(message, next.slug) || message.includes('在处理期间已改变')) && await skipMissing()) continue;
       if (message.includes('在处理期间已改变') && stalePageAttempts < 3) {
         stalePageAttempts += 1;
         continue;
@@ -910,6 +923,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
     }
     if (embedded.error || embedded.failedPages > 0 || embedded.status === 'failed') {
       const message = embedded.error || '知识向量化未完成';
+      if ((isSearchOptimizePageMissing(message, next.slug) || message.includes('在处理期间已改变')) && await skipMissing()) continue;
       if (vectorizationRetryDelay(message, 0) !== null) {
         send({ type: 'deferred', phase: 'search_optimize', error: message });
         return;
@@ -1021,12 +1035,14 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     if (!source || source.archived || source.local_path !== input.sourceRoot) throw new Error('Source 路径已改变或已归档，请重新扫描');
     const { SyncFileQueue } = await import('./sync-file-queue.ts');
     await new SyncFileQueue(engine).validate(input);
-    const snapshot = await stat(input.originalPath ?? input.path);
+    const checkedPath = input.scanValidated ? input.path : input.originalPath ?? input.path;
+    const snapshot = await stat(checkedPath);
     importFile = input.relativePath;
     send({type:'progress',event:{phase:'import.process',file:importFile}});
-    await rpc('task.inputFile', [{ path: input.originalPath ?? input.path, size: snapshot.size, mtimeMs: snapshot.mtimeMs }]);
+    await rpc('task.inputFile', [{ path: checkedPath, size: snapshot.size, mtimeMs: snapshot.mtimeMs }]);
     try {
-      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath:input.originalPath??null},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+      const ocrOriginalPath = input.scanValidated && input.options.documentOcr ? null : input.originalPath ?? null;
+      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
       abort.signal.throwIfAborted();
       const page = imported.slug ? await engine.getPage(imported.slug, { sourceId: input.options.sourceId }) : null;
       const manifest=page?await readDocumentChunkManifest(engine,page.id):undefined;
@@ -1145,17 +1161,30 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     const gateway = await import('../../core/ai/gateway.ts');
     const { imageOcrSwitchOn, IMAGE_OCR_ENABLED_KEY } = await import('../../core/pmbrain-adapters/image-ocr-policy.ts');
     const imageOcr = imageOcrSwitchOn(await engine.getConfig(IMAGE_OCR_ENABLED_KEY)) && gateway.isOcrEnabled();
-    for (const source of (await loadAllSources(engine)).filter(row => row.local_path && parseSourceConfig(row.config).syncEnabled !== false)) {
+    const requested = task.input.sourceId;
+    for (const source of await loadAllSources(engine)) {
+      const sourceConfig = parseSourceConfig(source.config);
+      if (!source.local_path || sourceConfig.syncEnabled === false || requested && (source.id !== requested || sourceConfig.library_auto_sync !== true)) continue;
+      const libraryFolder = sourceConfig.library_auto_sync === true;
+      if (libraryFolder && !(await readSyncPath(source.local_path))?.isDirectory()) throw new Error('资料文件夹已不可用。');
+      const queueVectors = !libraryFolder || Boolean(gateway.getConfiguredEmbeddingModel());
       abort.signal.throwIfAborted();
       results.push(await performSync(engine, {
         sourceId: source.id, repoPath: source.local_path!,
         concurrency: 1, signal: abort.signal, noEmbed:true,
+        ...(libraryFolder ? { localPathOnly: true, noPull: true, noExtract: true, ...libraryFolderSyncOptions(sourceConfig) } : {
+          strategy: sourceConfig.strategy as SyncStrategy | undefined,
+          includeOffice: sourceConfig.includeOffice === true,
+          includeImages: imageOcr,
+        }),
+        documentOcr: imageOcr,
         fileRuntime:{
+          canReconcileMissing: libraryFolder ? async () => false : undefined,
           signal:abort.signal,
           importFile:async(path,relativePath,options)=>{
             const local=relative(source.local_path!,path);
-            const imported=await importSyncFile(engine,path,relativePath,{...options,deferDocumentOcr:true,deferredOcrVectors:true,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
-            if(!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
+            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+            if(queueVectors&&!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
               const [pending]=await engine.executeRaw('SELECT 1 FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL AND c.embedding IS NULL LIMIT 1',[source.id,imported.slug]);
               if(pending)await rpc('task.searchOptimize',[source.id,[imported.slug]]);
             }
@@ -1163,9 +1192,6 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
           },
           finish:async()=>{},
         },
-        strategy: parseSourceConfig(source.config).strategy as SyncStrategy | undefined,
-        includeOffice: parseSourceConfig(source.config).includeOffice === true,
-        includeImages: imageOcr, documentOcr: imageOcr,
       }));
     }
     result = { results, errors: results.filter(row => ['blocked_by_failures', 'partial'].includes(row.status)).length };
@@ -1192,7 +1218,7 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
   }
   abort.signal.throwIfAborted();
   if((task.type==='dream'&&task.input.preset!=='quick')||task.type==='sync'){
-    const scope=task.type==='dream'&&!task.input.allSources?task.input.sourceId??'default':null;
+    const scope = task.type === 'sync' ? task.input.sourceId ?? null : task.input.allSources ? null : task.input.sourceId ?? 'default';
     const pending=await engine.executeRaw<{id:number;remaining:number}>(`SELECT (frontmatter->>'document_ocr_task_id')::int id,COALESCE((frontmatter->>'document_ocr_failed')::int,0)+COALESCE((frontmatter->>'document_ocr_skipped')::int,0) remaining FROM pages WHERE deleted_at IS NULL AND ($1::text IS NULL OR source_id=$1) AND frontmatter->>'document_ocr_deferred'='true' AND frontmatter ? 'document_ocr_task_id'`,[scope]);
     if(pending.length){result.ocrPending=pending.reduce((sum,row)=>sum+row.remaining,0);result.ocrTaskIds=[...new Set(pending.map(row=>row.id))];}
   }

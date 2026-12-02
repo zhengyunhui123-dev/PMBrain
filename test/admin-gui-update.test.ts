@@ -251,7 +251,9 @@ describe('Admin GUI update contract', () => {
       consoleSource.indexOf('const restoreSelectedPage'),
       consoleSource.indexOf('\n  return (', consoleSource.indexOf('const restoreSelectedPage')),
     );
-    expect(restoreBlock).toContain('await loadRows()');
+    expect(restoreBlock).toContain('await refreshAfterMutation()');
+    const refreshBlock = consoleSource.slice(consoleSource.indexOf('const refreshAfterMutation'), consoleSource.indexOf('  useEffect', consoleSource.indexOf('const refreshAfterMutation')));
+    expect(refreshBlock).toContain('return loadRows()');
     expect(restoreBlock).not.toContain("view: 'all'");
   });
 });

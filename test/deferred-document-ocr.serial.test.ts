@@ -274,6 +274,38 @@ test('已有后台识图不阻塞快速维护，维护不发起实体提炼或�
   cpu=0.1;expect((await finish(result.ocrTaskId!)).status).toBe('completed');expect(calls-before).toBe(3);expect(captureSources.filter(text=>text.includes('chain.docx')).length).toBe(captureBefore);
 },180000);
 
+test('深度整理的后台识图复用本轮副本，原件更新后仍保存本轮的识图结果', async () => {
+  const sourceId = 'ocr-frozen-round', folder = join(root, sourceId);
+  mkdirSync(folder);
+  const original = readFileSync(await word('frozen-ocr-original', '本轮副本的正文。'));
+  const revised = readFileSync(await word('frozen-ocr-revised', '下一轮资料的正文。'));
+  const path = join(folder, 'material.docx');
+  writeFileSync(path, original);
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES($1,$1,$2)', [sourceId, folder]);
+  await engine.setConfig('dream.image_ocr.enabled', 'true');
+  await engine.setConfig('pricing.overrides', JSON.stringify({ 'custom-openai:isolated-office-ocr': { input: 1, output: 1 } }));
+  cpu = 0.95;
+  const task = await runtime.submitDream({ preset: 'full', sourceId });
+  let child: { id: number; path: string } | undefined;
+  const deadline = Date.now() + 90000;
+  while (!child && Date.now() < deadline) {
+    [child] = await engine.executeRaw<{ id: number; path: string }>(`SELECT id,data->'task'->'input'->>'path' AS path FROM minion_jobs
+      WHERE name='pmbrain-document-ocr' AND data->'task'->'input'->'ocrOnly'->>'maintenanceOwnerId'=$1`, [task.id.slice(5)]);
+    if (!child) await Bun.sleep(100);
+  }
+  expect(child).toBeDefined();
+  writeFileSync(path, revised);
+  cpu = 0.1;
+  expect((await finish(child!.id)).status).toBe('completed');
+  expect((await finish(Number(task.id.slice(5)))).status).toBe('completed');
+  const page = await engine.getPage('material.docx', { sourceId });
+  expect(page?.compiled_truth).toContain('本轮副本的正文');
+  expect(page?.compiled_truth).toContain('DeferredEvidence');
+  expect(page?.frontmatter.raw_sha256).toBe(createHash('sha256').update(original).digest('hex'));
+  expect(readFileSync(path)).toEqual(revised);
+  expect(existsSync(child!.path)).toBe(false);
+}, 240000);
+
 test('维护产生的后台识图仍计入原任务总预算，提额继续后费用和向量合并到原任务',async()=>{
   await vectorConfiguration();
   await engine.setConfig('dream.image_ocr.enabled','true');

@@ -12,7 +12,7 @@ import { importFile, isImageFilePath } from '../../core/import-file.ts';
 import { isCodeFilePath, isOfficeFilePath } from '../../core/sync.ts';
 import { isSessionExportPath } from '../../core/conversation-parser/session-import.ts';
 import { syncFileContentFingerprint } from './checkpoint.ts';
-import { TaskResourceGuard, SYNC_QUEUE_CAPACITY, streamFileHash, copyFileSnapshot, assertImportFileSize, isSyncCapacityError } from './resource-guard.ts';
+import { TaskResourceGuard, SYNC_QUEUE_CAPACITY, streamFileHash, copyFileSnapshot, assertImportFileSize, isSyncCapacityError, matchesSyncFileStat, readSyncPath, SyncSnapshotSourceChanged } from './resource-guard.ts';
 import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
 import { syncFileManifestKey } from '../../core/sync-file-identity.ts';
 import type { DeepRunTiming } from '../../../shared/deep-organize-progress.ts';
@@ -26,7 +26,7 @@ export class SyncFileQueue {
   private enqueueTail:Promise<unknown>=Promise.resolve();
   constructor(private engine: BrainEngine, private observe?: (job:MinionJob)=>void, private allowed: (id:number)=>boolean = ()=>true, private resources=new TaskResourceGuard(),private capacity=SYNC_QUEUE_CAPACITY) { this.queue = new MinionQueue(engine); }
 
-  async enqueue(sessionId: number, token: string, file: SyncFileInput): Promise<ImportResult & { deferred?: boolean; unchanged?: boolean; childId?:number }> {
+  async enqueue(sessionId: number, token: string, file: SyncFileInput): Promise<ImportResult & { deferred?: boolean; unchanged?: boolean; childId?:number; nextRound?:boolean }> {
     const operation=this.enqueueTail.then(()=>this.enqueueCore(sessionId,token,file));
     this.enqueueTail=operation.catch(()=>{});
     return operation;
@@ -36,10 +36,12 @@ export class SyncFileQueue {
     return this.enqueueCore(sessionId,token,file,true);
   }
 
-  private async enqueueCore(sessionId:number,token:string,file:SyncFileInput,inspectOnly=false):Promise<ImportResult & {deferred?:boolean;unchanged?:boolean;childId?:number;preparedFile?:SyncFileInput}>{
+  private async enqueueCore(sessionId:number,token:string,file:SyncFileInput,inspectOnly=false):Promise<ImportResult & {deferred?:boolean;unchanged?:boolean;childId?:number;preparedFile?:SyncFileInput;nextRound?:boolean}>{
     file={...file,options:{...file.options}};
+    const fixedQuickFile=file.quickMaintenance===true&&file.scanValidated===true;
+    const scannedSize=fixedQuickFile?file.originalSize??0:(await stat(file.path)).size;
     let sizeError:string|undefined;
-    try{assertImportFileSize(file.relativePath,(await stat(file.path)).size);}catch(error){
+    try{assertImportFileSize(file.relativePath,scannedSize);}catch(error){
       if(!(error instanceof Error)||!error.message.startsWith('资源保护：文件过大'))throw error;
       sizeError=error.message;
     }
@@ -50,17 +52,17 @@ export class SyncFileQueue {
     const existing=await this.engine.executeRaw<Record<string,unknown>>('SELECT * FROM minion_jobs WHERE idempotency_key=$1',[`sync-file:${key}`]);
     let job=existing.length?rowToMinionJob(existing[0]):undefined;
     if(sizeError){
+      if(fixedQuickFile&&!matchesSyncFileStat(file,await readSyncPath(file.path)))return this.leaveForNextRound(job);
       if(inspectOnly)return {slug:'',status:'error',chunks:0,error:sizeError};
       const result={slug:'',status:'failed',chunks:0,error:sizeError,file:file.relativePath};
       if(!job){
         if(file.quickMaintenance)await this.reserveQuickCapacity(sessionId,token);
         job=await this.queue.add(SYNC_FILE_TASK,{sessionId,kind:'sync_file',task:{type:'sync-file',input:file}},{queue:SYNC_FILE_QUEUE,delay:86400000,max_attempts:1,maxQueueSize:this.capacity,capacityName:SYNC_FILE_TASK,idempotency_key:`sync-file:${key}`,on_child_fail:'continue'});
-        await this.engine.executeRaw("UPDATE minion_jobs SET parent_job_id=$2,status='completed',result=$3::jsonb,finished_at=now(),updated_at=now() WHERE id=$1",[job.id,sessionId,result]);
       }
+      await this.engine.executeRaw("UPDATE minion_jobs SET parent_job_id=$2,status='completed',result=$3::jsonb,finished_at=now(),updated_at=now() WHERE id=$1 AND status<>'active'",[job.id,sessionId,result]);
       this.observe?.({...job,parent_job_id:sessionId,status:'completed',result});
       return {slug:'',status:'error',chunks:0,error:sizeError};
     }
-    const fixedQuickFile=file.quickMaintenance===true&&file.scanValidated===true;
     if(!job&&!fixedQuickFile){
       const candidates=await this.engine.executeRaw<Record<string,unknown>>(`SELECT * FROM minion_jobs WHERE queue=$1 AND parent_job_id=$2
         AND data->'task'->'input'->>'relativePath'=$3 AND data->'task'->'input'->>'sourceRoot'=$4
@@ -90,10 +92,13 @@ export class SyncFileQueue {
         if (page && page.content_hash === stored.pageHash
           && (stored.chunkHash===page.chunkHash || (!stored.chunkHash&&isOfficeFilePath(file.relativePath)))
           && (stored.chunks===page.chunks || (stored.status==='skipped'&&stored.chunks===0))) {
-          await this.validate(file);
+          if(!fixedQuickFile)await this.validate(file);
           if(inspectOnly)return stored;
           if (job.status !== 'completed') await this.engine.executeRaw(`UPDATE minion_jobs SET status = 'completed', data=data-'capacityParked', finished_at = now(), lock_token = NULL, lock_until = NULL WHERE id = $1 AND (status IN ('paused','delayed','waiting') OR (status='cancelled' AND data->>'capacityParked'='true'))`, [job.id]);
-          if(stored.status==='skipped'){await this.validate(file);await this.remember(file,stored);}
+          if(stored.status==='skipped'){
+            if(!fixedQuickFile)await this.validate(file);
+            await this.remember(file,stored);
+          }
           return stored;
         }
         if (inspectOnly) return { slug: '', status: 'skipped', chunks: 0, deferred: true, preparedFile: file };
@@ -147,9 +152,11 @@ export class SyncFileQueue {
       await this.engine.executeRaw(`UPDATE minion_jobs SET data=jsonb_set(data,'{task,input}', $2::jsonb),updated_at=now()
         WHERE id=$1 AND (status IN ('paused','delayed','waiting') OR (status='cancelled' AND data->>'capacityParked'='true'))`,[job.id,{...file,path:((job.data.task as {input:SyncFileInput}).input).path}]);
       const snapshot=((job.data.task as {input:SyncFileInput}).input).path;
-      if(await stat(snapshot).catch(error=>{if(error.code==='ENOENT')return null;throw error;}))return { slug: '', status: 'skipped', chunks: 0, deferred: true,childId:job.id };
+      if((!fixedQuickFile||resolve(snapshot)!==resolve(file.path))&&await stat(snapshot).catch(error=>{if(error.code==='ENOENT')return null;throw error;}))return { slug: '', status: 'skipped', chunks: 0, deferred: true,childId:job.id };
     }
-    const size=(await stat(file.path)).size;
+    const original=fixedQuickFile?await readSyncPath(file.path):await stat(file.path);
+    if(fixedQuickFile&&!matchesSyncFileStat(file,original))return this.leaveForNextRound(job);
+    const size=original!.size;
     await this.resources.assertImportDisk(size*2);
     const config = loadConfig();
     const brain = createHash('sha256').update(JSON.stringify([config?.engine, config?.database_path, config?.database_url])).digest('hex').slice(0, 24);
@@ -170,7 +177,7 @@ export class SyncFileQueue {
     await copyFileSnapshot(file.path,path,file.hash,async()=>{
       if(!this.allowed(sessionId))throw new Error('同步任务已停止');
       await this.resources.assertDisk(dir,Math.min(size,64*1024));
-    });
+    },fixedQuickFile?size:undefined);
     const after = await this.queue.getJob(sessionId);
     if (!this.allowed(sessionId)) throw new Error('同步任务已停止');
     if (after?.status !== 'active' || after.lock_token !== token) throw new Error('同步任务已停止或租约失效');
@@ -193,7 +200,11 @@ export class SyncFileQueue {
     added.parent_job_id=sessionId;
     this.observe?.(added);
     return { slug: '', status: 'skipped', chunks: 0, deferred: true,childId:added.id };
-    } catch(error){if(!queued){releaseReservation();await unlink(path).catch(failure=>{if(failure.code!=='ENOENT')throw failure;});}throw error;}
+    } catch(error){
+      if(!queued){releaseReservation();await unlink(path).catch(failure=>{if(failure.code!=='ENOENT')throw failure;});}
+      if(fixedQuickFile&&error instanceof SyncSnapshotSourceChanged)return this.leaveForNextRound(job);
+      throw error;
+    }
   }
 
   private async settleReceiptMismatch(sessionId: number, token: string, job: MinionJob, error: string): Promise<MinionJob> {
@@ -326,8 +337,14 @@ export class SyncFileQueue {
 
   private async retireUnchanged(job:MinionJob|undefined){
     if(!job)return;
-    await this.engine.executeRaw(`UPDATE minion_jobs SET status='cancelled',data=jsonb_set(data-'capacityParked','{superseded}','true'::jsonb),updated_at=now()
-      WHERE id=$1 AND (status IN ('paused','delayed','waiting') OR (status='cancelled' AND data->>'capacityParked'='true'))`,[job.id]);
+    const [retired]=await this.engine.executeRaw<Record<string,unknown>>(`UPDATE minion_jobs SET status='cancelled',data=jsonb_set(data-'capacityParked','{superseded}','true'::jsonb),updated_at=now()
+      WHERE id=$1 AND (status IN ('paused','delayed','waiting') OR (status='cancelled' AND data->>'capacityParked'='true')) RETURNING *`,[job.id]);
+    if(retired)this.observe?.(rowToMinionJob(retired));
+  }
+
+  private async leaveForNextRound(job: MinionJob | undefined) {
+    await this.retireUnchanged(job);
+    return { slug: '', status: 'skipped' as const, chunks: 0, nextRound: true };
   }
 
   private async completePage(slug:string,file:SyncFileInput,contentMatched=false){
@@ -339,7 +356,7 @@ export class SyncFileQueue {
     const manifest=await readDocumentChunkManifest(this.engine,row.id);
     if(row.hasBody&&!manifest.chunks)return null;
     if(isOfficeFilePath(file.relativePath)){
-      if((await lstat(file.path)).isSymbolicLink())return null;
+      if(!file.scanValidated&&(await lstat(file.path)).isSymbolicLink())return null;
       const checked=await (await import('../../core/office-import.ts')).readStoredOfficeImport(this.engine,file.relativePath,file.hash,file.options,slug);
       if(!checked)return null;
     }
@@ -520,12 +537,13 @@ export class SyncFileQueue {
 
 export async function validateSyncFileSnapshot(file: SyncFileInput,hashFile:(path:string)=>Promise<string>=streamFileHash) {
   if(file.quickMaintenance&&file.originalPath&&resolve(file.path)===resolve(file.originalPath)){
+    if(file.scanValidated)throw new Error('文件任务缺少独立快照');
     const current=await stat(file.originalPath);
     if(current.size!==file.originalSize||current.mtimeMs!==file.originalMtime||(file.originalCtime!==undefined&&current.ctimeMs!==file.originalCtime)||await hashFile(file.originalPath)!==file.hash)throw new Error('原始文件在处理期间已改变，请继续同步');
     return;
   }
   if (await hashFile(file.path) !== file.hash) throw new Error('文件任务快照已改变');
-  if (file.originalPath) {
+  if (file.originalPath && !file.scanValidated) {
     const current = await stat(file.originalPath);
     if (current.size !== file.originalSize || current.mtimeMs !== file.originalMtime || (file.originalCtime !== undefined && current.ctimeMs !== file.originalCtime)
       || await hashFile(file.originalPath) !== file.hash) throw new Error('原始文件在处理期间已改变，请继续同步');

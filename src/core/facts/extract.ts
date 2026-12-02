@@ -30,6 +30,9 @@ import { normalizeMetricLabel } from './extract-from-fence.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import {defaultMaxOutputTokens,isThinkingModel} from '../ai/model-compatibility.ts';
 import { parseDurationShorthandMs, isValidTransientTtl } from './ttl-parse.ts';
+import { ambientDayDeadline, isAmbientMemoryNoise, isShortLivedMemory } from './ambient-policy.ts';
+import { normalizeTurnText } from './writeback-gate.ts';
+import { scanText } from '../secret-scan.ts';
 
 /**
  * v0.31 (D15): kill-switch for fact extraction.
@@ -74,8 +77,9 @@ export const ALL_EXTRACT_KINDS: readonly FactKind[] = [
 
 export interface ExtractInput {
   transientTtl?: string;
+  ambient?: { mode: 'salient' | 'all'; context?: string[] };
   validFrom?: Date;
-  knownFacts?: Array<{ id: number; fact: string }>;
+  knownFacts?: Array<{ id: number; fact: string; kind?: FactKind; validFrom?: string }>;
   throwOnError?: boolean;
   turnText: string;
   /** Opaque session id (MCP _meta.session_id, CLI --session, or null). */
@@ -101,7 +105,22 @@ export interface ExtractInput {
 }
 
 /** A pre-INSERT fact ready for the engine.insertFact path. */
-export type ExtractedFact = NewFact & { entity_slug: string | null; supersedes?: number };
+export type ExtractedFact = NewFact & { entity_slug: string | null; supersedes?: number; userEvidence?: string };
+
+export class FactsExtractionOutputError extends Error {}
+
+const AMBIENT_MEMORY_PROMPT = [
+  '你正在为后续会话筛选用户记忆。只从 <turn> 里的用户原话提炼，可返回空数组。上下文和已保存事实仅用于确定指代和判断是否更新。',
+  '每条必须带 evidence 字段，逐字引用本轮支撑该条结论的连续原文。不得将助手、会议转述者、资料作者的观点或未采纳建议当成用户决定。',
+  '他人提出的具体建议有保留价值时标记为 idea，并写明提出方和采纳状态。不得把转述写成用户本人的承诺或判断。',
+  '偏好应是今后适用的习惯和要求。只用于本轮的写作、修改、查找、文件选择、回复格式等要求不保存；不把“用户需要反馈”“帮我检查”记成承诺。',
+  '项目事实应包含可独立理解的项目或对象名、内容及状态，保留已有证据里的日期、版本、尚未确认、暂定、否定和约束。对象不明确时跳过。文件名不能代替项目名。',
+  '合并同一对象的同一事项中紧密相连的状态、决定和条件，以便单独读懂；不要把数字、步骤或短语各存一条。彼此独立的事实分开。',
+  '近程日程、待发生的一次性会议、临时所在地、健康和情绪必须标 transient:true。已完成且有跨会话价值的里程碑、长期偏好和规则为 false。',
+  '已有事实可用来识别重复和明确变更。同对象同事项被用户纠正或明确更新时，supersedes 填提供的事实编号。无把握、不同版本并行、建议未获采纳时填 null。',
+  '用户确认同一个项目里程碑已经完成时，将完成记为 event，并用 supersedes 指向对应的旧计划或承诺。与该里程碑无关的规则、约束或历史事件继续保留。',
+  '按用户回合时间理解相对日期。若当前回合比已保存的同事项更新更早，不应把已完成的事项改回计划，也不另存那条旧状态为当前记忆。',
+].join('\n');
 
 const EXTRACTOR_SYSTEM = [
   'You extract personal-knowledge claims from a conversation turn into structured facts.',
@@ -187,11 +206,24 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
   const defaultModel = await getFactsExtractionModel(input.engine);
   const promptAppendix = await getFactsExtractionPromptAppendix(input.engine);
   const model=input.model??defaultModel;
+  const ambientPrompt = input.ambient
+    ? AMBIENT_MEMORY_PROMPT + (input.ambient.mode === 'salient'
+      ? '\n只保留对将来有明显用途的重要信息，例如稳定偏好、明确更正、已确认决定、关键关系和项目状态。'
+      : '\n次要但独立可核实、日后仍可用的陈述可标低重要度。其余筛选规则照常执行。')
+    : '';
+  const contextNote = input.ambient?.context?.length
+    ? `\n<context>\n${JSON.stringify(input.ambient.context.slice(-4))}\n</context>\n上下文仅用于消解本轮指代，不得从中提取新事实。`
+    : '';
+  const captureNote = input.ambient && input.validFrom
+    ? `\n用户回合当地时间：${new Intl.DateTimeFormat('zh-CN', {
+      dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23',
+    }).format(input.validFrom)}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）。`
+    : '';
   let result: ChatResult;
   try {
     result = await chat({
       model,
-      system: [input.transientTtl?EXTRACTOR_SYSTEM.replace('Cap at 10 facts per turn.',`Cap at ${cap} facts per turn.`):EXTRACTOR_SYSTEM, promptAppendix, input.transientTtl ? '本次是用户直接表达的对话记忆。每条 JSON 对象必须增加 transient 布尔字段：当前健康、位置、行程、情绪等临时状态必须为 true，如“我今天在北京”；长期偏好、决定、已发生事件必须为 false。示例：{"fact":"方案先写结论","kind":"preference","entity":null,"confidence":1,"notability":"medium","transient":false,"supersedes":null}。只提取用户陈述，排除助手推测、工具结果、粘贴引用和仅有问句。覆盖此前 low 跳过规则，all 模式也提取低重要度的真实陈述。supersedes 仅在用户明确纠正已知事实时填写对应 id，否则 null。' : ''].filter(Boolean).join('\n\n'),
+      system: [input.transientTtl?EXTRACTOR_SYSTEM.replace('Cap at 10 facts per turn.',`Cap at ${cap} facts per turn.`):EXTRACTOR_SYSTEM, promptAppendix, input.transientTtl ? '本次是用户直接表达的对话记忆。每条 JSON 对象必须增加 transient 布尔字段。由调用方按模式筛选 low；supersedes 仅在有明确变更时填写已知事实编号，否则 null。' : '', ambientPrompt].filter(Boolean).join('\n\n'),
       messages: [
         {
           role: 'user',
@@ -199,14 +231,14 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
             input.entityHints && input.entityHints.length
               ? ` Known entity slugs the user already mentioned: ${input.entityHints.slice(0, 5).join(', ')}.`
               : ''
-          }${input.knownFacts?.length ? `\n已知事实仅供理解本次明确纠正，不重新提取：${JSON.stringify(input.knownFacts.slice(0, 10))}` : ''}`,
+          }${captureNote}${contextNote}${input.knownFacts?.length ? `\n已知事实仅供理解本次变更，不重新提取：${JSON.stringify(input.knownFacts.slice(0, 10))}` : ''}`,
         },
       ],
       maxTokens:isThinkingModel(model)?defaultMaxOutputTokens(model):1500,
       retryLength:true,
       disableReasoning:true,
       ...(input.transientTtl?{allowFallback:false}:{}),
-      responseSchema:{name:'facts',schema:{type:'object',properties:{facts:{type:'array',items:input.transientTtl?{type:'object',properties:{fact:{type:'string'},kind:{type:'string',enum:[...ALL_EXTRACT_KINDS]},transient:{type:'boolean'}},required:['fact','kind','transient']}:{type:'object'}}},required:['facts']}},
+      responseSchema:{name:'facts',schema:{type:'object',properties:{facts:{type:'array',items:input.transientTtl?{type:'object',properties:{fact:{type:'string'},kind:{type:'string',enum:[...ALL_EXTRACT_KINDS]},transient:{type:'boolean'},...(input.ambient?{evidence:{type:'string'},entity:{type:['string','null']},confidence:{type:'number'},notability:{type:'string',enum:['low','medium','high']},supersedes:{type:['integer','null']}}:{})},required:['fact','kind','transient',...(input.ambient?['evidence','notability']:[])]}:{type:'object'}}},required:['facts']}},
       abortSignal: input.abortSignal,
     });
   } catch (err) {
@@ -227,14 +259,15 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
 
   const parsedRaw = parseExtractorJson(result.text);
   if (!parsedRaw) {
-    if(input.throwOnError)throw new Error('Facts extraction returned invalid JSON');
+    if(input.throwOnError)throw new FactsExtractionOutputError('Facts extraction returned invalid JSON');
     console.error('facts_parse_failed: Facts extraction returned invalid JSON');
     return [];
   }
 
   const junkFilterOn = await isJunkFilterEnabled(input.engine);
-  if(input.transientTtl&&parsedRaw.some(row=>typeof row.transient!=='boolean'))throw new Error('Facts extraction missing transient classification');
+  if(input.transientTtl&&parsedRaw.some(row=>typeof row.transient!=='boolean'))throw new FactsExtractionOutputError('Facts extraction missing transient classification');
   const facts: ExtractedFact[] = [];
+  const normalizedEvidence = input.ambient ? normalizeTurnText(cleaned) : '';
   for (const candidate of parsedRaw.slice(0, cap)) {
     if (input.abortSignal?.aborted) {
       const e = new Error('aborted');
@@ -254,6 +287,12 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
     const notability = ['high', 'medium', 'low'].includes(candidate.notability || '')
       ? (candidate.notability as 'high' | 'medium' | 'low')
       : 'medium';
+    const evidence = input.ambient ? normalizeTurnText(candidate.evidence ?? '') : '';
+    if (input.ambient) {
+      if (evidence.length < 4 || !normalizedEvidence.includes(evidence) || isAmbientMemoryNoise(factText) || scanText(factText).length) continue;
+      if (!candidate.notability || !['high', 'medium', 'low'].includes(candidate.notability)) continue;
+      if (input.ambient.mode === 'salient' && notability === 'low') continue;
+    }
 
     let embedding: Float32Array | null = null;
     try {
@@ -273,6 +312,12 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
     const claimValue  = candidate.value ?? null;
     const claimUnit   = candidate.unit ?? null;
     const claimPeriod = candidate.period ?? null;
+    const transient = input.transientTtl && (candidate.transient === true || input.ambient && isShortLivedMemory(factText));
+    const validFrom = input.validFrom ?? new Date();
+    const dayDeadline = transient && input.ambient ? ambientDayDeadline(factText, validFrom) ?? ambientDayDeadline(evidence, validFrom) : undefined;
+    const validUntil = transient ? new Date(Math.min(
+      validFrom.getTime() + parseDurationShorthandMs(input.transientTtl!)!, dayDeadline?.getTime() ?? Infinity,
+    )) : undefined;
 
     facts.push({
       fact: factText,
@@ -288,7 +333,8 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
       claim_unit:   claimUnit,
       claim_period: claimPeriod,
       ...(input.validFrom ? { valid_from: input.validFrom } : {}),
-      ...(input.transientTtl && candidate.transient === true ? { valid_until: new Date((input.validFrom?.getTime() ?? Date.now()) + parseDurationShorthandMs(input.transientTtl)!) } : {}),
+      ...(validUntil ? { valid_until: validUntil } : {}),
+      ...(evidence ? { userEvidence: evidence.slice(0, 300) } : {}),
       ...(input.transientTtl && Number.isSafeInteger(candidate.supersedes) && input.knownFacts?.some(row => row.id === candidate.supersedes) ? { supersedes: candidate.supersedes! } : {}),
     });
   }
@@ -297,6 +343,7 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
 }
 
 interface RawExtracted {
+  evidence?: string;
   transient?: boolean;
   supersedes?: number;
   fact: string;
@@ -347,6 +394,7 @@ function tryArrayShape(s: string): RawExtracted[] | null {
       const o = item as Record<string, unknown>;
       if (typeof o.fact !== 'string' || typeof o.kind !== 'string') continue;
       out.push({
+        ...(typeof o.evidence === 'string' ? { evidence: o.evidence } : {}),
         ...(typeof o.transient === 'boolean' ? { transient: o.transient } : {}),
         ...(typeof o.supersedes === 'number' && Number.isSafeInteger(o.supersedes) && o.supersedes > 0 ? { supersedes: o.supersedes } : {}),
         fact: o.fact,

@@ -1541,7 +1541,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // Task Center is intentionally safe during an exclusive PGLite run. It
   // reports the in-memory ConsoleRun state without touching the database, so
   // the Admin UI can still show progress and cancel the owning child process.
-  const { checkScheduledDream } = registerPmbrainAdminRoutes({
+  const { checkScheduledDream, checkLibraryFolders } = registerPmbrainAdminRoutes({
     app,
     engine,
     config,
@@ -3048,13 +3048,14 @@ ${renderAdminTokenFooter({ suppressBootstrapPrint, bootstrapFromEnv, bootstrapTo
     const {startWritebackHarvester}=await import('../core/facts/writeback-harvest.ts');
     const stopWriteback=withDatabasePriority(3, () => startWritebackHarvester(engine));
     httpServer.once('close',stopWriteback);
-    const dreamScheduleTimer = setInterval(
-      () => void withDatabasePriority(3, checkScheduledDream),
-      ADMIN_DREAM_SCHEDULE_CHECK_MS,
-    );
+    const checkSchedules = () => {
+      void withDatabasePriority(3, checkScheduledDream);
+      void withDatabasePriority(3, checkLibraryFolders);
+    };
+    const dreamScheduleTimer = setInterval(checkSchedules, ADMIN_DREAM_SCHEDULE_CHECK_MS);
     dreamScheduleTimer.unref?.();
     httpServer.once('close', () => clearInterval(dreamScheduleTimer));
-    void withDatabasePriority(3, checkScheduledDream);
+    checkSchedules();
   }
 
   await waitForHttpServerClose(httpServer, engine, () => productTasks.close());

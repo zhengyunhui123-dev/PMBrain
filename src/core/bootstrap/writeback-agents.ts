@@ -170,6 +170,29 @@ export function reconcileWritebackAgents(opts: Paths & Settings): void {
   if(rows.length)apply(paths,rows,opts);
 }
 
+export function refreshLegacyWritebackInstructions(opts: Paths & Settings): string[] {
+  if (opts.mode === 'off') return [];
+  const paths = writebackAgentPaths(opts);
+  const issues: string[] = [];
+  for (const row of registrations(paths.home)) {
+    const path = row.agent === 'codex' ? join(paths.codexHome, 'AGENTS.md') : join(paths.claudeHome, 'CLAUDE.md');
+    try {
+      if (row.agent === 'codex' && existsSync(join(paths.codexHome, 'AGENTS.override.md'))) continue;
+      const before = readText(path);
+      if (!before) continue;
+      const block = probeAmbientBlock(before);
+      if (!block.interior?.startsWith('<!-- managed by PMBrain') || !block.interior.includes(`; serve: ${row.serveUrl};`)
+          || !block.interior.includes('3. For a raw turn carrying several facts, submit the turn text once through extract_facts')) continue;
+      write(path, spliceAmbientWritebackBlock(before, renderAmbientInstructionBlock({
+        mode: opts.mode, transientTtl: opts.ttl, visibility: opts.visibility, serveUrl: row.serveUrl,
+      })));
+    } catch (error) {
+      issues.push(`${row.agent}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return issues;
+}
+
 export function removeWritebackAgent(opts: Paths & {agent: Agent}): void {
   const paths=writebackAgentPaths(opts);
   const rows=registrations(paths.home);

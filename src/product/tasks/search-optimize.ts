@@ -5,9 +5,13 @@ export const SEARCH_OPTIMIZE_JOB_KEY = 'search-optimize:active';
 export const SEARCH_OPTIMIZE_PAUSED = '已暂停。新导入的资料会记入待向量化，不会自动开始。';
 export const SEARCH_OPTIMIZE_NOTICE = '知识向量化此前未完成，可在任务中心继续';
 
+export function isSearchOptimizePageMissing(error: string, slug: string): boolean {
+  return error === `Page not found: ${slug}`;
+}
+
 export function vectorizationRetryDelay(error: string, attempts: number): number | null {
   if (attempts >= 5 || /401|403|API.?key|credentials|quota|billing|余额|额度|配置|维度|dimensions/i.test(error)) return null;
-  return /\b(?:408|429|500|502|503|504)\b|timeout|timed out|fetch failed|ECONN|EPIPE|EAI_AGAIN|socket hang up|temporar(?:y|ily)|数据库.*(?:中断|恢复|超时)/i.test(error)
+  return /\b(?:408|429|500|502|503|504)\b|timeout|timed out|fetch failed|Cannot connect to API:\s*Unable to connect\b|ECONN|EPIPE|EAI_AGAIN|socket hang up|temporar(?:y|ily)|数据库.*(?:中断|恢复|超时)/i.test(error)
     ? Math.min(15 * 60000, 30000 * 2 ** attempts) : null;
 }
 

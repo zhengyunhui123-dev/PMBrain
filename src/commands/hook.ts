@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
 import { configDir } from '../core/config.ts';
-import { gateWritebackTurn } from '../core/facts/writeback-gate.ts';
+import { gateAmbientMemoryTurn } from '../core/facts/ambient-policy.ts';
 import { bankWritebackTurn } from '../core/facts/writeback-bank.ts';
 import { resolveWritebackConfigFromFile } from '../core/facts/writeback-config.ts';
 import { isValidSourceId } from '../core/source-id.ts';
@@ -77,12 +77,16 @@ async function detachSessionEnd(args: string[], home: string, payload: Record<st
 }
 
 export function lastUserText(payload: Record<string, unknown>): string {
-  if(payload.stop_hook_active === true || payload.hook_event_name !== 'Stop')return '';
-  if(typeof payload.transcript_path !== 'string' || typeof payload.session_id !== 'string')return '';
+  return lastUserTurn(payload)?.text ?? '';
+}
+
+function lastUserTurn(payload: Record<string, unknown>): { text: string; capturedAt?: string } | null {
+  if(payload.stop_hook_active === true || payload.hook_event_name !== 'Stop')return null;
+  if(typeof payload.transcript_path !== 'string' || typeof payload.session_id !== 'string')return null;
   const fd=openSync(payload.transcript_path,'r');
   try {
     const stat=fstatSync(fd);
-    if(!stat.isFile())return '';
+    if(!stat.isFile())return null;
     const length=Math.min(stat.size,256*1024);
     const buffer=Buffer.alloc(length);
     readSync(fd,buffer,0,length,stat.size-length);
@@ -93,12 +97,13 @@ export function lastUserText(payload: Record<string, unknown>): string {
       let row;try{row=JSON.parse(line);}catch{continue;}
       if(row.type!=='user'||row.isMeta||row.sessionId!==payload.session_id)continue;
       const content=row.message?.content;
-      if(typeof content==='string')return content;
-      if(!Array.isArray(content))return '';
+      const capturedAt = typeof row.timestamp === 'string' ? row.timestamp : undefined;
+      if(typeof content==='string')return { text: content, capturedAt };
+      if(!Array.isArray(content))return null;
       if(content.some((item:any)=>item.type==='tool_result'))continue;
-      return content.filter((item:any)=>item.type==='text'&&typeof item.text==='string').map((item:any)=>item.text).join('\n');
+      return { text: content.filter((item:any)=>item.type==='text'&&typeof item.text==='string').map((item:any)=>item.text).join('\n'), capturedAt };
     }
-    return '';
+    return null;
   } finally {closeSync(fd);}
 }
 
@@ -139,9 +144,10 @@ export async function runHook(args: string[], opts?: { spawnFn?: typeof spawn })
       : null;
     const sessionId = codex?.sessionId ?? (typeof payload.session_id === 'string' && payload.session_id.trim() ? payload.session_id.trim() : 'unknown');
     if (sessionId === 'unknown') return 0;
-    const turns = codex?.turns ?? [lastUserText(payload)];
+    const latest = codex ? null : lastUserTurn(payload);
+    const turns = codex?.turns ?? (latest ? [latest] : []);
     for (const turn of turns) {
-      const gated = gateWritebackTurn(turn);
+      const gated = gateAmbientMemoryTurn(turn.text);
       if (!gated.ok) continue;
       bankWritebackTurn({
         dir: writebackCorpusDir(home),
@@ -149,6 +155,7 @@ export async function runHook(args: string[], opts?: { spawnFn?: typeof spawn })
         normalizedTurn: gated.normalized,
         hash24: gated.hash24,
         sourceId: sessionSourceId(args),
+        capturedAt: turn.capturedAt,
       });
     }
     return 0;

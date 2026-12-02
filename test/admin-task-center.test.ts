@@ -62,8 +62,9 @@ describe('Admin 任务中心与 Dream 忙碌态', () => {
 
   test('PGLite 恢复后概览会自动重试，而不是永久停留在忙碌态', () => {
     const sharedSource = readFileSync('admin/src/pages/console-shared.tsx', 'utf8');
-    expect(sharedSource).toContain('if (!pgliteBusy) return;');
+    expect(sharedSource).toContain('if (!enabled || !pgliteBusy) return;');
     expect(sharedSource).toContain('window.setInterval(() => void load(), 1500)');
+    expect(sharedSource).toContain('window.clearInterval(timer)');
   });
 
   test('取消任务显示用户说明而不是把取消当成错误', () => {

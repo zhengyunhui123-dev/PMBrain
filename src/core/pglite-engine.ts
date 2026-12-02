@@ -10,6 +10,7 @@ import { pageReadFilter } from './search/read-policy-sql.ts';
 import { contentEventDateExpr } from './search/content-date-sql.ts';
 import { currentMemoryTakeSql, memoryPageIsCurrent, memoryPageFilterForSchema } from './pmbrain-adapters/memory-projections.ts';
 import { readRelationalFanout, readTakes } from './search/read-enrichment.ts';
+import { CONSOLIDATABLE_FACT_SQL } from './facts/ambient-recall.ts';
 import { createPgliteDatabase } from './pglite-open.ts';
 import { vector } from '@electric-sql/pglite/vector';
 import { pg_trgm } from '@electric-sql/pglite/contrib/pg_trgm';
@@ -4926,6 +4927,7 @@ export class PGLiteEngine implements BrainEngine {
       whereParts.push(`(valid_until IS NULL OR valid_until > now())`);
     }
     if (opts.unconsolidatedOnly) whereParts.push(`consolidated_at IS NULL`);
+    if (opts.consolidationEligibleOnly) whereParts.push(CONSOLIDATABLE_FACT_SQL);
     if (opts.kinds && opts.kinds.length > 0) {
       whereParts.push(`kind = ANY($kinds)`);
       params.kinds = opts.kinds;
@@ -4940,7 +4942,7 @@ export class PGLiteEngine implements BrainEngine {
     // Convert $name placeholders to numbered $1, $2, ... for PGLite.
     const orderedKeys = Object.keys(params);
     const indexFor = (name: string): number => orderedKeys.indexOf(name) + 1;
-    const sql = `SELECT * FROM facts
+    const sql = `SELECT * FROM facts f
        WHERE ${whereParts.join(' AND ').replace(/\$(\w+)/g, (_m, k) => `$${indexFor(k)}`)}
        ORDER BY ${opts.order}
        LIMIT ${limit} OFFSET ${offset}`;

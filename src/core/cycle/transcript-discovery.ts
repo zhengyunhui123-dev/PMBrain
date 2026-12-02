@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { pruneDir } from '../sync.ts';
 import type { BrainEngine } from '../engine.ts';
 import { excludedCapturePath } from '../pmbrain-adapters/entity-capture-request.ts';
+import { readMaintenanceFile } from '../sync-file-runtime.ts';
 
 export interface DiscoveredTranscript {
   /** Absolute path to the transcript file. */
@@ -31,6 +32,7 @@ export interface DiscoveredTranscript {
 
 export interface DiscoverOpts {
   since?:string;
+  syncCutoffAt?: number;
   /** Source directory. Required. */
   corpusDir: string;
   /** Optional second source. */
@@ -332,19 +334,19 @@ export function discoverTranscripts(opts: DiscoverOpts): DiscoveredTranscript[] 
   const results: DiscoveredTranscript[] = [];
   for (const dir of dirs) {
     for (const filePath of listTextFiles(dir)) {
-      if(opts.since&&statSync(filePath).mtimeMs<Date.parse(opts.since))continue;
       const ext = extname(filePath).toLowerCase();
       const baseName = basename(filePath, ext);
       const inferredDate = inferDateFromBasename(baseName);
       if (!isInDateRange(inferredDate, opts)) continue;
 
-      let content: string;
+      let content: string | null;
       try {
-        content = extractTextContent(filePath);
+        if(opts.since&&statSync(filePath).mtimeMs<Date.parse(opts.since))continue;
+        content = readMaintenanceFile(filePath, opts.syncCutoffAt, () => extractTextContent(filePath));
       } catch {
         continue;
       }
-      if (content.length < minChars) continue;
+      if (content === null || content.length < minChars) continue;
       if (isDreamOutput(content, bypass)) {
         process.stderr.write(`[dream] skipped ${baseName}: dream_generated marker (self-consumption guard)\n`);
         continue;
@@ -372,19 +374,19 @@ export function discoverTranscripts(opts: DiscoverOpts): DiscoveredTranscript[] 
  */
 export function readSingleTranscript(
   filePath: string,
-  opts: { minChars?: number; excludePatterns?: string[]; bypassGuard?: boolean } = {},
+  opts: { minChars?: number; excludePatterns?: string[]; bypassGuard?: boolean; syncCutoffAt?: number } = {},
 ): DiscoveredTranscript | null {
   const minChars = opts.minChars ?? 2000;
   const bypass = opts.bypassGuard === true;
   const excludeRes = compileExcludePatterns(opts.excludePatterns);
-  let content: string;
+  let content: string | null;
   try {
-    content = extractTextContent(filePath);
+    content = readMaintenanceFile(filePath, opts.syncCutoffAt, () => extractTextContent(filePath));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     throw new Error(`could not read transcript at ${filePath}: ${msg}`);
   }
-  if (content.length < minChars) return null;
+  if (content === null || content.length < minChars) return null;
   if (isDreamOutput(content, bypass)) {
     const ext = extname(filePath).toLowerCase();
     const baseName = basename(filePath, ext);

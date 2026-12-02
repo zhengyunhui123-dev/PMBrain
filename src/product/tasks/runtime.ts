@@ -31,10 +31,10 @@ import type { SyncResult } from '../../commands/sync.ts';
 import { maintenanceFailure } from './maintenance-orchestration.ts';
 import { claimMaintenanceCapture } from './maintenance-orchestration.ts';
 import {
-  SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, vectorizationInterrupted, vectorizationRetryDelay,
+  SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationInterrupted, vectorizationRetryDelay,
   type SearchOptimizeAcceptance,
 } from './search-optimize.ts';
-import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, handoffImportVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages } from './search-optimize-store.ts';
+import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, handoffImportVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages, skipMissingSearchOptimize } from './search-optimize-store.ts';
 import { TaskResourceGuard, PRODUCT_QUEUE_CAPACITY, isSyncCapacityError, type TaskResourceOptions } from './resource-guard.ts';
 import { WorkbenchMemoryCoordinator, memoryVersion, type WorkbenchMemoryTask } from '../workbench/memory';
 import { WorkbenchStore } from '../workbench/store';
@@ -331,6 +331,7 @@ export class ProductTaskRuntime {
   }
 
   async submitDream(input: DreamTaskInput, trigger: 'manual' | 'scheduled' = 'manual'): Promise<ConsoleRun> {
+    const syncCutoffAt = Date.now();
     const unbounded = isUnboundedDeepOrganize(input);
     if (!unbounded && input.timeoutMs !== undefined && parseTaskTimeout(input.timeoutMs) === null) throw new Error('任务超时必须是有效的正整数毫秒数');
     if (unbounded) {
@@ -350,6 +351,7 @@ export class ProductTaskRuntime {
       if (input.phase && input.phase !== 'all') assertPhasesAllowGenerative([input.phase]);
       else assertDreamPresetAllowGenerative(input.preset ?? 'full');
     }
+    if (!input.dryRun && (input.preset === 'quick' || isStagedDeepOrganize(input))) input.syncCutoffAt = syncCutoffAt;
     if (input.preset === 'quick' && !input.dryRun) {
       const sourceId = input.sourceId ? await resolveSourceId(this.engine, input.sourceId) : undefined;
       return this.engine.transaction(async tx => {
@@ -531,7 +533,11 @@ export class ProductTaskRuntime {
     if (job && ['waiting', 'active', 'delayed', 'waiting-children'].includes(job.status)) return { job, queued: true };
     const interrupted = job?.error_text ?? '';
     const shutdown = /service_shutdown|本地服务关闭|软件退出|软件已退出/.test(interrupted);
-    if (job && (job.status === 'paused' || (['failed', 'dead'].includes(job.status) && shutdown))) {
+    const failed = job && ['failed', 'dead'].includes(job.status);
+    const head = state.items[0]!;
+    const missingHead = failed && isSearchOptimizePageMissing(interrupted, head.slug)
+      && !await this.engine.getPageIdentity(head.slug, { sourceId: head.sourceId });
+    if (job && (job.status === 'paused' || (failed && (shutdown || missingHead)))) {
       try {
         await this.retry(`task-${job.id}`);
         return { job: await this.queue.getJob(job.id), queued: true };
@@ -583,8 +589,13 @@ export class ProductTaskRuntime {
     const state = await loadSearchOptimize(this.engine);
     if (state.paused || !state.items.length) return;
     const job = await this.findSearchOptimizeJob();
-    if (job && !['completed','cancelled'].includes(job.status)
-      && (!['failed','dead'].includes(job.status) || !vectorizationInterrupted(job.error_text ?? ''))) return;
+    if (job && !['completed', 'cancelled'].includes(job.status)) {
+      const error = job.error_text ?? '';
+      const retryCount = Number(job.data.vectorRetryCount ?? 0);
+      if (!['failed', 'dead'].includes(job.status)
+        || (!isSearchOptimizePageMissing(error, state.items[0]!.slug)
+          && !vectorizationInterrupted(error) && vectorizationRetryDelay(error, retryCount) === null)) return;
+    }
     await this.ensureSearchOptimizeJob();
   }
 
@@ -672,7 +683,8 @@ export class ProductTaskRuntime {
 
   private async searchOptimizeView() {
     const state = await loadSearchOptimize(this.engine);
-    return { paused: state.paused, done: state.done, items: state.items, total: state.done + state.pending, schedule: await this.vectorizationDecision() };
+    return { paused: state.paused, done: state.done, items: state.items, total: state.done + state.pending,
+      skippedMissingPages: state.skippedMissingPages, schedule: await this.vectorizationDecision() };
   }
 
   noteActivity() { this.background.noteActivity(); }
@@ -700,8 +712,8 @@ export class ProductTaskRuntime {
     return this.background.decision(busy.length > 0, this.localPressure || this.externalPressure);
   }
 
-  async submitSync(): Promise<ConsoleRun> {
-    return this.submit({ type: 'sync', input: {} }, 'sync_all');
+  async submitSync(sourceId?: string): Promise<ConsoleRun> {
+    return this.submit({ type: 'sync', input: { sourceId } }, 'sync_all', undefined, sourceId ? 'scheduled' : 'manual');
   }
 
   async files(id: string, after = 0): Promise<SyncFileDetails | null> {
@@ -912,7 +924,6 @@ export class ProductTaskRuntime {
       const deep = isStagedDeepOrganize(task.input);
       const stoppedAt = record!.finished_at ?? record!.updated_at;
       const resumeFiles = !deep || !checkpoint?.deepProgress || !deepStageClosed(checkpoint.deepProgress, 'sync');
-      if(task.input.preset==='quick'&&checkpoint?.quickSync)task.input.refreshPendingSync=true;
       const unboundedResume = isUnboundedDeepOrganize(task.input);
       if (unboundedResume) { delete task.input.timeoutMs; record!.data.unboundedRuntime = true; delete record!.data.sleepPaused; }
       delete record!.data.resourceStopReason;
@@ -1022,6 +1033,10 @@ export class ProductTaskRuntime {
     const record = await this.queue.getJob(context.id);
     if (!record?.lock_token) throw new Error('任务执行租约无效');
     const structuredTask = record.data.task as ProductTask;
+    if (structuredTask.type === 'dream' && !structuredTask.input.dryRun &&
+      (structuredTask.input.preset === 'quick' || isStagedDeepOrganize(structuredTask.input))) {
+      structuredTask.input.syncCutoffAt ??= record.created_at.getTime();
+    }
     if (structuredTask.type === 'import' && !structuredTask.input.ocrOnly && structuredTask.input.noEmbed !== true) {
       if (record.data.importVectorsPending !== true) {
         const owned = await this.engine.executeRaw(`UPDATE minion_jobs SET data=jsonb_set(data,'{importVectorsPending}','true'::jsonb)
@@ -1308,6 +1323,10 @@ export class ProductTaskRuntime {
             }
             return state;
           }
+          if (message.method === 'task.searchOptimizeSkipMissing') {
+            if (structuredTask.type !== 'embed' || !structuredTask.input.searchOptimize) throw new Error('无效的后台向量任务');
+            return skipMissingSearchOptimize(this.engine, String(message.args[0] ?? ''), String(message.args[1] ?? ''), typeof message.args[2] === 'string' ? message.args[2] : undefined);
+          }
           if (message.method === 'task.searchOptimizeForgetPage') {
             host.forgetPage(String(message.args[0] ?? ''), String(message.args[1] ?? ''));
             return null;
@@ -1338,7 +1357,7 @@ export class ProductTaskRuntime {
             const quick=structuredTask.type==='dream'&&structuredTask.input.preset==='quick';
             const inlineSync=quick||file.quickMaintenance===true;
             const quickBatch=quick&&file.quickMaintenance===true&&file.scanValidated===true;
-            let result:import('../../core/import-file.ts').ImportResult & {deferred?:boolean;capacityReached?:boolean;childId?:number};
+            let result:import('../../core/import-file.ts').ImportResult & {deferred?:boolean;capacityReached?:boolean;childId?:number;nextRound?:boolean};
             for(;;){
               try{
                 result=await this.fileQueue.enqueue(context.id,record.lock_token!,file);
@@ -1358,7 +1377,7 @@ export class ProductTaskRuntime {
                 throw error;
               }
             }
-            if (!result.deferred && ['imported', 'skipped'].includes(result.status)) {
+            if (!result.deferred && !result.nextRound && ['imported', 'skipped'].includes(result.status)) {
               const sourceId=file.options.sourceId??'default';
               if(structuredTask.type==='dream'&&structuredTask.input.preset==='quick'){
                 if(file.sourceRoot){
@@ -1393,13 +1412,6 @@ export class ProductTaskRuntime {
           if(message.method==='task.maintenanceFileCounts'){
             if(structuredTask.type!=='dream'||!usesSyncFileQueue(structuredTask.input))throw new Error('无效的文件统计');
             return this.fileQueue.counts(context.id);
-          }
-          if(message.method==='task.quickCompletedFiles'){
-            if(structuredTask.type!=='dream'||structuredTask.input.preset!=='quick')throw new Error('无效的增量续跑校验');
-            return this.engine.executeRaw<{sourceId:string;path:string;hash:string}>(`SELECT COALESCE(data->'task'->'input'->'options'->>'sourceId','default') AS "sourceId",
-              data->'task'->'input'->>'path' AS path,data->'task'->'input'->>'relativePath' AS "relativePath",data->'task'->'input'->>'hash' AS hash
-              FROM minion_jobs WHERE queue=$1 AND parent_job_id=$2 AND status='completed' AND result->>'status' IN ('imported','skipped')
-                AND data->>'superseded' IS DISTINCT FROM 'true'`,[SYNC_FILE_QUEUE,context.id]);
           }
           if (message.method === 'task.deepSyncChanged') {
             if (structuredTask.type !== 'dream' || !isStagedDeepOrganize(structuredTask.input)) throw new Error('无效的深度整理文件回执查询');
@@ -1459,7 +1471,6 @@ export class ProductTaskRuntime {
           }
           if (message.method === 'task.maintenanceCheckpoint') {
             setMaintenanceCheckpoint(structuredTask, message.args[0] as MaintenanceCheckpoint);
-            if(message.args[1]===true&&structuredTask.type==='dream')structuredTask.input.refreshPendingSync=false;
             const rows = await this.engine.executeRaw(`UPDATE minion_jobs SET data = data || ($3::jsonb - 'relations' - 'gitFiles' - 'gitResults' - 'taskBudget'), updated_at = now() WHERE id = $1 AND status = 'active' AND lock_token = $2 RETURNING id`, [context.id, record.lock_token, record.data]);
             if (!rows.length) throw new Error('维护任务已停止或租约失效');
             return null;

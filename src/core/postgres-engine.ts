@@ -7,6 +7,7 @@ import { writePageAliases } from './mentions/pass.ts';
 import { composablePostgresTransaction } from './page-state/transactions.ts';
 import {closePostgresPool} from './postgres-lifecycle.ts';
 import { readRelationalFanout, readTakes } from './search/read-enrichment.ts';
+import { CONSOLIDATABLE_FACT_SQL } from './facts/ambient-recall.ts';
 import { contentEventDateExpr } from './search/content-date-sql.ts';
 import { currentMemoryTakeSql, memoryPageIsCurrent, memoryPageFilterForSchema } from './pmbrain-adapters/memory-projections.ts';
 import postgres from 'postgres';
@@ -4393,11 +4394,12 @@ export class PostgresEngine implements BrainEngine {
     const kinds = (opts?.kinds && opts.kinds.length > 0) ? opts.kinds : null;
     const visibility = (opts?.visibility && opts.visibility.length > 0) ? opts.visibility : null;
     const rows = await sql<FactRowSqlShape[]>`
-      SELECT * FROM facts
+      SELECT * FROM facts f
       WHERE source_id = ${source_id}
         AND entity_slug = ${entitySlug}
         ${activeOnly ? sql`AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now())` : sql``}
         ${opts?.unconsolidatedOnly ? sql`AND consolidated_at IS NULL` : sql``}
+        ${opts?.consolidationEligibleOnly ? sql`AND ${sql.unsafe(CONSOLIDATABLE_FACT_SQL)}` : sql``}
         ${kinds ? sql`AND kind = ANY(${kinds}::text[])` : sql``}
         ${visibility ? sql`AND visibility = ANY(${visibility}::text[])` : sql``}
       ORDER BY valid_from DESC, id DESC

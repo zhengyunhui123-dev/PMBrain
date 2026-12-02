@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkerPgliteEngine } from '../src/product/database/worker-engine';
@@ -8,13 +8,15 @@ import type { PGLiteEngine } from '../src/core/pglite-engine';
 import { resetPgliteState } from './helpers/reset-pglite';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard';
 import { LATEST_VERSION } from '../src/core/migrate';
-import { ProductTaskRuntime } from '../src/product/tasks/runtime';
-import { loadSearchOptimize } from '../src/product/tasks/search-optimize-store';
+import { PRODUCT_TASK_QUEUE, ProductTaskRuntime } from '../src/product/tasks/runtime';
+import { SEARCH_OPTIMIZE_JOB_KEY } from '../src/product/tasks/search-optimize';
+import { enqueueSearchOptimize, loadSearchOptimize } from '../src/product/tasks/search-optimize-store';
 import { taskArtifactPath } from '../src/product/tasks/checkpoint';
 import { configPath } from '../src/core/config';
 import { reloadLiveGateway } from '../src/core/ai/reload-live-gateway';
 import { resetGateway } from '../src/core/ai/gateway';
 import type { BrainEngine } from '../src/core/engine';
+import { connectLibraryFolder, createLibraryFolderScheduler, trashLibraryMaterials } from '../src/commands/admin-library-folders';
 
 async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
   const deadline = Date.now() + 25000;
@@ -130,6 +132,153 @@ test('忙时导入先成功，空闲才向量化；慢模型请求不占用数�
     expect((await engine.getPage('first'))?.compiled_truth).toContain('原始资料内容');
   });
 }, 90000);
+
+test('已连接目录自动同步在部分失败时交接已入库资料，原路径更新后补齐新向量', async () => {
+  await fixture(async ({ engine, runtime, directory, calls, state }) => {
+    const library = join(directory, '..', '已连接资料');
+    mkdirSync(library);
+    const sourceId = await connectLibraryFolder(engine, library);
+    writeFileSync(join(library, 'report.csv'), 'project,result\nPMBrain,目录同步首次内容');
+    writeFileSync(join(library, 'broken.pdf'), 'not a PDF');
+    state.cpu = 0.95;
+    const scan = createLibraryFolderScheduler(engine, runtime);
+    await scan();
+    const first = await until(() => runtime.listRuns(), runs => runs.some(run => run.kind === 'sync_all' && run.status === 'failed'), '坏文件应该单独记为同步失败');
+    expect(first.find(run => run.kind === 'sync_all')?.result).toMatchObject({ results: [{ added: 1, failedFiles: 1 }] });
+    const [page] = await engine.executeRaw<{ slug: string }>('SELECT slug FROM pages WHERE source_id=$1 AND source_path=$2', [sourceId, 'report.csv']);
+    expect(page?.slug).toBeTruthy();
+    await until(() => runtime.listRuns(), runs => runs.some(run => run.searchOptimize && run.status === 'queued'), '已入库资料未交给后台向量化');
+    expect(calls).toHaveLength(0);
+    state.cpu = 0.1;
+    state.now += 20_000;
+    const vectors = () => engine.getChunks(page!.slug, { sourceId });
+    await until(vectors, chunks => chunks.length > 0 && chunks.every(chunk => !!chunk.embedded_at), '空闲后首次内容仍没有向量');
+    expect(calls.flat().join('\n')).toContain('目录同步首次内容');
+
+    writeFileSync(join(library, 'report.csv'), 'project,result\nPMBrain,同路径的新内容');
+    await scan();
+    await until(vectors, chunks => chunks.length > 0 && chunks.every(chunk => !!chunk.embedded_at) && chunks.some(chunk => chunk.chunk_text.includes('同路径的新内容')), '更新后的正文没有新向量');
+    expect(calls.flat().join('\n')).toContain('同路径的新内容');
+  });
+}, 90_000);
+
+test('已连接目录在向量模型配置后补齐未改动的存量资料，保留其他来源和回收站边界', async () => {
+  await fixture(async ({ engine, runtime, directory, calls }) => {
+    const library = join(directory, '..', '旧资料');
+    mkdirSync(library);
+    const sourceId = await connectLibraryFolder(engine, library);
+    writeFileSync(join(library, 'legacy.md'), '# 遗留资料\n\n早已入库但没有向量。');
+    await engine.putPage('removed', { title: '已移出', type: 'note', compiled_truth: '不能补回回收站资料', source_path: 'removed.md' }, { sourceId });
+    await engine.upsertChunks('removed', [{ chunk_index: 0, chunk_text: '不能补回回收站资料', chunk_source: 'compiled_truth' }], { sourceId });
+    await trashLibraryMaterials(engine, [{ sourceId, slug: 'removed' }]);
+    await engine.putPage('legacy', { title: '其他来源', type: 'note', compiled_truth: '其他来源不应补写' });
+    await engine.upsertChunks('legacy', [{ chunk_index: 0, chunk_text: '其他来源不应补写', chunk_source: 'compiled_truth' }]);
+    const config = JSON.parse(readFileSync(configPath(), 'utf8'));
+    writeFileSync(configPath(), JSON.stringify({ ...config, embedding_model: undefined }));
+    const scan = createLibraryFolderScheduler(engine, runtime);
+    await scan();
+    const first = await until(() => runtime.listRuns(), rows => rows.some(row => row.kind === 'sync_all' && row.status === 'completed'), '无模型时没有先完成入库');
+    expect(first.find(row => row.kind === 'sync_all')?.result).toMatchObject({ results: [{ added: 1 }] });
+    expect(first.some(row => row.searchOptimize)).toBe(false);
+    const chunks = () => engine.getChunks('legacy', { sourceId });
+    const before = (await engine.getPage('legacy', { sourceId }))!.updated_at;
+    expect((await chunks()).every(chunk => !chunk.embedded_at)).toBe(true);
+
+    writeFileSync(configPath(), JSON.stringify(config));
+    await scan();
+    expect((await runtime.listRuns()).filter(row => row.kind === 'sync_all')).toHaveLength(2);
+    const runs = await until(() => runtime.listRuns(), rows => rows.filter(row => row.kind === 'sync_all' && row.status === 'completed').length === 2, '已有资料补交没有完成');
+    expect(runs.find(row => row.kind === 'sync_all')?.result).toMatchObject({ results: [{ added: 0, modified: 0 }] });
+    await until(chunks, rows => rows.length > 0 && rows.every(row => !!row.embedded_at), '旧目录没有重新交接缺失的向量');
+    expect(String((await engine.getPage('legacy', { sourceId }))!.updated_at)).toBe(String(before));
+    expect((await engine.getChunks('legacy', { sourceId: 'default' })).some(chunk => !!chunk.embedded_at)).toBe(false);
+    expect(await engine.getPage('removed', { sourceId })).toBeNull();
+    expect(calls.flat().join('\n')).not.toContain('不能补回回收站资料');
+  });
+}, 90_000);
+
+test('Ollama 旧连接失败自动复用原任务，补齐已登记和随后目录入库资料', async () => {
+  await fixture(async ({ engine, runtime, directory, calls, state }) => {
+    state.cpu = 0.95;
+    const library = join(directory, '..', '连接恢复资料');
+    mkdirSync(library);
+    const sourceId = await connectLibraryFolder(engine, library);
+    await engine.putPage('previous', { title: '旧资料', type: 'note', compiled_truth: '连接中断前已入库。', source_path: 'previous.md' }, { sourceId });
+    await engine.upsertChunks('previous', [{ chunk_index: 0, chunk_text: '连接中断前已入库。', chunk_source: 'compiled_truth' }], { sourceId });
+    const error = '[embed(ollama:qwen3-embedding:0.6b)] Cannot connect to API: Unable to connect. Is the computer able to access the url?';
+    const [stored] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs (name,queue,status,data,idempotency_key,error_text,finished_at)
+      VALUES ('pmbrain-product-task',$1,'dead',$2::jsonb,$3,$4,now()) RETURNING id`, [PRODUCT_TASK_QUEUE, { kind: 'embed_stale', task: { type: 'embed', input: { searchOptimize: true, catchUp: true } } }, SEARCH_OPTIMIZE_JOB_KEY, error]);
+    const taskId = `task-${stored!.id}`;
+    await enqueueSearchOptimize(engine, sourceId, ['previous']);
+    await until(() => runtime.getRun(taskId), run => run?.status === 'queued' && run.product?.stage.includes('自动重试') === true, '没有把旧连接错误恢复成等待重试');
+    expect(calls).toHaveLength(0);
+
+    writeFileSync(join(library, 'new.md'), '# 新资料\n\n连接恢复后自动入库。');
+    await createLibraryFolderScheduler(engine, runtime)();
+    await until(() => runtime.listRuns(), rows => rows.some(row => row.kind === 'sync_all' && row.status === 'completed'), '新资料没有完成自动同步');
+    expect((await runtime.listRuns()).filter(run => run.searchOptimize).map(run => run.id)).toEqual([taskId]);
+    expect((await loadSearchOptimize(engine)).pending).toBe(2);
+    state.cpu = 0.1;
+    state.now += 20_000;
+    await engine.executeRaw('UPDATE minion_jobs SET delay_until=now() WHERE id=$1', [stored!.id]);
+    await until(() => runtime.getRun(taskId), run => run?.status === 'completed', '恢复连接后没有完成原任务');
+    for (const slug of ['previous', 'new']) {
+      const chunks = await engine.getChunks(slug, { sourceId });
+      expect(chunks.length).toBeGreaterThan(0);
+      expect(chunks.every(chunk => !!chunk.embedded_at)).toBe(true);
+    }
+  });
+}, 90_000);
+
+test('恢复被失效页阻塞的后台向量任务，跳过该来源的缺页和移出页后继续', async () => {
+  await fixture(async ctx => {
+    const { engine, directory, calls } = ctx;
+    const folder = join(directory, '..', '续跑资料');
+    mkdirSync(folder);
+    const sourceId = await connectLibraryFolder(engine, folder);
+    const missing = '旧资料/缺页.pptx';
+    await engine.putPage(missing, { title: '另一来源同名资料', type: 'note', compiled_truth: '不得处理同名页' });
+    await engine.upsertChunks(missing, [{ chunk_index: 0, chunk_text: '不得处理同名页', chunk_source: 'compiled_truth' }]);
+    for (const [slug, body] of [['removed', '已移出资料'], ['next', '接着处理的资料']] as const) {
+      await engine.putPage(slug, { title: body, type: 'note', compiled_truth: body }, { sourceId });
+      await engine.upsertChunks(slug, [{ chunk_index: 0, chunk_text: body, chunk_source: 'compiled_truth' }], { sourceId });
+    }
+    await enqueueSearchOptimize(engine, sourceId, [missing, 'removed', 'next']);
+    await engine.softDeletePages(['removed'], { sourceId });
+    const [old] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs (name,queue,status,data,idempotency_key,error_text,finished_at)
+      VALUES ('pmbrain-product-task',$1,'dead',$2::jsonb,$3,$4,now()) RETURNING id`, [PRODUCT_TASK_QUEUE, { kind: 'embed_stale', task: { type: 'embed', input: { searchOptimize: true, catchUp: true } } }, SEARCH_OPTIMIZE_JOB_KEY, 'Page not found: ' + missing]);
+    const taskId = `task-${old!.id}`;
+
+    await ctx.restart();
+    const run = await until(() => ctx.runtime.getRun(taskId), row => row?.status === 'completed', '旧任务没有自动跳过失效页并处理后续资料');
+    expect(run?.result).toMatchObject({ skippedMissingPages: 2 });
+    expect(await loadSearchOptimize(engine)).toMatchObject({ done: 3, pending: 0 });
+    expect(calls.flat()).toEqual(['接着处理的资料']);
+    expect((await engine.getChunks('next', { sourceId }))[0]?.embedded_at).toBeTruthy();
+    expect(await engine.getPageIdentity('removed', { sourceId, includeDeleted: true })).not.toBeNull();
+    expect((await engine.getChunks(missing, { sourceId: 'default' }))[0]?.embedded_at).toBeFalsy();
+  });
+}, 90_000);
+
+test('模型请求发出后资料移出，后台向量任务继续保存下一份资料', async () => {
+  await fixture(async ({ engine, runtime, calls, state }) => {
+    for (const [slug, body] of [['moving', '正在移出的资料'], ['next', '随后收到的资料']] as const) {
+      await engine.putPage(slug, { title: body, type: 'note', compiled_truth: body });
+      await engine.upsertChunks(slug, [{ chunk_index: 0, chunk_text: body, chunk_source: 'compiled_truth' }]);
+    }
+    let release!: () => void;
+    state.delay = new Promise<void>(resolve => { release = resolve; });
+    const accepted = await runtime.acceptSearchOptimize('default', ['moving', 'next']);
+    try {
+      await until(async () => calls.length, count => count === 1, '向量请求没有开始');
+      await engine.softDeletePages(['moving'], { sourceId: 'default' });
+    } finally { state.delay = undefined; release(); }
+    const run = await until(() => runtime.getRun(`task-${accepted.jobId}`), row => row?.status === 'completed', '移出单份资料后没有继续');
+    expect(run?.result).toMatchObject({ skippedMissingPages: 1 });
+    expect((await engine.getChunks('next', { sourceId: 'default' }))[0]?.embedded_at).toBeTruthy();
+    expect(await engine.getPage('moving', { sourceId: 'default' })).toBeNull();
+  });
+}, 90_000);
 
 test('半闲置每次少量处理，电脑变忙后保存本批并等待，恢复后不重复已经完成的切块', async () => {
   await fixture(async ({ engine, runtime, calls, state }) => {

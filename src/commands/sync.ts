@@ -1217,6 +1217,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
       includeOffice: opts.includeOffice,
       includeImages: opts.includeImages,
       strict: opts.localPathOnly,
+      ignoreMissingEntries: !!opts.fileRuntime?.canReconcileMissing,
       excludePathPattern: opts.excludePathPattern,
     });
     const discovered = opts.fileRuntime?.listFiles ? await opts.fileRuntime.listFiles(repoPath, discover) : discover();
@@ -2309,12 +2310,19 @@ async function reconcileQuickRenames(engine: BrainEngine, root: string, paths: S
   const rows = await engine.executeRaw<{ id: number; slug: string; source_path: string; content_hash: string; raw_hash: string | null }>(
     "SELECT id,slug,source_path,content_hash,frontmatter->>'raw_sha256' AS raw_hash FROM pages WHERE source_id=$1 AND source_path IS NOT NULL AND deleted_at IS NULL", [sourceId]);
   const known = new Set(rows.map(row => row.source_path.replace(/\\/g, '/')));
-  const missing = rows.filter(row => !paths.has(row.source_path.replace(/\\/g, '/')) && unsyncableReason(row.source_path.replace(/\\/g, '/'), {
+  let missing = rows.filter(row => !paths.has(row.source_path.replace(/\\/g, '/')) && unsyncableReason(row.source_path.replace(/\\/g, '/'), {
     strategy: opts.strategy, includeOffice: opts.includeOffice, includeImages: opts.includeImages,
     exclude: opts.exclude, excludePathPattern: opts.excludePathPattern,
   }) === null);
   const added = [...paths].filter(path => !known.has(path));
   if (!missing.length || !added.length) return [];
+  const canReconcileMissing = opts.fileRuntime?.canReconcileMissing;
+  if (canReconcileMissing) {
+    const eligible = [];
+    for (const row of missing) if (await canReconcileMissing(root, row.source_path)) eligible.push(row);
+    missing = eligible;
+    if (!missing.length) return [];
+  }
   type OldPage = { id: number; slug: string; source_path: string; content_hash: string; size?: number };
   const oldByHash = new Map<string, OldPage[]>();
   const legacyByContent = new Map<string, OldPage[]>();
@@ -2355,11 +2363,17 @@ async function reconcileQuickRenames(engine: BrainEngine, root: string, paths: S
   for (const path of added) {
     opts.signal?.throwIfAborted();
     const full = join(root, path);
-    const size = statSync(full).size;
+    const plannedFile = opts.fileRuntime?.plannedFile;
+    const planned = await plannedFile?.(full);
+    if (plannedFile && !planned) continue;
+    const size = planned?.size ?? statSync(full).size;
     if (unknownSize || knownSizes.has(size)) {
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(full)) { opts.signal?.throwIfAborted(); hash.update(chunk); }
-      const digest = hash.digest('hex');
+      let digest = planned?.hash;
+      if (!digest) {
+        const hash = createHash('sha256');
+        for await (const chunk of createReadStream(full)) { opts.signal?.throwIfAborted(); hash.update(chunk); }
+        digest = hash.digest('hex');
+      }
       if (oldByHash.has(digest)) {
         const matches = newByHash.get(digest) ?? [];
         matches.push(path);
@@ -2367,7 +2381,11 @@ async function reconcileQuickRenames(engine: BrainEngine, root: string, paths: S
       }
     }
     if (legacyByContent.size && isMarkdownFilePath(path)) {
-      const inspected = await importFile(engine, full, path, { sourceId, noEmbed: true, checkOnly: true });
+      const inspected = await importFile(engine, full, path, { sourceId, noEmbed: true, checkOnly: true }).catch(async error => {
+        if (plannedFile && !await plannedFile(full)) return null;
+        throw error;
+      });
+      if (!inspected || (plannedFile && !await plannedFile(full))) continue;
       if (inspected.contentHash && legacyByContent.has(inspected.contentHash)) {
         const matches = newByContent.get(inspected.contentHash) ?? [];
         matches.push(path);
@@ -2453,6 +2471,7 @@ async function performFullSync(
       includeOffice: opts.includeOffice,
       includeImages: opts.includeImages,
       strict: opts.localPathOnly,
+      ignoreMissingEntries: !!opts.fileRuntime?.canReconcileMissing,
       excludePathPattern: opts.excludePathPattern,
     });
   const authoritativeFiles = opts.fileRuntime?.listFiles ? await opts.fileRuntime.listFiles(importPath, discover) : discover();
@@ -2636,7 +2655,7 @@ async function performFullSync(
        WHERE source_id = $1 AND source_path IS NOT NULL AND deleted_at IS NULL`,
       [sid],
     );
-    const stale = rows.filter(row => {
+    let stale = rows.filter(row => {
       const path = row.source_path.replace(/\\/g, '/');
       if (authoritativePaths.has(path)) return false;
       const reason = unsyncableReason(path, {
@@ -2648,6 +2667,12 @@ async function performFullSync(
       });
       return reason === null || (reason === 'malformed-path' && isPoisonedPath(path));
     });
+    const canReconcileMissing = opts.fileRuntime?.canReconcileMissing;
+    if (canReconcileMissing) {
+      const eligible = [];
+      for (const row of stale) if (await canReconcileMissing(importPath, row.source_path)) eligible.push(row);
+      stale = eligible;
+    }
     serr(`[pmbrain phase] sync.fullsync.reconcile scanned=${rows.length} stale=${stale.length}`);
     reconcileProgress.heartbeat(`已扫描 ${rows.length} 页，待核对 ${stale.length} 页`);
     // Fail closed on a suspicious broad sweep. Real small deletions still

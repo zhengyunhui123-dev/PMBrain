@@ -4,12 +4,13 @@ import { join, toNamespacedPath } from 'node:path';
 import type { BrainEngine, FactRow } from '../../core/engine';
 import { loadConfigFileOnly } from '../../core/config';
 import { resolveWritebackConfig } from '../../core/facts/writeback-config';
-import { gateWritebackTurn } from '../../core/facts/writeback-gate';
+import { gateAmbientMemoryTurn, isAmbientMemoryNoise } from '../../core/facts/ambient-policy';
+import { ambientKnownFacts, prepareAmbientContext, writeAmbientFact } from '../../core/facts/ambient-writeback';
+import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, findAmbientFacts } from '../../core/facts/ambient-recall';
 import { extractFactsFromTurn, isFactsExtractionEnabled } from '../../core/facts/extract';
-import { writeSingleFact } from '../../core/facts/write-single';
 import { forgetFactInFence } from '../../core/facts/forget';
 import { importFromContent } from '../../core/import-file';
-import { extractCandidates, extractCandidatesFromWindow, type WindowTurn } from '../../core/context/entity-salience';
+import { extractCandidatesFromWindow, type WindowTurn } from '../../core/context/entity-salience';
 import { resolveEntitiesToPointers } from '../../core/context/retrieval-reflex';
 import { scanText } from '../../core/secret-scan';
 import { estimateTokens } from './context';
@@ -22,8 +23,7 @@ import { WorkbenchStore } from './store';
 import { memoryVersion } from './memory-identity';
 import { replaceDerivedLinks } from '../../core/derived-links';
 import { lockRelationPages, readRelationSnapshot } from '../../core/pmbrain-adapters/relation-writer';
-import { operationsByName, type OperationContext } from '../../core/operations';
-import type { ContextPackResult } from '../../core/context/context-pack';
+import { buildContextPack } from '../../core/context/context-pack';
 import { appendCheckpointManifest } from '../../core/context/session-state';
 import { hybridSearch } from '../../core/search/hybrid';
 import { refreshWorkbenchMemoryArchives } from './memory-lifecycle';
@@ -47,7 +47,7 @@ export class WorkbenchMemoryCoordinator {
     try {
     const sources = await this.engine.executeRaw('SELECT id FROM sources WHERE id=$1 AND archived=false', [sourceId]);
     if (wb.enabled && !wb.read_error && !wb.plane_drift && wb.mode_valid && sources.length) {
-      if (!gateWritebackTurn(message.text, { minChars: 2, maxChars: 32000, maxBytes: 128000, excludeOperationalRequests: true }).ok) return { ...state, status: 'complete', factIds: [] };
+      if (!gateAmbientMemoryTurn(message.text, { minChars: 2, maxChars: 32000, maxBytes: 128000 }).ok) return { ...state, status: 'complete', factIds: [] };
       await resolveModel(this.engine,{configKey:'facts.extraction_model',tier:'reasoning',fallback:conversation.model});
     }
     return { ...state,
@@ -115,9 +115,9 @@ async function repairWorkbenchArchiveVisibility(engine: BrainEngine, conversatio
 
 export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceId: string; query: string; sessionId?: string; budget?: number; window?: WindowTurn[]; lexicalOnly?: boolean }): Promise<WorkbenchCitation[]> {
   if (!opts.query.trim() || !(await engine.executeRaw('SELECT id FROM sources WHERE id=$1 AND archived=false', [opts.sourceId])).length) return [];
-  const ctx: OperationContext = { engine, sourceId: opts.sourceId, remote: false, config: loadConfigFileOnly() ?? { engine: engine.kind }, auth: { token: '', clientId: 'pmbrain:workbench', scopes: ['read'] }, dryRun: false, logger: { info: console.info, warn: console.warn, error: console.error } };
   const entities = extractCandidatesFromWindow(opts.window ?? [{ role: 'user', text: opts.query }]).map(item => item.query);
-  const pack = opts.sessionId ? await operationsByName.context_pack.handler(ctx, { session_id: opts.sessionId, entities }) as ContextPackResult : undefined;
+  const pack = opts.sessionId ? await buildContextPack(engine, { clientId: 'pmbrain:workbench', sourceId: opts.sourceId,
+    sessionId: opts.sessionId, entities, query: opts.query }) : undefined;
   const pointers = pack?.pointers ?? (await resolveEntitiesToPointers(engine, opts.sourceId, entities.map(query => ({ display: query, query })), { maxPointers: 8, suppression: 'slug-only' }))?.pointers ?? [];
   const matches = opts.lexicalOnly
     ? await engine.searchKeyword(opts.query, { sourceId: opts.sourceId, limit: 12, orFallback: true })
@@ -130,7 +130,8 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
     const page = await engine.getPage(slug, { sourceId: opts.sourceId });
     if (page && (page.frontmatter.pmbrain_memory !== true || !slug.startsWith('conversations/pmbrain/'))) restoredPages.push({ sourceId: opts.sourceId, slug, title: page.title, snippet: `${page.compiled_truth}\n${page.timeline}`.slice(0, 1600) });
   }
-  const ids = new Set<number>();
+  const directFacts = await findAmbientFacts(engine, { sourceId: opts.sourceId, query: opts.query, entities: pointers.map(row => row.slug) });
+  const ids = new Set(directFacts.map(row => Number(row.id)));
   const origins = new Map<number, { conversationId?: string; messageId?: string; hash?: string }>();
   const checkpoints: Array<{ slug: string; title: string }> = [];
   for (const slug of slugs) {
@@ -145,15 +146,7 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
     for (const id of factIds) { ids.add(id); if (origin) origins.set(id, origin); }
     if (factIds.length) checkpoints.push({ slug, title: page.title });
   }
-  for (const entity of [...new Set(pointers.map(item => item.slug))]) {
-    const recalled = await operationsByName.recall.handler(ctx, { entity, limit: 25 }) as { facts: Array<{ id: number }> };
-    for (const row of recalled.facts) ids.add(Number(row.id));
-  }
-  for (const grep of [opts.query, ...words]) {
-    const direct = await operationsByName.recall.handler(ctx, { grep, limit: 100 }) as { facts: Array<{ id: number }> };
-    for (const row of direct.facts) ids.add(Number(row.id));
-  }
-  const rows = ids.size ? await engine.executeRaw<FactRow>(`SELECT f.* FROM facts f JOIN sources s ON s.id=f.source_id AND s.archived=false WHERE f.source_id=$1 AND f.id=ANY($2::bigint[]) AND f.expired_at IS NULL AND (f.valid_until IS NULL OR f.valid_until>now()) AND f.visibility IN ('world','private') AND f.source IS DISTINCT FROM 'cli:extract-conversation-facts:terminal'`, [opts.sourceId, [...ids]]) : [];
+  const rows = ids.size ? await engine.executeRaw<FactRow>(`SELECT f.* FROM facts f JOIN sources s ON s.id=f.source_id AND s.archived=false WHERE f.source_id=$1 AND f.id=ANY($2::bigint[]) AND ${ACTIVE_FACT_SQL} AND ${USEFUL_FACT_SQL} AND f.source IS DISTINCT FROM 'cli:extract-conversation-facts:terminal'`, [opts.sourceId, [...ids]]) : [];
   const order = new Map([...ids].map((id, index) => [id, index]));
   rows.sort((a, b) => order.get(Number(a.id))! - order.get(Number(b.id))!);
   let used = 0;
@@ -220,6 +213,7 @@ export async function runWorkbenchMemoryTask(engine: BrainEngine, input: Workben
     return { status: 'completed', retired: state.factIds?.length ?? 0 };
   }
   if (state.status === 'complete' || state.mode === 'off' || state.status === 'off') return { status: 'completed', factIds: state.factIds ?? [] };
+  const captureMode = state.mode;
   const canWrite = async (scoped: BrainEngine = engine) => {
     signal.throwIfAborted();
     const live = store.get(input.conversationId).messages.find(row => row.id === message.id);
@@ -229,18 +223,21 @@ export async function runWorkbenchMemoryTask(engine: BrainEngine, input: Workben
     return live?.memory?.hash === input.hash && memoryVersion(live) === input.hash && config.enabled && !(config.visibility==='private'&&state.visibility==='world') && sources.length > 0 && await leaseValid(scoped) && await isFactsExtractionEnabled(scoped);
   };
   if (!await canWrite()) throw new Error('记忆写入已停止：配置关闭、来源不可用或会话已改变');
-  const gated = gateWritebackTurn(message.text, { minChars: 2, maxChars: 32000, maxBytes: 128000,excludeOperationalRequests:true });
+  const gated = gateAmbientMemoryTurn(message.text, { minChars: 2, maxChars: 32000, maxBytes: 128000 });
   if (!gated.ok) { store.saveMemory(input.conversationId, message.id, { ...state, status: 'complete', factIds: [],error:undefined }); return { status: 'completed', skipped: gated.reason }; }
   state = { ...state, status: 'running', error:undefined,factIds: state.factIds ?? [], completedParts: state.completedParts ?? [] };
   store.saveMemory(input.conversationId, message.id, state);
   let archiveSlug = `conversations/pmbrain/${conversation.id}/${message.id}-${input.hash.slice(0, 12)}`;
   try {
-    const corrects = /改成|改为|改到|更正|纠正|不再|错了|correction|instead|no longer/i.test(message.text);
-    const recalled=corrects?(await recallWorkbenchMemory(engine,{sourceId:input.sourceId,query:message.text})).filter(row=>row.kind==='memory'):[];
-    const sessionFacts=corrects?await engine.listFactsBySession(input.sourceId,input.conversationId,{activeOnly:true,limit:10}):[];
-    const known=[...new Map([...sessionFacts.map(row=>({id:row.id,fact:row.fact})),...recalled.map(row=>({id:row.factId!,fact:row.snippet}))].map(row=>[row.id,row])).values()].slice(0,10);
-    const pointers=await resolveEntitiesToPointers(engine,input.sourceId,extractCandidates(gated.normalized),{maxPointers:3,suppression:'slug-only'});
-    const entityHints=pointers?.pointers.map(row=>row.slug);
+    const { known, entityHints } = await prepareAmbientContext(engine, { sourceId: input.sourceId, text: gated.normalized,
+      sessionId: conversation.id, visibility: state.visibility });
+    const context = conversation.messages.slice(0, conversation.messages.findIndex(row => row.id === message.id))
+      .filter(row => row.role === 'user').slice(-4).flatMap(row => {
+        const gated = gateAmbientMemoryTurn(row.text, { minChars: 2 });
+        return gated.ok ? [gated.normalized.slice(0, 500)] : [];
+      });
+    const validFrom = new Date(state.capturedAt);
+    const provenance = `PMBrain 知识助手 / ${conversation.id} / ${message.id} / ${input.hash} / ${state.capturedAt}`;
     const selectedModel=await resolveModel(engine,{configKey:'facts.extraction_model',tier:'reasoning',fallback:conversation.model});
     const extractionModel=selectedModel.includes(':')?selectedModel:`anthropic:${selectedModel}`;
     if(!deps.extract&&!isAvailable('chat',extractionModel))throw new Error('未配置可用模型，无法提炼对话记忆');
@@ -248,21 +245,18 @@ export async function runWorkbenchMemoryTask(engine: BrainEngine, input: Workben
     for (let index = 0; index < parts.length; index++) {
       if (state.completedParts!.includes(index)) continue;
       if (!await canWrite()) throw new Error('记忆写入已停止：配置关闭或会话已改变');
-      const facts = await (deps.extract ?? extractFactsFromTurn)({ turnText: parts[index], source: `PMBrain 知识助手 / ${conversation.id} / ${message.id} / ${input.hash} / ${state.capturedAt}`, sessionId: conversation.id, engine, entityHints, maxFactsPerTurn:25, model: extractionModel, transientTtl: state.ttl, validFrom: new Date(state.capturedAt), knownFacts: corrects ? known.map(row => ({ id: row.id, fact: row.fact })) : undefined, abortSignal: signal, throwOnError: true });
+      const facts = await (deps.extract ?? extractFactsFromTurn)({ turnText: parts[index], source: provenance, sessionId: conversation.id,
+        engine, entityHints, maxFactsPerTurn: 8, model: extractionModel, transientTtl: state.ttl, validFrom,
+        knownFacts: ambientKnownFacts(known), ambient: { mode: captureMode, context }, abortSignal: signal, throwOnError: true });
       for (const fact of facts) {
         const wb = await resolveWritebackConfig(engine, loadConfigFileOnly());
         if(wb.visibility==='private')state.visibility='private';
         if ((state.mode === 'salient' || wb.mode === 'salient') && fact.notability === 'low') continue;
-        if (scanText(fact.fact).length) continue;
-        const supersedeId = corrects && known.some(row => row.id === fact.supersedes) ? fact.supersedes : undefined;
-        let written;
-        try {
-          written = await writeSingleFact(engine, input.sourceId, { databaseOnly:true, fact: fact.fact, kind: fact.kind, entity: fact.entity_slug, provenance: `PMBrain 知识助手 / ${conversation.id} / ${message.id} / ${input.hash} / ${state.capturedAt}`, sessionId: conversation.id, context: JSON.stringify({ conversationId: conversation.id, messageId: message.id, hash: input.hash, sourceSlug: archiveSlug }), visibility: state.visibility, confidence: fact.confidence, notability: fact.notability, validFrom: fact.valid_from ?? new Date(state.capturedAt), validUntil: fact.valid_until, embedding: fact.embedding, exactDedup: true, supersedeId, canWrite });
-        } catch (error) {
-          const { FactWithdrawnError, MemoryRuleError } = await import('../../core/facts/withdrawal.ts');
-          if (error instanceof FactWithdrawnError || error instanceof MemoryRuleError) continue;
-          throw error;
-        }
+        if (scanText(fact.fact).length || isAmbientMemoryNoise(fact.fact)) continue;
+        const written = await writeAmbientFact(engine, { sourceId: input.sourceId, fact, provenance,
+          sessionId: conversation.id, context: { conversationId: conversation.id, messageId: message.id, hash: input.hash, sourceSlug: archiveSlug },
+          visibility: state.visibility, validFrom: fact.valid_from ?? validFrom, known, canWrite });
+        if (!written) continue;
         if (!state.factIds!.includes(written.id)) state.factIds!.push(written.id);
         store.saveMemory(input.conversationId, message.id, state);
       }

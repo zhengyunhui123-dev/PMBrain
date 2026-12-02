@@ -1,5 +1,8 @@
 /** Deterministic, Source-scoped context pack and delta assembly. */
 import type { BrainEngine } from '../engine.ts';
+import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, ambientQueryTopics, ambientTopicMatches } from '../facts/ambient-recall.ts';
+import { pageReadFilter } from '../search/read-policy-sql.ts';
+import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
 import { resolveEntitiesToPointers, type ReflexPointer } from './retrieval-reflex.ts';
 import {
   getSessionContextState,
@@ -26,6 +29,8 @@ export async function buildContextPack(
     clientId?: string | null;
     sessionId: string;
     entities?: string[];
+    query?: string;
+    excludePrivate?: boolean;
   },
 ): Promise<ContextPackResult> {
   const state = await getSessionContextState(
@@ -45,17 +50,34 @@ export async function buildContextPack(
   }
 
   let pointers: ReflexPointer[] = [];
-  if (entities.length > 0) {
+  const topics = [...new Set([...(opts.query ? ambientQueryTopics(opts.query.slice(0, 240)) : []), ...entities])].slice(0, MAX_ENTITIES);
+  if (topics.length > 0) {
     const block = await resolveEntitiesToPointers(
       engine,
       opts.sourceId,
-      entities.map((entity) => ({ display: entity, query: entity })),
+      topics.map((entity) => ({ display: entity, query: entity })),
       { maxPointers: MAX_ENTITIES, suppression: 'slug-only' },
     );
     pointers = block?.pointers ?? [];
   }
 
-  const checkpoints = state?.checkpoint_manifest ?? [];
+  let checkpoints = state?.checkpoint_manifest ?? [];
+  if (opts.query) {
+    const query = opts.query.slice(0, 240);
+    pointers = pointers.filter(pointer => ambientTopicMatches(query, pointer.display) || ambientTopicMatches(query, pointer.slug));
+    checkpoints = checkpoints.filter(checkpoint => ambientTopicMatches(query, checkpoint.title) || ambientTopicMatches(query, checkpoint.slug));
+  }
+  if (opts.excludePrivate) {
+    const slugs = [...new Set([...pointers.map(row => row.slug), ...checkpoints.slice(0, 10).map(row => row.slug)])];
+    if (slugs.length) {
+      const visible = new Set((await engine.executeRaw<{ slug: string }>(
+        `SELECT p.slug FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[])
+         AND ${pageReadFilter('p', { excludePrivate: true }, [], true)}`, [opts.sourceId, slugs],
+      )).map(row => row.slug));
+      pointers = pointers.filter(row => visible.has(row.slug));
+      checkpoints = checkpoints.filter(row => visible.has(row.slug));
+    }
+  }
   const lines = [DATA_ENVELOPE];
   if (pointers.length > 0) {
     lines.push('## Standing entities');
@@ -107,8 +129,8 @@ export async function buildContextDelta(
     updated_at: string | Date;
   }>(
     `SELECT slug, title, updated_at
-       FROM pages
-      WHERE source_id = $1 AND deleted_at IS NULL
+       FROM pages p
+      WHERE source_id = $1 AND ${pageReadFilter('p', { excludePrivate: true }, [], true)}
         AND (updated_at > $2 OR (updated_at = $2 AND slug > $3))
       ORDER BY updated_at ASC, slug ASC
       LIMIT $4`,
@@ -121,8 +143,10 @@ export async function buildContextDelta(
     created_at: string | Date;
   }>(
     `SELECT id, fact, entity_slug, created_at
-       FROM facts
-      WHERE source_id = $1 AND expired_at IS NULL AND visibility = 'world'
+       FROM facts f
+      WHERE source_id = $1 AND visibility = 'world'
+        AND ${ACTIVE_FACT_SQL} AND ${USEFUL_FACT_SQL} AND ${privateProvenanceFilterFragment('f')}
+        AND EXISTS (SELECT 1 FROM sources s WHERE s.id=f.source_id AND NOT s.archived)
         AND (created_at > $2 OR (created_at = $2 AND id > $3))
       ORDER BY created_at ASC, id ASC
       LIMIT $4`,

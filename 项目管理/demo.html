@@ -185,6 +185,28 @@ a{color:var(--accent);text-decoration:none}button,input,textarea,select{font:inh
 .overlay:has(.startup-drawer){justify-content:flex-end;padding:0}.dialog.startup-drawer{height:100dvh;max-height:100dvh;width:min(520px,100vw);border-radius:16px 0 0 16px}.startup-drawer .dialog-footer{justify-content:space-between}.startup-drawer .dialog-footer small{max-width:275px;color:var(--muted);line-height:1.55}.startup-drawer .form-grid{margin-bottom:15px}.startup-drawer .quick-entry{min-height:70px}.startup-drawer .quick-entry .icon-tile{width:32px;height:32px}.startup-drawer .notice{align-items:flex-start;margin:12px 0}.startup-drawer .check-row{margin:5px 0}.startup-selected{list-style:none;padding:0;margin:14px 0}.startup-selected li{display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--line)}.startup-selected li .btn{margin-left:auto}
 .startup-location{max-width:620px;margin:22px 0}.startup-location-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:stretch}.startup-location-row input{min-width:0}.startup-location-row .btn{white-space:nowrap}
 .mp-deep-content{border:1px solid var(--line);border-radius:10px;background:var(--side);padding:12px 14px 0;margin:6px 0 12px}.mp-deep-content-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.mp-deep-content-heading h4{font-size:13px;margin:0}.mp-deep-content-heading span{font-size:11px;color:var(--muted)}.mp-deep-content-counts{font-size:13px;font-weight:600;margin:8px 0 0}.mp-deep-content .mp-note{margin:5px 0 10px}
+.folder-browser{display:grid;grid-template-columns:minmax(180px,21%) minmax(0,1fr);min-height:365px}
+.folder-tree{padding:14px 12px;border-right:1px solid var(--line-soft);background:var(--nav)}
+.folder-tree ul{list-style:none;padding:0;margin:0}.folder-tree ul ul{margin:3px 0 6px 17px;padding-left:8px;border-left:1px solid var(--line)}
+.folder-tree-row{display:flex;align-items:center;gap:3px;margin:2px 0}.folder-tree-row .ico{width:15px;height:15px}
+.folder-tree-row button{background:transparent;border:0;border-radius:6px;padding:6px;display:flex;align-items:center;gap:7px;text-align:left;min-height:31px}
+.folder-tree-row button:hover{background:var(--hover)}.folder-tree-row button[aria-current=true]{color:var(--accent);background:var(--accent-surface)}
+.folder-tree-row button[data-action=folder-select]{flex:1;min-width:0}.folder-tree-row button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.folder-tree-row [aria-expanded=true] .ico{transform:rotate(90deg)}
+.folder-tree .folder-connect{margin-top:12px}.folder-tree .folder-tip{margin:7px 2px 0;font-size:11px;line-height:1.65;color:var(--muted)}
+.folder-files{min-width:0}.folder-files>.toolbar{padding:0 16px}.folder-files .table th,.folder-files .table td{padding:12px 14px}
+.folder-file-head{padding:14px 16px 0;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+.folder-crumb{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.folder-crumb .ico{width:13px;height:13px;color:var(--muted)}
+.folder-path{display:block;color:var(--quiet);font-size:11px;line-height:1.5;margin-top:5px;overflow-wrap:anywhere}
+.folder-choices{margin:14px 0;padding:0;border:0}.folder-choices legend{font-size:13px;font-weight:600;margin-bottom:7px}
+.folder-option{display:flex;align-items:center;gap:9px;padding:10px 12px;margin:6px 0;border:1px solid var(--line);border-radius:8px}
+.folder-option:has(:checked){border-color:var(--accent);background:var(--accent-surface)}.folder-option input{accent-color:var(--accent-strong)}
+.library-bulk-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;padding:10px 20px;border-bottom:1px solid var(--line-soft);background:var(--accent-surface)}
+.table .library-check{width:36px;padding-right:0;padding-left:15px}.library-check input{margin:0;display:block;cursor:pointer}
+.library-picked{background:color-mix(in srgb,var(--accent-surface) 68%,transparent)}
+.library-delete-list{max-height:180px;overflow:auto;list-style:none;padding:0;margin:14px 0;border:1px solid var(--line);border-radius:8px}
+.library-delete-list li{display:flex;gap:12px;justify-content:space-between;padding:9px 12px;border-bottom:1px solid var(--line-soft)}
+.library-delete-list li:last-child{border-bottom:0}
 </style></head><body data-theme="dark" data-nav="collapsed"><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
 <symbol id="home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/></symbol>
 <symbol id="database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></symbol>
@@ -231,16 +253,18 @@ const settingName=k=>k==='recovery'?'恢复本地服务':settingGroups.flatMap(g
 const defaultCfg=(name,description)=>({name,description,rules:'先确认主题和读者，再整理结构。保留原意，不编造经历。',workflow:'1. 阅读相关资料\n2. 确定中心思想\n3. 给出结构，再逐步写作',model:'沿用当前普通模型',format:'Markdown',sources:['个人笔记'],directory:'D:\\duwu',readDirs:'',skills:['内容整理'],schedule:false,weekdays:[5],time:'17:00',prompt:'按已确认的做法整理本周内容'});
 const defaults={version:2,theme:'dark',navCollapsed:true,knowledge:true,agent:'write',configs:{main:defaultCfg('知识库助手','查找资料，回答问题，创建与协调专用助手。'),report:defaultCfg('周报助手','根据实际进展整理清晰、简洁的工作周报。'),expense:defaultCfg('报销助手','核对报销资料，整理所需的记录与文件。'),write:defaultCfg('写作助手','把零散想法整理成结构清楚、保留个人判断的文章。')},messages:{main:[],report:[],expense:[],write:[]},drafts:{},floor:{},autoOrganize:true,autoTime:'20:00'};
 let S=structuredClone(defaults);try{const saved=JSON.parse(sessionStorage.getItem('pmbrain-design-demo-v2')||'null');if(saved?.version===2)S={...S,...saved}}catch{}
-let route='home', activeLibrary='all', libraryQuery='', librarySource='全部数据源', libraryVector='向量化不限', taskFilter='all', dreamFilter='all', graphMode='local', graphSelected=0, graphZoom=1, graphPan={x:0,y:0}, provider='mimo', configTab='overview', configDraft=null, returnFocus=null, toastTimer;
+let route='home', activeLibrary='materials', libraryQuery='', librarySource='全部数据源', libraryVector='向量化不限', libraryFactScope='常用事实', taskFilter='all', dreamFilter='all', graphMode='local', graphSelected=0, graphZoom=1, graphPan={x:0,y:0}, provider='mimo', configTab='overview', configDraft=null, returnFocus=null, toastTimer;
 const saveDemo=()=>{try{sessionStorage.setItem('pmbrain-design-demo-v2',JSON.stringify(S))}catch{}};
 const docs=[
 {id:1,title:'AI 知识库的一些思考',source:'个人笔记',kind:'materials',type:'Markdown',when:'今天 10:24',ready:true,desc:'整理关于个人知识库、信息连接和持续使用的想法。'},
-{id:2,title:'项目沟通纪要',source:'工作资料',kind:'materials',type:'Word',when:'今天 09:45',ready:true,desc:'项目沟通中的主要结论、待确认事项与后续安排。'},
+{id:2,title:'项目沟通纪要',source:'工作资料',kind:'materials',type:'Markdown',when:'今天 09:45',ready:true,desc:'项目沟通中的主要结论、待确认事项与后续安排。'},
 {id:3,title:'本周工作记录',source:'工作资料',kind:'materials',type:'Markdown',when:'昨天 17:30',ready:true,desc:'本周已完成的事项，以及需要继续推进的问题。'},
 {id:4,title:'产品规划参考',source:'工作资料',kind:'materials',type:'PDF',when:'昨天 14:20',ready:false,desc:'文字内容已经保存，部分图片文字等待补齐。'},
 {id:5,title:'知识管理',source:'个人笔记',kind:'structured',type:'概念',when:'昨天 20:12',ready:true,desc:'围绕收集、连接、检索与使用形成的概念整理。'},
 {id:6,title:'项目甲',source:'工作资料',kind:'structured',type:'项目',when:'昨天 20:08',ready:true,desc:'汇总项目背景、近期进展和相关沟通记录。'},
 {id:7,title:'文章先确定读者和主题',source:'个人笔记',kind:'facts',type:'偏好',when:'10 月 26 日',ready:true,desc:'这是一条用于展示事实页面排版的示例陈述。'},
+{id:9,title:'方案里面有五项',source:'工作资料',kind:'facts',type:'事实',when:'10 月 25 日',ready:true,detailOnly:true,desc:'旧会话自动记录，缺少项目归属。'},
+{id:10,title:'项目甲下周开评审会',source:'工作资料',kind:'facts',type:'事件',when:'10 月 24 日',ready:true,expired:true,desc:'临时记忆 · 已过期'},
 {id:8,title:'从资料到知识的三个阶段',source:'个人笔记',kind:'insights',type:'总结',when:'10 月 25 日',ready:true,desc:'从记录到建立关系，再到在实际工作中使用和更新。'}];
 const tasks=[
 {id:1,name:'文档图片文字识别',source:'工作资料',kind:'ocr',state:'active',label:'进行中',detail:'6 份已完成 · 2 份等待处理',progress:75,time:'18 分钟',icon:'image'},
@@ -366,15 +390,14 @@ function startupCreatePage(){
       <small>${w.databasePath===startupDefaults.databasePath?'已填好默认位置，可以直接创建。':'已选择自定义位置。'}</small></div>
       <div class="actions">${button(w.busy?'正在创建…':'创建并继续','startup-create',w.busy?'disabled':'','primary-btn')}</div>`;
   }else if(w.step==='sources'){
-    body=`<h1>选择资料来源</h1><p>选择一个存放资料的文件夹。也可以先跳过，以后从首页的「导入资料」添加。</p>
-      ${w.keyword?'<div class="notice">本次仅导入资料，使用关键词搜索。</div>':''}<div class="actions">${button('选择文件夹','startup-add','data-item="folder"')}</div>
-      ${startupFiles(w.items,'wizard')}<div class="actions">${button(w.items.length?'开始导入':'先跳过','startup-build','','primary-btn')}</div>`;
+    body=`<h1>选择资料文件夹</h1><p>选一个平时放资料的文件夹。支持的文件新增或修改后会自动入库。</p>
+      <div class="actions">${button(ico('folder')+' 选择文件夹','folder-pick','data-from="wizard"','primary-btn')}${button('先跳过','startup-build','','ghost')}</div>`;
   }else if(w.step==='build'){
     body=`<h1>开始构建</h1><p>正在导入 · ${esc(w.items[0])}</p>${startupBuildList(['导入资料','读取和整理','建立索引'].map((name,i)=>[name,i<w.buildStep?'done':i===w.buildStep?'current':'pending']))}`;
   }else{
     const destination={import:['继续导入','import'],organize:['去知识整理','dream'],ask:['去知识助手','assistant'],'':['进入首页','home']}[w.intent];
-    const result=w.skipped?'知识库已创建，可以稍后从首页导入资料。':w.keyword?'资料已保存，可用关键词搜索。配置模型后可使用 AI 整理、语义搜索和问答。':'导入成功，资料已保存。知识向量化将在空闲时自动进行。';
-    body=`<h1>知识库已经可以使用</h1><p>${result}</p><div class="actions">${button(destination[0],'startup-finish',`data-target="${destination[1]}"`,'primary-btn')}${destination[1]!=='home'?button('进入首页','startup-finish','data-target="home"'):''}${button('打开导入','startup-finish','data-target="import"')}</div>`;
+    const result=w.skipped?'知识库已创建，可以稍后从首页导入资料。':w.syncDraft?'文件夹已连接，支持的文件会在后台入库。':w.keyword?'资料已保存，可用关键词搜索。配置模型后可使用 AI 整理、语义搜索和问答。':'导入成功，资料已保存。知识向量化将在空闲时自动进行。';
+    body=`<h1>知识库已经可以使用</h1><p>${result}</p><div class="actions">${button(destination[0],'startup-finish',`data-target="${destination[1]}"`,'primary-btn')}${destination[1]!=='home'?button('进入首页','startup-finish','data-target="home"'):''}${w.syncDraft?button('查看资料','folder-view'):button('打开导入','startup-finish','data-target="import"')}</div>`;
   }
   return `<section class="page startup-create">${navButton('返回首页','home','ghost')}<ol class="startup-steps" aria-label="创建知识库步骤">${tabs}</ol>${body}</section>`;
 }
@@ -409,7 +432,7 @@ function createLaunchLibrary(){
 function buildLaunchLibrary(){
   const w=launchWizard;
   if(!w.items.length){w.skipped=true;w.step='done';render();return}
-  w.step='build';w.buildStep=0;render();
+  w.skipped=false;w.step='build';w.buildStep=0;render();
   const profile=launch;
   [380,760].forEach((delay,i)=>setTimeout(()=>{
     if(profile!==launch||w!==launchWizard)return;
@@ -418,7 +441,8 @@ function buildLaunchLibrary(){
   },delay));
   setTimeout(()=>{
     if(profile!==launch||w!==launchWizard)return;
-    recordStartupImport(w.items,w.keyword,'主知识源');w.step='done';
+    if(w.syncDraft)connectFolder(w.syncDraft.key);
+    recordStartupImport(w.items,w.keyword,w.syncDraft?folderCatalog[w.syncDraft.key].name:'主知识源');w.step='done';
     if(route==='create')render();
   },1300);
 }
@@ -429,7 +453,7 @@ function startupImportDrawer(reset=false){
   const hint=launch.embedding?'':`<section class="notice" aria-label="导入前准备"><div><b>还没有配置完整的向量模型</b><p class="caption">配置后可以按含义搜索资料。仅导入不会生成向量。</p>${button('去配置模型','startup-configure','data-target="model-roles"','ghost small')}</div></section>`;
   const unavailable=d.busy||!d.items.length||!d.keyword&&!launch.embedding;
   const mode=d.keyword?'本次不生成向量，已导入的资料仍可按关键词搜索。':'资料保存后即导入成功。知识向量化将在空闲时自动进行，可在任务中心暂停或继续。';
-  const body=`<p class="caption">文件或目录导入到当前知识库。</p><div class="form-grid">
+  const body=`<p class="caption">一次性导入文件或目录。</p><div class="form-grid">
     <button class="quick-entry" data-action="startup-add" data-item="file" data-drawer ${d.busy?'disabled':''}><span class="icon-tile">${ico('document')}</span><span><strong>本地文件</strong><small>文档、图片、Markdown</small></span></button>
     <button class="quick-entry" data-action="startup-add" data-item="folder" data-drawer ${d.busy?'disabled':''}><span class="icon-tile">${ico('folder')}</span><span><strong>文件夹</strong><small>包含子目录中的资料</small></span></button></div>
     ${field('导入到数据源',select(launch.id==='old-empty'||launch.id.startsWith('new')?['主知识源']:['主知识源','个人笔记','工作资料'],'startupSource',d.source))}${hint}
@@ -478,7 +502,12 @@ function startupConfigure(target,from){
   go('settings-'+target);
 }
 function startupSettingsFrame(key){
-  const html=SETTINGS_PREVIEW_HTML.replace('data-section="general"','data-section="'+key+'"');
+  let html=SETTINGS_PREVIEW_HTML.replace('data-section="general"','data-section="'+key+'"');
+  if(key==='knowledge')html=html
+    .replace(')),J},setDefaultSource:async(J)=>', ')),parent.folderPreviewOverview(J)},setDefaultSource:async(J)=>')
+    .replace('O0.jsx("b",{children:x.id})','O0.jsx("b",{title:x.id,children:x.name?.trim()||x.id})')
+    .replace('archiveSource:async(J)=>{bQ.archived=', 'archiveSource:async(J)=>{if(parent.setFolderPreviewArchived(J,true))return;bQ.archived=')
+    .replace('restoreSource:async(J)=>{bQ.archived=', 'restoreSource:async(J)=>{if(parent.setFolderPreviewArchived(J,false))return;bQ.archived=');
   if(!launchSettings)return html;
   const fixture=`<script>
     const desktop=window.pmbrainDesktop;
@@ -545,6 +574,8 @@ document.addEventListener('change',event=>{
   const el=event.target;
   if(el.id==='startupScenario'){
     launch=startupSeed(el.value);launchWizard=null;launchImport=null;launchSettings='';launchHealthOpen=false;
+    folderSelection=null;collapsedFolders.clear();resetLibraryBatch();activeLibrary='materials';
+    Object.keys(folderContext().folders).forEach(key=>scheduleFolderPreview(key));
     delete window.__startupModelPreviewState;
     sessionStorage.removeItem('pmbrain-demo-startup-settings');
     saveLaunch();render();$('#startupScenario').focus();
@@ -560,7 +591,143 @@ function applyTheme(){document.body.dataset.theme=S.theme==='system'?(matchMedia
 function toggleKnowledge(){S.knowledge=!S.knowledge;saveDemo();$$('[data-kb-toggle]').forEach(el=>el.outerHTML=kbToggle(el.id));if($('#knowledgeCaption'))$('#knowledgeCaption').textContent=S.knowledge?'结合知识库回答 · 先检索资料':'普通对话 · 不检索知识库';if($('#homeHint'))$('#homeHint').innerHTML=ico('book')+(S.knowledge?'先查找你的资料，再回答你的问题。':'普通对话：这次回答不会检索你的知识库。')}
 function validRoute(r){return r==='settings-recovery'||Object.hasOwn(routeNames,r)||settingGroups.some(g=>g[1].some(x=>'settings-'+x[0]===r))}
 function go(r){captureStartupDatabase();if(!validRoute(r))r='home';if(!route.startsWith('settings-')&&r.startsWith('settings-'))sessionStorage.setItem('pmbrain-demo-settings-return',route);closeDialog();if(location.hash.slice(1)===r){route=r;render()}else location.hash=r}
-function render(){$('#toast').hidden=true;route=validRoute(location.hash.slice(1))?location.hash.slice(1):'home';document.body.dataset.page=route;const settings=route.startsWith('settings-');$('#globalHeader').hidden=route==='assistant';$('#startupHeader').innerHTML=route==='home'?startupHeader():'';$('#pageLabel').textContent=settings?'设置 / '+settingName(route.slice(9)):routeNames[route];$$('.primary [data-route]').forEach(b=>{const active=b.dataset.route===route||(b.dataset.route==='settings-models'&&settings);b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});$('#pageRoot').innerHTML=settings?settingsPage(route.slice(9)):{home:homePage,create:startupCreatePage,assistant:chatPage,data:libraryPage,graph:graphPage,dream:dreamPage,tasks:tasksPage,mcp:mcpPage,artifacts:artifactsPage,import:importPage,dashboard:dashboardPage,health:dashboardPage,log:dashboardPage,agents:dashboardPage,docs:helpPage,guide:guidePage}[route]();$('#pageRoot').scrollTop=0;if(route==='assistant')hydrateChat();if(route==='graph')bindGraph();if(route==='settings-models')$('#originalModels').srcdoc=startupModelFrame();if($('#originalSettings'))$('#originalSettings').srcdoc=startupSettingsFrame(route.slice(9));if($('#originalMcp'))$('#originalMcp').srcdoc=MCP_PREVIEW_HTML;if($('#originalOverview'))$('#originalOverview').srcdoc=OVERVIEW_PREVIEW_HTML.replace('data-page="dashboard"','data-page="'+route+'"');$('.preview-badge').textContent=['settings-models','mcp','settings-integrations','dashboard','health','log','agents'].includes(route)?'原有界面 · 示例数据':'设计预览 · 示例数据';applyNavigation();applyTheme()}
+function render(){$('#toast').hidden=true;route=validRoute(location.hash.slice(1))?location.hash.slice(1):'home';document.body.dataset.page=route;const settings=route.startsWith('settings-');$('#globalHeader').hidden=route==='assistant';$('#startupHeader').innerHTML=route==='home'?startupHeader():'';$('#pageLabel').textContent=settings?'设置 / '+settingName(route.slice(9)):routeNames[route];$$('.primary [data-route]').forEach(b=>{const active=b.dataset.route===route||(b.dataset.route==='settings-models'&&settings);b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});$('#pageRoot').innerHTML=settings?settingsPage(route.slice(9)):{home:homePage,create:startupCreatePage,assistant:chatPage,data:libraryPage,graph:graphPage,dream:dreamPage,tasks:tasksPage,mcp:mcpPage,artifacts:artifactsPage,import:importPage,dashboard:dashboardPage,health:dashboardPage,log:dashboardPage,agents:dashboardPage,docs:helpPage,guide:guidePage}[route]();$('#pageRoot').scrollTop=0;if(route==='assistant')hydrateChat();if(route==='graph')bindGraph();if(route==='data')syncLibrarySelection();if(route==='settings-models')$('#originalModels').srcdoc=startupModelFrame();if($('#originalSettings'))$('#originalSettings').srcdoc=startupSettingsFrame(route.slice(9));if($('#originalMcp'))$('#originalMcp').srcdoc=MCP_PREVIEW_HTML;if($('#originalOverview'))$('#originalOverview').srcdoc=OVERVIEW_PREVIEW_HTML.replace('data-page="dashboard"','data-page="'+route+'"');$('.preview-badge').textContent=['settings-models','mcp','settings-integrations','dashboard','health','log','agents'].includes(route)?'原有界面 · 示例数据':'设计预览 · 示例数据';applyNavigation();applyTheme()}
+const folderCatalog={
+  work:{name:'工作资料',sourceId:'work',path:startupDefaults.knowledgeDirectory,sampleId:20,updateId:15,branches:[
+    {id:'',name:'工作资料',files:[['项目评审扫描件.pdf',12,'PDF'],['工作备忘.docx',15,'Word'],['进度清单.xlsx',16,'Excel'],['项目截图.png',17,'图片'],['项目导图.xmind',18,'XMind']]},
+    {id:'reviews',name:'项目甲',files:[['项目沟通纪要.md',2]]},
+    {id:'weekly',name:'每周记录',files:[['本周工作记录.md',3]]}
+  ]},
+  project:{name:'项目资料',sourceId:'source-demo-project',path:startupFolder,sampleId:21,updateId:13,branches:[
+    {id:'',name:'项目资料',files:[['现场记录.pdf',13,'PDF'],['损坏的扫描件.pdf',19,'PDF','文件无法解析']]},
+    {id:'retros',name:'交付复盘',files:[['项目交付复盘.md',11]]}
+  ]},
+  notes:{name:'读书笔记',sourceId:'source-demo-reading',path:'D:\\示例\\读书笔记',sampleId:22,updateId:14,branches:[
+    {id:'',name:'读书笔记',files:[['知识管理读书笔记.md',14]]}
+  ]}
+};
+const folderContext=()=>{
+  S.folderPreviews??={};
+  return S.folderPreviews[launch.id]??={folders:launch.id.startsWith('old')&&launch.id!=='old-empty'?{work:{imported:[2,3,12,15,16,17],lastSync:'2026-12-02T01:45:00.000Z'}}:{},trash:[]};
+};
+let folderSelection=null;
+const collapsedFolders=new Set();
+const folderPreviewJobs=new WeakSet();
+const folderFiles=(key,folder)=>folderCatalog[key].branches.flatMap((branch,index)=>{
+  const sample=['新增项目评审.pdf',folderCatalog[key].sampleId,'PDF'];
+  const files=index===0&&folder.sample?[...branch.files,sample]:branch.files;
+  return files.map(([name,id,type='Markdown',error])=>({name,id,type,error,branch}));
+});
+function connectFolder(key){
+  const context=folderContext();
+  if(context.folders[key])return;
+  context.folders[key]={imported:[]};
+  folderSelection={key,branch:''};collapsedFolders.delete(key);
+  scheduleFolderPreview(key,context);
+}
+function scheduleFolderPreview(key,context=folderContext()){
+  const folder=context.folders[key];
+  if(!folder||folder.archivedAt||folderPreviewJobs.has(folder))return;
+  const pending=folderFiles(key,folder).filter(file=>file.type!=='XMind'&&!context.trash.includes(file.id)&&!folder.imported.includes(file.id)&&!(folder.failed??[]).includes(file.id));
+  if(!pending.length&&folder.update!=='pending')return;
+  folderPreviewJobs.add(folder);
+  const refresh=()=>{
+    saveDemo();
+    if(context===folderContext()&&route==='data'&&activeLibrary==='materials')refreshFolderState();
+  };
+  folder.syncStatus='queued';refresh();
+  setTimeout(()=>{
+    if(folder.archivedAt){folderPreviewJobs.delete(folder);return}
+    folder.syncStatus='running';refresh();
+    setTimeout(()=>{
+      folderPreviewJobs.delete(folder);
+      if(folder.archivedAt)return;
+      const completedAt=new Date().toISOString();
+      const updatedAt=folder.updatedAt??={};
+      for(const file of pending){
+        if(context.trash.includes(file.id))continue;
+        if(file.error)(folder.failed??=[]).push(file.id);
+        else {folder.imported.push(file.id);updatedAt[file.id]=completedAt}
+      }
+      if(folder.update==='pending'){
+        const id=folderCatalog[key].updateId;
+        if(context.trash.includes(id))delete folder.update;
+        else {folder.update='ready';updatedAt[id]=completedAt}
+      }
+      const incomplete=folder.failed?.length>0;
+      folder.syncStatus=incomplete?'incomplete':'idle';
+      if(!incomplete)folder.lastSync=completedAt;
+      refresh();
+    },1600);
+  },750);
+}
+function folderPreviewOverview(overview){
+  const connected=Object.entries(folderContext().folders).map(([key,folder])=>{
+    const fixture=folderCatalog[key];
+    const archived=Boolean(folder.archivedAt);
+    return {id:fixture.sourceId,name:fixture.name,local_path:fixture.path,page_count:folder.imported.filter(id=>!folderContext().trash.includes(id)).length,
+      federated:true,git_repo:false,git_has_changes:false,archived,last_sync_at:folderLastSync(folder),
+      archive_expires_at:archived?new Date(folder.archivedAt+72*3600000).toISOString():null};
+  });
+  const sources=overview.sources.filter(source=>!connected.some(folder=>folder.id===source.id));
+  return {...overview,sources:[...sources,...connected]};
+}
+function setFolderPreviewArchived(sourceId,archived){
+  const match=Object.entries(folderContext().folders).find(([key])=>folderCatalog[key].sourceId===sourceId);
+  if(!match)return false;
+  const [key,folder]=match;
+  if(archived)folder.archivedAt=Date.now();
+  else {delete folder.archivedAt;scheduleFolderPreview(key)}
+  saveDemo();return true;
+}
+const folderLastSync=folder=>folder.lastSync&&Number.isFinite(Date.parse(folder.lastSync))?folder.lastSync:null;
+const folderTime=stamp=>new Date(stamp).toLocaleString('zh-CN',{hour12:false});
+const folderSyncTime=folder=>folderLastSync(folder)?folderTime(folder.lastSync):'无记录';
+function pickFolder(from){
+  const available=Object.entries(folderCatalog).filter(([key])=>!folderContext().folders[key]);
+  if(!available.length){openDialog('连接文件夹','<p>示例文件夹都已连接。</p>',button('关闭','close-dialog'));return}
+  openDialog('连接文件夹',`<fieldset class="folder-choices"><legend>选择示例文件夹</legend>${available.map(([key,folder],index)=>`<label class="folder-option"><input type="radio" name="demoFolder" value="${key}" ${index===0?'checked':''}><span><strong>${folder.name}</strong><small class="folder-path">${esc(folder.path)}</small></span></label>`).join('')}</fieldset>`,button('取消','close-dialog')+button('连接','folder-connect',`data-from="${from}"`,'primary-btn'));
+}
+function refreshFolderState(focusSelector){
+  if(route==='data'&&activeLibrary==='materials'){
+    $('#libraryFolderTree').innerHTML=folderTree();
+    $('#libraryFolderHeader').innerHTML=folderHeader();
+    $('#libraryResults').innerHTML=libraryResults();
+    syncLibrarySelection();
+  }
+  if(focusSelector)$(focusSelector)?.focus();
+}
+function folderTree(){
+  const active=Object.entries(folderContext().folders).filter(([,folder])=>!folder.archivedAt);
+  if(folderSelection&&!active.some(([key])=>key===folderSelection.key))folderSelection=null;
+  const all=`<li class="folder-tree-row"><button data-action="folder-select" data-key="" data-branch="" ${folderSelection?'':'aria-current="true"'}>${ico('list')}<span>全部资料</span></button></li>`;
+  const tree=active.map(([key])=>{
+    const item=folderCatalog[key], expanded=!collapsedFolders.has(key);
+    const selectFolder=(title,child='')=>`<button data-action="folder-select" data-key="${key}" data-branch="${child}" ${folderSelection?.key===key&&folderSelection.branch===child?'aria-current="true"':''}>${ico('folder')}<span>${title}</span></button>`;
+    return `<li><div class="folder-tree-row"><button data-action="folder-toggle" data-key="${key}" aria-label="${expanded?'折叠':'展开'}${item.name}" aria-expanded="${expanded}" aria-controls="folderChildren-${key}">${ico('right')}</button>${selectFolder(item.name)}</div>
+      <ul id="folderChildren-${key}" ${expanded?'':'hidden'}>${item.branches.filter(child=>child.id).map(child=>`<li class="folder-tree-row">${selectFolder(child.name,child.id)}</li>`).join('')}</ul></li>`;
+  }).join('');
+  const hint=active.length?'新增或修改文件后，后台会自动入库。':'连接一个常用文件夹，支持的文件新增或修改后会自动入库。';
+  return `<ul>${all}${tree}</ul><div class="folder-connect">${button(ico('plus')+' 连接文件夹','folder-pick','','ghost small')}<p class="folder-tip">${hint}</p></div>`;
+}
+function folderHeader(){
+  if(!folderSelection)return '';
+  const {key,branch}=folderSelection,fixture=folderCatalog[key],folder=folderContext().folders[key];
+  const name=branch&&fixture.branches.find(item=>item.id===branch)?.name;
+  const current={queued:['同步排队中','wait'],running:['正在同步','working'],incomplete:['上次同步未完成','error']}[folder.syncStatus];
+  const label=current??[folderLastSync(folder)?'上次同步 '+folderSyncTime(folder):'自动同步已开启 · 暂无同步记录',''];
+  return `<div class="folder-file-head"><div class="folder-crumb" title="${esc(fixture.path)}"><strong>${fixture.name}</strong>${name?ico('right')+'<span>'+name+'</span>':''}</div><span role="status">${status(...label)}</span></div>`;
+}
+function folderExampleButtons(){
+  if(!folderSelection||folderSelection.branch)return '';
+  const {key}=folderSelection,fixture=folderCatalog[key],context=folderContext(),folder=context.folders[key];
+  if(folderPreviewJobs.has(folder))return '';
+  const attrs=`data-key="${key}"`;
+  const add=!folder.sample?button('模拟新增 PDF','folder-simulate-add',attrs,'ghost small'):'';
+  const update=!folder.update&&folder.imported.includes(fixture.updateId)&&!context.trash.includes(fixture.updateId)
+    ?button('模拟修改文件','folder-simulate-update',attrs,'ghost small'):'';
+  return `<div class="actions">${add}${update}</div>`;
+}
 function homePage(){
   if(!launch.created)return startupWelcome();
   const available=startupService()==='ready';
@@ -570,8 +737,95 @@ function homePage(){
   return `<section class="page home"><div class="home-hero"><h1>你好，开始探索你的知识</h1><p>基于你的知识库，搜索、整理或直接提问</p>${health}${checklist}${blocked}<div class="home-composer"><textarea id="homeInput" rows="2" placeholder="搜索你的知识，或向知识助手提问…" aria-label="首页消息"></textarea><div class="home-tools">${button(ico('plus'),'preview','data-label="添加附件"','ghost small')}<button class="header-control" data-action="model-info"><span class="model-star"></span>${esc(startupChatLabel())} ${ico('down')}</button>${kbToggle('homeKnowledge')}<button id="homeSend" class="send-button" data-action="home-send" aria-label="发送首页消息" ${available&&launch.chat?'':'disabled'}>${ico('arrow')}</button></div></div><div id="homeHint" class="home-hint">${ico('book')}${S.knowledge?'提问会打开知识助手，回答会先查找你的资料。':'知识库已关闭，本次使用普通对话。'}</div></div><div class="grid3 home-menus">${[['folder','导入资料','添加文件或文件夹','import','violet'],['document','知识库','查看和管理所有知识','data','blue'],['graph','知识图谱','发现知识之间的关联','graph','green'],['pen','知识整理','对知识进行分类、清洗','dream','amber'],['grid','总体概览','查看知识库数据与运行情况','dashboard','blue'],['plug','MCP 接入','让外部 AI 使用这些知识','mcp','teal']].map(x=>`<button class="quick-entry" data-action="${x[3]==='import'?'startup-import':'nav'}" data-route="${x[3]}" ${x[3]==='import'&&!available?'disabled':''}><span class="icon-tile ${x[4]}">${ico(x[0])}</span><span><strong>${x[1]}</strong><small>${x[2]}</small></span>${ico('right')}</button>`).join('')}</div></section>`}
 function chatPage(){return `<div class="chat-layout">${SIDEBAR_TEMPLATE}${CHAT_TEMPLATE}</div>`}
 function hydrateChat(){const cfg=S.configs[S.agent],a=agents.find(x=>x[0]===S.agent);$('#assistantName').textContent=cfg.name;$('#assistantRole').textContent=S.agent==='main'?'主助手':'专用助手';$('#headerAvatar').className='avatar header-avatar '+a[3];$('#headerAvatar').textContent=a[2];$$('[data-agent]').forEach(b=>{const ag=agents.find(x=>x[1]===b.dataset.agent);b.dataset.action='select-agent';b.dataset.agentId=ag[0];b.querySelector('strong').textContent=S.configs[ag[0]].name;b.classList.toggle('active',ag[0]===S.agent);b.setAttribute('aria-current',String(ag[0]===S.agent))});$('#knowledgeToggle').outerHTML=kbToggle('knowledgeToggle');$('#knowledgeCaption').textContent=S.knowledge?'结合知识库回答 · 先检索资料':'普通对话 · 不检索知识库';$('#messageInput').placeholder='给'+cfg.name+'发送消息…';$('#messageInput').value=S.drafts[S.agent]||'';$('#sendButton').disabled=!$('#messageInput').value.trim();$('#sampleChat').hidden=S.agent!=='write';$('#emptyChat').hidden=S.agent==='write'||S.messages[S.agent].length>0;$('#emptyName').textContent=cfg.name;$('#emptyAvatar').textContent=a[2];$('#emptyAvatar').className='avatar '+a[3];$('#directoryButton span').textContent=cfg.directory;const config=$('.header-actions [aria-label="助手配置"]');config.id='assistantConfig';config.dataset.action='assistant-config';const more=$('.header-actions [aria-label="更多操作"]');more.id='moreButton';more.dataset.action='more-menu';more.outerHTML=`<div class="relative">${more.outerHTML}<div id="moreMenu" class="popover more-pop" hidden><button class="popover-option" data-action="copy-all">${ico('copy')}<span>复制全部对话</span></button><button class="popover-option" data-action="export-markdown">${ico('document')}<span>导出 Markdown</span></button><p class="menu-copy-desc">复制或导出当前助手的提问、回答与引用资料。</p><div class="menu-divider"></div><button class="popover-option" data-action="clear-context"><span>清理当前任务上下文</span>${ico('refresh')}</button><p class="menu-copy-desc">保留对话记录和长期规则。</p></div></div>`;$('#newMessages').innerHTML=S.messages[S.agent].map(m=>`<div class="new-message"><div class="user-bubble">${esc(m)}</div></div><p class="demo-reply">设计预览未连接 AI，不会生成真实回复。</p>`).join('')+(S.floor[S.agent]?'<p class="context-floor">已清理演示上下文 · 上方的对话记录仍保留</p>':'');const links=$$('.assistant-footer .nav-item');['artifacts','tasks','import'].forEach((r,i)=>{links[i].dataset.action='nav';links[i].dataset.route=r});$('.assistant-footer').insertAdjacentHTML('beforeend','<div class="activity-note">'+ico('clock')+'后台任务在任务中心集中查看</div>')}
-function libraryPage(){return `<section class="page">${pageHead('知识库','查看原始资料、整理后的知识，以及对话留下的事实。',navButton(ico('plus')+' 添加资料','import','primary-btn'))}<div class="card"><div class="tabs">${[['all','全部'],['materials','原始资料'],['structured','结构化知识'],['facts','事实'],['insights','观点与总结'],['trash','回收站']].map(x=>`<button class="${activeLibrary===x[0]?'active':''}" data-action="library-tab" data-value="${x[0]}">${x[1]}</button>`).join('')}</div><div style="padding:0 20px"><div class="toolbar"><label class="search-box">${ico('search')}<input id="librarySearch" aria-label="搜索知识" value="${esc(libraryQuery)}" placeholder="搜索标题、内容或关键词"></label>${select(['全部数据源','工作资料','个人笔记'],'librarySource',librarySource)}${select(['向量化不限','已向量化','未完成向量化'],'libraryVector',libraryVector)}</div></div><div id="libraryResults">${libraryResults()}</div></div></section>`}
-function libraryResults(){const rows=docs.filter(d=>(activeLibrary==='all'||d.kind===activeLibrary)&&(!libraryQuery||d.title.includes(libraryQuery)||d.desc.includes(libraryQuery))&&(librarySource==='全部数据源'||d.source===librarySource)&&(libraryVector==='向量化不限'||(d.ready?'已向量化':'未完成向量化')===libraryVector));if(!rows.length)return `<div class="empty-state">${ico('book')}<strong>${activeLibrary==='trash'?'回收站是空的':'没有符合条件的内容'}</strong>${activeLibrary==='trash'?'移出的内容会在这里保留 3 天。':'换个关键词，或调整上方筛选条件。'}</div>`;return `<div class="table-wrap"><table class="table"><thead><tr><th>名称</th><th>数据源</th><th>类型</th><th>更新时间</th><th>索引状态</th></tr></thead><tbody>${rows.map(d=>`<tr><td><button class="text-btn" data-action="open-document" data-id="${d.id}"><span class="data-line"><span class="icon-tile">${ico(d.kind==='structured'?'graph':d.kind==='facts'?'pin':'document')}</span><span><strong>${d.title}</strong><small>${d.desc.slice(0,24)}</small></span></span></button></td><td>${d.source}</td><td><span class="tag">${d.type}</span></td><td>${d.when}</td><td>${status(d.ready?'已就绪':'待补齐',d.ready?'':'wait')}</td></tr>`).join('')}</tbody></table></div><div class="table-footer"><span>共 ${rows.length} 条示例内容</span><span>第 1 页</span></div>`}
+let libraryBatch=false;
+const libraryPicked=new Set();
+const archivedFolderSources=()=>Object.entries(folderContext().folders).filter(([,folder])=>folder.archivedAt).map(([key])=>folderCatalog[key].name);
+function resetLibraryBatch(){libraryBatch=false;libraryPicked.clear()}
+function libraryEntries(){
+  const synced=Object.entries(folderContext().folders).flatMap(([key,folder])=>folderFiles(key,folder)
+    .filter(file=>file.id>10&&folder.imported.includes(file.id))
+    .map(file=>{
+      const stamp=folder.updatedAt?.[file.id]??folderLastSync(folder);
+      return {id:file.id,title:file.name.slice(0,file.name.lastIndexOf('.')),source:folderCatalog[key].name,kind:'materials',type:file.type,
+        when:stamp?folderTime(stamp):'—',ready:true,desc:folder.update==='ready'&&file.id===folderCatalog[key].updateId?'已同步修改后的文件内容。示例正文补充了本轮进度和待确认事项。':'从本地文件夹同步的示例资料'};
+    }));
+  return [...docs,...synced];
+}
+function libraryRows(){
+  const {folders,trash}=folderContext();
+  const entries=libraryEntries();
+  if(activeLibrary==='trash')return entries.filter(doc=>trash.includes(doc.id));
+  const query=libraryQuery.trim();
+  const matches=d=>!query||d.title.includes(query)||d.desc.includes(query)||d.filename?.includes(query);
+  if(activeLibrary==='materials'&&folderSelection){
+    const {key,branch}=folderSelection,folder=folders[key];
+    return folderFiles(key,folder).filter(file=>file.branch.id===branch).map(file=>{
+      const doc=entries.find(entry=>entry.id===file.id);
+      const imported=folder.imported.includes(file.id);
+      const failed=folder.syncStatus==='incomplete'&&folder.failed?.includes(file.id);
+      const updating=folder.update==='pending'&&file.id===folderCatalog[key].updateId;
+      const folderState=trash.includes(file.id)?'已移出知识库':failed?'同步失败':updating?'更新待同步':imported?'已入库':file.type==='XMind'?'仅本地':'等待同步';
+      return {...doc,id:file.id,title:doc?.title??file.name,desc:doc?.desc??'',filename:file.name,source:file.branch.name,type:file.type,
+        folderState,folderError:failed?file.error:undefined,removable:imported&&!trash.includes(file.id)};
+    }).filter(matches);
+  }
+  const archived=archivedFolderSources();
+  return entries.filter(d=>!trash.includes(d.id)&&!archived.includes(d.source)
+    &&d.kind===activeLibrary
+    &&(d.kind!=='facts'||libraryFactScope==='全部记录（含历史）'||!d.expired&&(libraryFactScope==='全部有效事实'||!d.detailOnly))
+    &&matches(d)
+    &&(activeLibrary==='materials'||((librarySource==='全部数据源'||d.source===librarySource)
+    &&(libraryVector==='向量化不限'||(d.ready?'已向量化':'未完成向量化')===libraryVector))));
+}
+const libraryCanRemove=d=>d.removable??true;
+function libraryPage(){
+  const archived=archivedFolderSources();
+  const sources=['全部数据源',...new Set(libraryEntries().map(doc=>doc.source).filter(source=>!archived.includes(source)))];
+  if(!sources.includes(librarySource))librarySource='全部数据源';
+  const material=activeLibrary==='materials';
+  const tabs=[['materials','原始资料'],['structured','结构化知识'],['facts','事实'],['insights','观点与总结'],['trash','回收站']];
+  const controls=activeLibrary==='trash'?'':`<div class="toolbar"><label class="search-box">${ico('search')}<input type="search" id="librarySearch" aria-label="搜索知识" value="${esc(libraryQuery)}" placeholder="${material?'搜索资料':'搜索标题、内容或关键词'}"></label>
+    ${material?libraryBatch?'':button('批量删除','library-batch','','ghost'):`<label class="sr-only" for="librarySource">数据源</label>${select(sources,'librarySource',librarySource)}${activeLibrary==='facts'?select(['常用事实','全部有效事实','全部记录（含历史）'],'libraryFactScope',libraryFactScope):''}<label class="sr-only" for="libraryVector">索引状态</label>${select(['向量化不限','已向量化','未完成向量化'],'libraryVector',libraryVector)}`}</div>`;
+  const bulk=libraryBatch?`<div class="library-bulk-bar"><strong id="libraryPickedCount" role="status">已选 0 份</strong><div class="actions">${button('退出多选','library-batch-exit','','ghost small')}${button('移到回收站','library-delete','disabled','stop-button small')}</div></div>`:'';
+  const entries=()=>`<div id="libraryResults">${libraryResults()}</div>`;
+  return `<section class="page">${pageHead('知识库','查看和管理资料、整理后的知识与对话事实。',navButton(ico('upload')+' 一次性导入','import','ghost'))}
+    <div class="card"><div class="tabs">${tabs.map(([id,label])=>`<button class="${activeLibrary===id?'active':''}" ${activeLibrary===id?'aria-current="true"':''} data-action="library-tab" data-value="${id}">${label}</button>`).join('')}</div>
+    ${material?`<div class="folder-browser"><nav id="libraryFolderTree" class="folder-tree" aria-label="资料目录">${folderTree()}</nav><section class="folder-files" aria-label="资料列表"><div id="libraryFolderHeader">${folderHeader()}</div>${controls}${bulk}${entries()}</section></div>`:`<div style="padding:0 20px">${controls}</div>${entries()}`}</div></section>`;
+}
+function libraryResults(){
+  const rows=libraryRows(),trash=activeLibrary==='trash',scoped=activeLibrary==='materials'&&folderSelection;
+  if(!rows.length)return `<div class="empty-state">${ico('book')}<strong>${trash?'回收站是空的':libraryQuery?'没有符合条件的内容':'这里还没有资料'}</strong>${trash?'移出的内容可以在 3 天内恢复。':libraryQuery?'换个关键词或调整筛选条件。':scoped&&!folderSelection.branch&&folderCatalog[folderSelection.key].branches.length>1?'选择左侧的子文件夹查看资料。':''}</div>`;
+  return `${trash?'<div class="card-head"><span class="caption">移出的内容保留 3 天，可在此恢复。</span></div>':''}<div class="table-wrap"><table class="table"><thead><tr>${libraryBatch?`<th class="library-check" scope="col"><input type="checkbox" id="librarySelectAll" aria-label="全选当前结果" title="全选当前结果" ${rows.some(libraryCanRemove)?'':'disabled'}></th>`:''}<th scope="col">名称</th><th scope="col">${scoped?'所在文件夹':'数据源'}</th><th scope="col">类型</th><th scope="col">${trash?'保留期限':'更新时间'}</th><th scope="col">${trash?'操作':scoped?'入库状态':'索引状态'}</th></tr></thead><tbody>${rows.map(d=>{
+    const removable=libraryCanRemove(d);
+    const name=`<span class="data-line"><span class="icon-tile">${ico(d.kind==='structured'?'graph':d.kind==='facts'?'pin':'document')}</span><span><strong>${esc(d.filename??d.title)}</strong>${!scoped&&d.desc?`<small>${esc(d.desc.slice(0,24))}</small>`:''}</span></span>`;
+    const flag={'已入库':'','等待同步':'wait','更新待同步':'wait','同步失败':'error'}[d.folderState]??'idle';
+    const operation=trash?button('恢复','library-restore',`data-id="${d.id}"`,'ghost small'):scoped?`<span ${d.folderError?`title="${esc(d.folderError)}"`:''}>${status(d.folderState,flag)}</span>`:status(d.ready?'已就绪':'待补齐',d.ready?'':'wait');
+    return `<tr>${libraryBatch?`<td class="library-check">${removable?`<input type="checkbox" data-library-pick="${d.id}" aria-label="选择 ${esc(d.title)}">`:''}</td>`:''}<td>${removable?`<button class="text-btn" data-action="open-document" data-id="${d.id}">${name}</button>`:name}</td><td>${esc(d.source)}</td><td><span class="tag">${d.type}</span></td><td>${trash?'3 天内':d.when??'—'}</td><td>${operation}</td></tr>`;
+  }).join('')}</tbody></table></div><div class="table-footer"><span>共 ${rows.length} ${scoped?'个文件':'条内容'}</span>${scoped?folderExampleButtons():''}</div>`;
+}
+function syncLibrarySelection(){
+  if(!libraryBatch)return;
+  const inputs=$$('[data-library-pick]');
+  inputs.forEach(input=>{
+    input.checked=libraryPicked.has(Number(input.dataset.libraryPick));
+    input.closest('tr').classList.toggle('library-picked',input.checked);
+  });
+  const all=$('#librarySelectAll');
+  if(all){all.checked=inputs.length>0&&libraryPicked.size===inputs.length;all.indeterminate=libraryPicked.size>0&&!all.checked}
+  $('#libraryPickedCount').textContent=`已选 ${libraryPicked.size} 份`;
+  $('[data-action=library-delete]').disabled=libraryPicked.size===0;
+}
+function refreshLibraryResults(){
+  libraryPicked.clear();$('#libraryResults').innerHTML=libraryResults();syncLibrarySelection();
+}
+function confirmLibraryDelete(){
+  const selected=libraryRows().filter(doc=>libraryCanRemove(doc)&&libraryPicked.has(doc.id));
+  if(!selected.length)return;
+  const linked=Object.values(folderContext().folders).some(folder=>selected.some(doc=>folder.imported.includes(doc.id)));
+  openDialog(`将 ${selected.length} 份资料移到回收站？`,`<p class="stop-explanation">这些资料将从知识库和搜索结果中移出，可在 3 天内恢复。电脑上的原文件会保留。</p>
+    <ul class="library-delete-list">${selected.map(doc=>`<li><strong>${doc.title}</strong><span class="muted">${doc.source}</span></li>`).join('')}</ul>
+    ${linked?'<p class="caption">已连接的文件夹仍会显示原文件。恢复资料后，它才会重新纳入同步。</p>':''}`,button('取消','close-dialog')+button('移到回收站','library-delete-confirm','','stop-button'));
+}
 function taskRows(items){return `<div class="table-wrap"><table class="table task-table"><thead><tr><th>任务</th><th>状态</th><th>处理进度</th><th>时间</th><th>操作</th></tr></thead><tbody>${items.length?items.map(t=>`<tr data-task-id="${t.id}"><td><span class="data-line"><span class="icon-tile">${ico(t.icon)}</span><span><strong>${esc(t.name)}</strong><small>${esc(t.source)}</small></span></span></td><td>${status(t.label,{active:'working',waiting:'wait',paused:'wait',stopped:'neutral',error:'error',done:''}[t.state])}</td><td><div class="task-progress"><div class="progress"><span style="width:${t.progress}%"></span></div><small>${esc(t.detail)}</small></div></td><td style="white-space:nowrap">${esc(t.time)}</td><td><div class="task-actions">${button('详情','open-task',`data-id="${t.id}"`,'ghost small')}${taskActions(t)}</div></td></tr>`).join(''):'<tr><td colspan="5"><div class="empty-state">没有符合条件的任务</div></td></tr>'}</tbody></table></div>`}
 function taskActions(t,detail=false){if(['active','waiting'].includes(t.state))return t.kind==='vector'?button('暂停','task-pause',`data-id="${t.id}" data-detail="${detail}"`,'ghost small'):button(detail?'停止任务':'停止','task-stop',`data-id="${t.id}" data-detail="${detail}"`,'stop-button small');if(['paused','stopped','error'].includes(t.state))return button(t.kind==='vector'?'继续':detail?'继续未完成任务':'继续','task-resume',`data-id="${t.id}" data-detail="${detail}"`,'ghost small');return ''}
 function tasksPage(){const filtered=tasks.filter(t=>taskFilter==='all'||(taskFilter==='active'?['active','waiting'].includes(t.state):taskFilter==='stopped'?['stopped','paused'].includes(t.state):t.state===taskFilter));return `<section class="page">${pageHead('任务中心','离开页面不影响后台任务。这里保留进度、结果和需要处理的原因。')}<div class="stats-strip">${[[tasks.filter(t=>['active','waiting'].includes(t.state)).length,'进行中与等待','后台自动推进'],[tasks.filter(t=>t.state==='error').length,'需要处理','查看原因后继续'],[tasks.filter(t=>t.state==='done').length,'已完成','结果已保存'],[tasks.filter(t=>['stopped','paused'].includes(t.state)).length,'已停止与暂停','已完成成果保留']].map(x=>`<div class="stat"><span>${x[1]}</span><strong>${x[0]}</strong><small>${x[2]}</small></div>`).join('')}</div><div class="toolbar"><div class="segmented">${[['all','全部任务'],['active','进行中'],['error','待处理'],['stopped','已停止 / 暂停'],['done','已完成']].map(x=>`<button data-action="task-filter" data-value="${x[0]}" class="${taskFilter===x[0]?'active':''}">${x[1]}</button>`).join('')}</div><span class="caption" style="margin-left:auto">示例状态 · 不提交真实任务</span></div><div class="card">${taskRows(filtered)}</div></section>`}
@@ -580,18 +834,22 @@ const graphNodes=[{n:'知识管理',x:310,y:210,c:'',d:5},{n:'AI 知识库',x:47
 const graphEdges=[[0,1],[0,2],[0,3],[0,4],[0,5],[0,6],[1,6],[1,7],[2,7],[2,9],[3,4],[3,5],[3,8],[5,9]];
 function graphPage(){const n=graphNodes[graphSelected];return `<section id="graphPage" class="page">${pageHead('知识图谱','从一条知识出发，看看它和哪些资料、项目与想法相连。',button(ico('fullscreen')+' 全屏查看','graph-fullscreen','id="graphFullscreen" aria-pressed="false"'))}<div class="toolbar"><div class="segmented">${[['local','局部图谱'],['all','全局图谱'],['isolated','孤立页'],['missing','缺失链接']].map(x=>`<button class="${graphMode===x[0]?'active':''}" data-action="graph-mode" data-value="${x[0]}">${x[1]}</button>`).join('')}</div><label class="search-box">${ico('search')}<input id="graphSearch" placeholder="搜索图谱中的知识" aria-label="搜索图谱"></label></div><div class="graph-layout"><div class="graph-canvas"><div class="graph-legend"><span><i></i>概念</span><span><i style="background:#75a896"></i>项目与主题</span><span><i style="background:#b49a71"></i>资料</span></div><svg class="map" viewBox="0 0 650 430" aria-label="知识关系示例"><g id="graphCamera">${graphEdges.filter(e=>graphMode!=='local'||e.includes(0)).map(e=>`<line class="edge" x1="${graphNodes[e[0]].x}" y1="${graphNodes[e[0]].y}" x2="${graphNodes[e[1]].x}" y2="${graphNodes[e[1]].y}"/>`).join('')}${graphNodes.map((v,i)=>(graphMode==='local'&&i!==0&&!graphEdges.some(e=>e.includes(0)&&e.includes(i)))?'':`<g class="node ${v.c} ${i===graphSelected?'selected':''}" data-node="${i}" role="button" tabindex="0" aria-label="查看${v.n}"><circle cx="${v.x}" cy="${v.y}" r="${i===0?22:12}"/><text x="${v.x}" y="${v.y+(i===0?42:31)}" text-anchor="middle">${v.n}</text></g>`).join('')}</g></svg>${['isolated','missing'].includes(graphMode)?`<div class="graph-empty"><div>${ico('check')}<h3>${graphMode==='isolated'?'当前示例没有孤立页':'当前示例没有缺失链接'}</h3><p class="caption">所有展示的知识都能连接到对应内容。</p></div></div>`:''}<div class="graph-controls">${button(ico('plus'),'graph-zoom','data-delta="0.15" aria-label="放大图谱"','small')}${button(ico('minus'),'graph-zoom','data-delta="-0.15" aria-label="缩小图谱"','small')}${button('复位','graph-reset','','small')}</div></div><aside id="graphDetails" class="graph-details">${graphDetails(n)}</aside></div><p class="caption">只读展示已有关系。拖动空白处平移，使用左下角按钮缩放。</p></section>`}
 function graphDetails(n){return `<span class="tag">${n.c==='green'?'项目与主题':n.c==='amber'?'原始资料':'概念'}</span><h2>${n.n}</h2><p>${docs.find(d=>d.id===n.d).desc}</p><dl><dt>数据源</dt><dd>${docs.find(d=>d.id===n.d).source}</dd><dt>关联知识</dt><dd>${graphEdges.filter(e=>e.includes(graphSelected)).map(e=>graphNodes[e.find(i=>i!==graphSelected)].n).join('、')||'暂无'}</dd><dt>查看方式</dt><dd>已有关系 · 只读</dd></dl>${button('打开知识正文 '+ico('right'),'open-document',`data-id="${n.d}"`,'ghost')}`}
-function importPage(){return `<section class="page narrow">${pageHead('添加资料','文件先保存到知识库，图片文字与向量可在后台继续补齐。')}<div class="card"><div class="card-body" style="padding-top:22px"><div class="form-grid">${field('导入到数据源',select(['工作资料','个人笔记'],'importSource'))}<div class="caption" style="padding-top:26px">每份资料保留所属来源，方便查找和管理。</div></div><div class="drop-zone">${ico('upload')}<strong>把文件或文件夹带进知识库</strong><p>支持文档、PDF、图片、Markdown 等资料。</p><div class="actions">${button(ico('document')+' 选择本地文件','preview','data-label="文件导入"','primary-btn')}${button(ico('folder')+' 选择文件夹','preview','data-label="目录导入"')}</div></div><label class="check-row"><input type="checkbox"><span><strong>识别文档中的图片文字</strong><small>正文先保存，图片识别进度在任务中心查看。</small></span></label><div class="notice">${ico('book')}<span>未配置向量模型时，仍可以保存资料并使用关键词搜索。</span>${navButton('模型配置','settings-model-roles','ghost small')}</div><p class="caption">这是导入页面的设计预览，不会读取或上传你的文件。</p></div></div><div class="section-title"><h2>最近一次导入</h2>${navButton('前往任务中心','tasks','ghost small')}</div><div class="card">${taskRows(tasks.filter(t=>t.kind==='import'))}</div></section>`}
+function importPage(){return `<section class="page narrow">${pageHead('添加资料','文件先保存到知识库，图片文字与向量可在后台继续补齐。')}<div class="card"><div class="card-body" style="padding-top:22px"><div class="form-grid">${field('导入到数据源',select(['工作资料','个人笔记'],'importSource'))}<div class="caption" style="padding-top:26px">每份资料保留所属来源，方便查找和管理。</div></div><div class="drop-zone">${ico('upload')}<strong>把文件或文件夹带进知识库</strong><p>支持文档、PDF、图片、Markdown 等资料。</p><div class="actions">${button(ico('document')+' 选择本地文件','preview','data-label="文件导入"','primary-btn')}${button(ico('folder')+' 选择文件夹','preview','data-label="目录导入"')}</div></div><label class="check-row"><input type="checkbox"><span><strong>识别文档中的图片文字</strong><small>正文先保存，图片识别进度在任务中心查看。</small></span></label><div class="notice">${ico('book')}<span>未配置向量模型时，仍可以保存资料并使用关键词搜索。</span>${navButton('模型配置','settings-model-roles','ghost small')}</div><p class="caption">一次性导入。需要自动导入时，可在原始资料里连接文件夹。 ${button('打开原始资料','folder-view','','ghost small')}</p></div></div><div class="section-title"><h2>最近一次导入</h2>${navButton('前往任务中心','tasks','ghost small')}</div><div class="card">${taskRows(tasks.filter(t=>t.kind==='import'))}</div></section>`}
 function artifactsPage(){return `<section class="page">${pageHead('工作成果','助手生成的文档集中保存在这里，可以预览或接着修改。',navButton('返回知识助手','assistant'))}<div class="artifact-grid">${[['AI 知识库文章提纲','Markdown','写作助手','今天 14:26'],['本周工作周报','Word 文档','周报助手','10 月 23 日'],['报销资料清单','Markdown','报销助手','10 月 22 日']].map((a,i)=>`<article class="card artifact-card"><div class="artifact-paper"><i></i><i></i><i></i><i></i><i></i></div><h2>${a[0]}</h2><p>${a[1]} · ${a[2]} · ${a[3]}</p><div class="actions">${button('预览','artifact',`data-id="${i}"`,'small')}${button('按这份改','revise-artifact',`data-title="${a[0]}"`,'ghost small')}</div></article>`).join('')}</div></section>`}
 function dashboardPage(){return `<div class="original-host"><iframe id="originalOverview" title="${routeNames[route]}：原有界面，使用示例数据" referrerpolicy="no-referrer"></iframe></div>`}
 
 function settingRow(title,description,control){return `<div class="setting-row"><div><strong>${title}</strong><p>${description}</p></div>${control}</div>`}
 function switchInput(id,on,label){return `<input id="${id}" type="checkbox" ${on?'checked':''} aria-label="${label}">`}
 function settingsNavigation(key,query=''){const q=query.trim().toLowerCase();const groups=settingGroups.map(g=>[g[0],g[1].filter(x=>!q||x[1].toLowerCase().includes(q)||g[0].toLowerCase().includes(q))]).filter(g=>g[1].length);return groups.length?groups.map(g=>`<section><h3>${g[0]}</h3>${g[1].map(x=>`<button data-action="nav" data-route="settings-${x[0]}" class="${key===x[0]?'active':''}">${ico(x[2])}${x[1]}</button>`).join('')}</section>`).join(''):'<p class="caption">没有匹配的设置</p>'}
-function settingsPage(key){return `<div class="settings-layout"><aside class="settings-nav" aria-label="设置分类"><button data-action="settings-back" class="settings-back">${ico('right')}返回</button><h2>设置</h2><label class="settings-search">${ico('search')}<input id="settingsSearch" aria-label="搜索设置" placeholder="搜索设置…"></label><div id="settingsNavigation">${settingsNavigation(key)}</div></aside><div class="settings-main models-host">${key==='models'?'<iframe id="originalModels" title="模型服务：原有完整界面，使用示例配置" referrerpolicy="no-referrer"></iframe>':`<iframe id="originalSettings" title="${settingName(key)}：原有完整内容，使用示例配置" referrerpolicy="no-referrer"></iframe>`}</div></div>`}
+function settingsPage(key){
+  const original=`<iframe id="originalSettings" title="${settingName(key)}：原有完整内容，使用示例配置" referrerpolicy="no-referrer"></iframe>`;
+  const body=key==='models'?'<iframe id="originalModels" title="模型服务：原有完整界面，使用示例配置" referrerpolicy="no-referrer"></iframe>':original;
+  return `<div class="settings-layout"><aside class="settings-nav" aria-label="设置分类"><button data-action="settings-back" class="settings-back">${ico('right')}返回</button><h2>设置</h2><label class="settings-search">${ico('search')}<input id="settingsSearch" aria-label="搜索设置" placeholder="搜索设置…"></label><div id="settingsNavigation">${settingsNavigation(key)}</div></aside><div class="settings-main models-host">${body}</div></div>`;
+}
 function mcpContent(){return `<div class="original-host"><iframe id="originalMcp" title="MCP / API 配置助手：原有界面，使用示例配置" referrerpolicy="no-referrer"></iframe></div>`}
 function mcpPage(){return mcpContent()}
 function helpPage(){return `<section class="page narrow">${pageHead('帮助支持','从入门使用到问题处理，在这里找到下一步。')}<div class="help-grid"><article class="card help-card"><div><div class="kicker">产品动态</div><h2>关注开发者公众号</h2><p>获取使用方法和最新信息。</p></div><img class="qr" src="${ASSETS.official}" alt="PMBrain 开发者公众号二维码"></article><article class="card help-card"><div><div class="kicker">问题处理</div><h2>添加客服好友</h2><p>遇到问题，联系产品客服。</p></div><img class="qr" src="${ASSETS.service}" alt="PMBrain 客服二维码"></article></div><div class="section-title"><h2>常见问题</h2></div>${[['从哪里开始？','先在模型服务中配置普通模型，再添加资料。可以从首页直接提问，也可以进入知识助手。'],['没有向量模型，还能用吗？','可以保存资料，并使用关键词和标题搜索。语义检索需要另外配置向量模型。'],['任务还没结束，可以离开页面吗？','可以。任务由后台服务执行，进度和结果在任务中心查看。'],['知识库开关控制什么？','开启时先检索你的知识库；关闭时进行普通对话。开关同时显示文字和滑动状态。']].map(x=>`<details class="faq"><summary>${x[0]}</summary><p>${x[1]}</p></details>`).join('')}<div class="notice" style="margin-top:25px">${ico('heart')}<span>愿意支持 PMBrain？你的支持帮助产品持续更新。</span>${button('赞赏支持','donate','','ghost small')}</div></section>`}
-function guidePage(){return `<section class="page narrow">${pageHead('PMBrain 界面设计基线','这份 demo 用于确定界面和交互，再开展正式产品开发。')}<div class="card"><div class="card-head"><h2>后续的固定工作方式</h2><span class="tag">项目管理 / demo.html</span></div><div class="card-body"><ol class="guide-list"><li>先核对现有页面和功能，确认这次需要调整的范围。</li><li>在这份 HTML 中更新页面、控件和必要状态，形成可操作的设计稿。</li><li>由用户确认视觉与交互，再开发正式页面。</li><li>正式实现复用现有 Core / Operation / Admin API，并核对与 demo 的差异。</li></ol><p class="caption">用户当前明确指令优先。此约定针对界面设计调整，不把已授权的紧急修复变成额外审批流程。</p></div></div><div class="section-title"><h2>统一样式</h2></div><div class="token-swatches">${[['导航','#171a20'],['页面','#20232c'],['浮层','#292d37'],['强调','#8999f5'],['正文','#edeef4'],['辅助','#a0a5b3']].map(x=>`<span><i style="background:${x[1]}"></i>${x[0]} ${x[1]}</span>`).join('')}</div><p class="caption">桌面优先。主导航默认折叠为 64 px，可手动展开至 196 px；对话助手栏 248 px。正文 14–15 px，页面标题 25 px，圆角 8–16 px。全局支持深色和浅色。</p><div class="section-title"><h2>已设计的页面</h2></div><div class="card"><table class="table"><thead><tr><th>页面</th><th>本轮覆盖</th></tr></thead><tbody>${[['首页与启动','新用户欢迎页和五步建库，老用户主页、模型补配、导入侧栏、升级与恢复'],['知识助手','启用状态、引用、全部复制、上下文清理、五类助手配置'],['知识库与添加资料','六类内容、筛选、详情、导入准备'],['知识图谱','节点选择、搜索、平移缩放、全屏查看与退出、异常空状态'],['知识整理与任务中心','保留快速维护、AI 深度整理和整理记录；任务列表与详情支持停止，向量化保留暂停'],['工作成果与总体概览','文档预览与继续修改；总体概览复用原有健康、统计、分布、活动与趋势组件'],['MCP 与帮助','MCP 恢复原配置助手、16 个客户端、两种凭证模式、深度接入与成员管理；帮助入口保留'],['全部设置分类','全部 12 个分类逐项复用原组件或桌面设置模板；保留字段、说明、按钮及条件展开项']].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</tbody></table></div><div class="section-title"><h2>设计与实现边界</h2></div><p class="caption">所有业务数据均为示例；模型调用、导入、数据库操作、任务执行和外部接入未连接后端。复制、导航、筛选、主题和配置表单为本地预览交互。配置只保存在 demo 的会话存储中。首页右上角可切换启动场景，预览首次建库、已有库、补配模型、首次导入和升级恢复。登录仍属独立流程。</p><p class="caption">相对当前产品：新增“复制全部对话”是用户本轮要求；首页恢复原有六个入口，去掉新增的最近工作和知识库近况；主导航恢复默认折叠。模型服务直接复用现有界面，完整保留服务商、密钥、端点、模型同步与设置。模型页配置仅在当前预览内生效，连接检测不请求真实服务。设置中的 MCP 接入恢复连接中心、端点和 Agent 凭证；左侧 MCP 保留客户端配置助手。全部设置复用原组件或模板，统一样式，示例数据与正式服务隔离。知识整理恢复用户要求的两个直接操作按钮，移除新增的整理成果和提醒卡片。停止演示任务会保留当前进度，刷新后仍可查看。</p></section>`}
+function guidePage(){return `<section class="page narrow">${pageHead('PMBrain 界面设计基线','这份 demo 用于确定界面和交互，再开展正式产品开发。')}<div class="card"><div class="card-head"><h2>后续的固定工作方式</h2><span class="tag">项目管理 / demo.html</span></div><div class="card-body"><ol class="guide-list"><li>先核对现有页面和功能，确认这次需要调整的范围。</li><li>在这份 HTML 中更新页面、控件和必要状态，形成可操作的设计稿。</li><li>由用户确认视觉与交互，再开发正式页面。</li><li>正式实现复用现有 Core / Operation / Admin API，并核对与 demo 的差异。</li></ol><p class="caption">用户当前明确指令优先。此约定针对界面设计调整，不把已授权的紧急修复变成额外审批流程。</p></div></div><div class="section-title"><h2>统一样式</h2></div><div class="token-swatches">${[['导航','#171a20'],['页面','#20232c'],['浮层','#292d37'],['强调','#8999f5'],['正文','#edeef4'],['辅助','#a0a5b3']].map(x=>`<span><i style="background:${x[1]}"></i>${x[0]} ${x[1]}</span>`).join('')}</div><p class="caption">桌面优先。主导航默认折叠为 64 px，可手动展开至 196 px；对话助手栏 248 px。正文 14–15 px，页面标题 25 px，圆角 8–16 px。全局支持深色和浅色。</p><div class="section-title"><h2>已设计的页面</h2></div><div class="card"><table class="table"><thead><tr><th>页面</th><th>本轮覆盖</th></tr></thead><tbody>${[['首页与启动','新用户欢迎页和五步建库，老用户主页、模型补配、导入侧栏、升级与恢复'],['知识助手','启用状态、引用、全部复制、上下文清理、五类助手配置'],['知识库与添加资料','目录自动同步、新增与修改状态、批量移到回收站和恢复'],['知识图谱','节点选择、搜索、平移缩放、全屏查看与退出、异常空状态'],['知识整理与任务中心','保留快速维护、AI 深度整理和整理记录；任务列表与详情支持停止，向量化保留暂停'],['工作成果与总体概览','文档预览与继续修改；总体概览复用原有健康、统计、分布、活动与趋势组件'],['MCP 与帮助','MCP 恢复原配置助手、16 个客户端、两种凭证模式、深度接入与成员管理；帮助入口保留'],['设置','知识库设置按数据源名称展示连接与归档状态']].map(x=>`<tr><td>${x[0]}</td><td>${x[1]}</td></tr>`).join('')}</tbody></table></div><div class="section-title"><h2>设计与实现边界</h2></div><p class="caption">所有业务数据均为示例；模型调用、导入、数据库操作、任务执行和外部接入未连接后端。复制、导航、筛选、主题和配置表单为本地预览交互。配置只保存在 demo 的会话存储中。首页右上角可切换启动场景，预览首次建库、已有库、补配模型、首次导入和升级恢复。登录仍属独立流程。快速维护的阶段及结果独立演示。回收站中的资料在目录自动同步演示中保持移出状态。1.6.28 的快速维护同步阶段可能重新导入仍在本地的原文件。</p><p class="caption">相对当前产品：新增“复制全部对话”是用户本轮要求；首页恢复原有六个入口，去掉新增的最近工作和知识库近况；主导航恢复默认折叠。模型服务直接复用现有界面，完整保留服务商、密钥、端点、模型同步与设置。模型页配置仅在当前预览内生效，连接检测不请求真实服务。设置中的 MCP 接入恢复连接中心、端点和 Agent 凭证；左侧 MCP 保留客户端配置助手。全部设置复用原组件或模板，统一样式，示例数据与正式服务隔离。知识整理恢复用户要求的两个直接操作按钮，移除新增的整理成果和提醒卡片。停止演示任务会保留当前进度，刷新后仍可查看。</p></section>`}
 
 // 本轮固定清单的设计样例；全部数值仅用于预览，不读取资料或提交任务。
 const maintenanceDemoCases={
@@ -752,7 +1010,7 @@ if(configTab==='skills')return `<h3>技能与工作步骤</h3><p>工作步骤只
 if(configTab==='materials')return `<h3>资料范围与工作目录</h3><p>决定助手从哪里查资料，以及把工作成果放在哪里。</p><label class="check-row"><input id="configKnowledge" type="checkbox" ${d.knowledge?'checked':''}><span><strong>这个助手使用知识库</strong><small>开启后会检索下面勾选的知识来源。</small></span></label><div class="form-grid">${['个人笔记','工作资料'].map(x=>`<label class="check-row"><input type="checkbox" data-config-source="${x}" ${d.sources.includes(x)?'checked':''}><span>${x}</span></label>`).join('')}</div>${field('默认工作目录',input(d.directory,'configDirectory'),'选择后，助手可在该目录内读取、新建和编辑文件。')}${field('其他可读取的本地目录',`<textarea id="configReadDirs" placeholder="每行一个完整目录">${esc(d.readDirs)}</textarea>`,'这些目录用于读取资料，不会自动变成输出目录。')}`;
 return `<h3>定时任务</h3><p>按固定时间执行已确认的工作，结果留在任务中心。</p><div class="card">${settingRow('自动执行','只有开启后才按时间运行。',switchInput('configSchedule',d.schedule,'自动执行'))}</div><fieldset class="schedule-fields" id="scheduleFields" ${d.schedule?'':'disabled'}><div class="weekdays">${['日','一','二','三','四','五','六'].map((x,i)=>`<label><input type="checkbox" data-weekday="${i}" ${d.weekdays.includes(i)?'checked':''}>周${x}</label>`).join('')}</div><div class="form-grid">${field('执行时间',input(d.time,'configTime','time'))}${field('时区',input('Asia/Shanghai','','text'))}</div>${field('任务要求',`<textarea id="configPrompt">${esc(d.prompt)}</textarea>`)}</fieldset><div class="notice">${ico('clock')}<span>本地服务运行时执行；错过时间只补最近一次。存下做法不会自动开启定时任务。</span></div>`}
 function captureConfig(){if(!configDraft)return;const pairs={configName:'name',configDescription:'description',configRules:'rules',configModel:'model',configFormat:'format',configWorkflow:'workflow',configDirectory:'directory',configReadDirs:'readDirs',configTime:'time',configPrompt:'prompt'};Object.entries(pairs).forEach(([id,key])=>{if($('#'+id))configDraft[key]=$('#'+id).value});[['configTemperature','temperature',2],['configTopP','topP',1]].forEach(([id,key,max])=>{const el=$('#'+id);if(!el)return;const raw=el.value.trim();if(!raw){configDraft[key]=null;return}const value=Number(raw);configDraft[key]=Number.isFinite(value)&&value>=0&&value<=max?Math.round(value*100)/100:raw});if($('#configKnowledge'))configDraft.knowledge=$('#configKnowledge').checked;if($('#configSchedule'))configDraft.schedule=$('#configSchedule').checked;if(configTab==='materials')configDraft.sources=$$('[data-config-source]:checked').map(x=>x.dataset.configSource);if(configTab==='skills')configDraft.skills=$$('[data-config-skill]:checked').map(x=>x.dataset.configSkill);if(configTab==='schedule')configDraft.weekdays=$$('[data-weekday]:checked').map(x=>Number(x.dataset.weekday))}
-function openDocument(id,tab='content'){const d=docs.find(x=>x.id===Number(id));const tabs=`<div class="tabs" style="padding:0;margin-bottom:20px">${[['content','Markdown 内容'],['knowledge','观点与信息'],['chunks','切片状态']].map(x=>`<button class="${x[0]===tab?'active':''}" data-action="document-tab" data-id="${id}" data-tab="${x[0]}">${x[1]}</button>`).join('')}</div>`;const text=tab==='content'?`<article class="document-preview"><span class="tag">${d.type} · ${d.source}</span><h2 style="margin-top:18px">${d.title}</h2><p>${d.desc}</p><h3>内容摘要</h3><p>这是一份用于界面设计的示例内容，展示正文的阅读宽度、标题层次、段落和引用关系。</p><ul><li>资料需要保留原来的出处和上下文。</li><li>整理后形成的知识可以继续连接到具体的问题和工作。</li><li>在使用中补充判断，比单纯增加收藏更有帮助。</li></ul></article>`:tab==='knowledge'?`<h3>关联知识</h3><div class="check-row">${ico('graph')}<span>知识管理 · AI 知识库 · 写作方法</span></div><h3>页面信息</h3><dl class="definition"><dt>数据源</dt><dd>${d.source}</dd><dt>更新时间</dt><dd>${d.when}</dd><dt>内容类型</dt><dd>${d.type}</dd></dl>`:`<div class="notice">${ico('search')}<span>切片用于搜索召回，正文请在 Markdown 内容中阅读。</span></div><dl class="definition"><dt>索引状态</dt><dd>${d.ready?'已就绪':'等待补齐'}</dd><dt>向量</dt><dd>${d.ready?'示例已生成':'示例等待中'}</dd></dl>`;openDialog(d.title,tabs+text,navButton('查看关联图谱','graph','ghost')+button('关闭','close-dialog'),'wide')}
+function openDocument(id,tab='content'){const d=libraryEntries().find(x=>x.id===Number(id));if(!d)return;const tabs=`<div class="tabs" style="padding:0;margin-bottom:20px">${[['content','Markdown 内容'],['knowledge','观点与信息'],['chunks','切片状态']].map(x=>`<button class="${x[0]===tab?'active':''}" data-action="document-tab" data-id="${id}" data-tab="${x[0]}">${x[1]}</button>`).join('')}</div>`;const text=tab==='content'?`<article class="document-preview"><span class="tag">${d.type} · ${d.source}</span><h2 style="margin-top:18px">${d.title}</h2><p>${d.desc}</p><h3>内容摘要</h3><p>这是一份用于界面设计的示例内容，展示正文的阅读宽度、标题层次、段落和引用关系。</p><ul><li>资料需要保留原来的出处和上下文。</li><li>整理后形成的知识可以继续连接到具体的问题和工作。</li><li>在使用中补充判断，比单纯增加收藏更有帮助。</li></ul></article>`:tab==='knowledge'?`<h3>关联知识</h3><div class="check-row">${ico('graph')}<span>知识管理 · AI 知识库 · 写作方法</span></div><h3>页面信息</h3><dl class="definition"><dt>数据源</dt><dd>${d.source}</dd><dt>更新时间</dt><dd>${d.when}</dd><dt>内容类型</dt><dd>${d.type}</dd></dl>`:`<div class="notice">${ico('search')}<span>切片用于搜索召回，正文请在 Markdown 内容中阅读。</span></div><dl class="definition"><dt>索引状态</dt><dd>${d.ready?'已就绪':'等待补齐'}</dd><dt>向量</dt><dd>${d.ready?'示例已生成':'示例等待中'}</dd></dl>`;openDialog(d.title,tabs+text,(folderContext().trash.includes(d.id)?button('恢复','library-restore',`data-id="${d.id}"`,'primary-btn'):navButton('查看关联图谱','graph','ghost'))+button('关闭','close-dialog'),'wide')}
 function openTask(id){const t=tasks.find(x=>x.id===Number(id));if(!t)return;if(t.startupReceipt){openStartupImportResult(t);return}if(t.name==='快速维护'||t.kind==='import'){openMaintenanceDemo(t);return}if(t.name==='AI 深度整理'){openDeepDemo(t);return}openDialog(t.name,`<div class="actions" style="justify-content:space-between;margin-bottom:20px">${status(t.label,{active:'working',waiting:'wait',paused:'wait',stopped:'neutral',error:'error',done:''}[t.state])}<span class="caption">${esc(t.source)} · ${esc(t.time)}</span></div><div class="progress"><span style="width:${t.progress}%"></span></div><p class="caption">${t.progress}% · ${esc(t.detail)}</p>${t.state==='error'?'<div class="notice danger">'+ico('help')+'<span>达到本次整理费用上限。已完成成果保留，继续原任务会累计已有费用。</span></div>':''}${['paused','stopped'].includes(t.state)?'<div class="notice">'+ico('check')+'<span>已完成成果保留，可以继续未完成部分。</span></div>':''}<ol class="step-list"><li><span>任务已创建<small>记录来源、处理范围和运行安排。</small></span></li><li><span>资料与配置已核对<small>保留已完成的处理结果。</small></span></li><li class="${t.state==='done'?'':'pending'}"><span>${t.state==='done'?'处理已完成':esc(t.label)}<small>${esc(t.detail)}</small></span></li></ol><details class="advanced"><summary>技术详情</summary><div class="code-block" style="margin:0 15px 15px">task: demo-${t.id}
 source: ${esc(t.source)}
 state: ${t.state}
@@ -807,7 +1065,7 @@ case 'startup-confirm-location':
   launchWizard.databasePath=$('input[name="startupLocation"]:checked').value;
   closeDialog();render();$('[data-action="startup-choose-location"]').focus();break;
 case 'startup-create':createLaunchLibrary();break;
-case 'startup-build':buildLaunchLibrary();break;
+case 'startup-build':launchWizard.syncDraft=null;launchWizard.items=[];buildLaunchLibrary();break;
 case 'startup-finish':if(b.dataset.target==='import'){go('home');startupImportDrawer(true)}else go(b.dataset.target);break;
 case 'startup-add':{
   const items=b.hasAttribute('data-drawer')?launchImport.items:launchWizard.items;
@@ -845,7 +1103,46 @@ case 'translate':$('#messageInput').value='请把我上一条回答翻译成英�
 case 'quote':$('#messageInput').value=sampleAnswer.split('\n').map(line=>'> '+line).join('\n')+'\n\n';$('#sendButton').disabled=false;$('#messageInput').focus();break;
 case 'open-collab':toast('设计预览：正式产品会打开周报助手交回结果的那次对话。');break;
 case 'clear-context':S.floor[S.agent]=true;saveDemo();render();$('#transcript').scrollTop=$('#transcript').scrollHeight;toast('已清理演示上下文，对话记录仍保留。');break;
-case 'library-tab':activeLibrary=b.dataset.value;render();break;
+case 'folder-view':resetLibraryBatch();activeLibrary='materials';go('data');break;
+case 'folder-pick':pickFolder(b.dataset.from);break;
+case 'folder-connect':{
+  const key=$('input[name="demoFolder"]:checked').value;
+  closeDialog();
+  if(b.dataset.from==='wizard'){
+    launchWizard.syncDraft={key};launchWizard.items=[folderCatalog[key].path];buildLaunchLibrary();
+  }else{
+    connectFolder(key);libraryPicked.clear();refreshFolderState('[data-action=folder-pick]');toast('示例文件夹已连接。');
+  }
+  break;
+}
+case 'folder-toggle':{
+  const key=b.dataset.key;
+  if(collapsedFolders.has(key))collapsedFolders.delete(key);else collapsedFolders.add(key);
+  refreshFolderState(`[data-action=folder-toggle][data-key="${key}"]`);break;
+}
+case 'folder-select':{
+  const {key,branch}=b.dataset;
+  folderSelection=key?{key,branch}:null;libraryPicked.clear();refreshFolderState(`[data-action=folder-select][data-key="${key}"][data-branch="${branch}"]`);break;
+}
+case 'folder-simulate-add':
+case 'folder-simulate-update':{
+  const key=b.dataset.key,folder=folderContext().folders[key];
+  if(action==='folder-simulate-add')folder.sample=true;else folder.update='pending';
+  scheduleFolderPreview(key);$('#librarySearch')?.focus();break;
+}
+case 'library-tab':resetLibraryBatch();activeLibrary=b.dataset.value;render();$(`[data-action=library-tab][data-value="${activeLibrary}"]`).focus();break;
+case 'library-batch':
+  resetLibraryBatch();libraryBatch=true;render();($('#librarySelectAll')??$('[data-action=library-batch-exit]')).focus();break;
+case 'library-batch-exit':resetLibraryBatch();render();$('[data-action=library-batch]').focus();break;
+case 'library-delete':confirmLibraryDelete();break;
+case 'library-delete-confirm':{
+  const removed=libraryRows().filter(doc=>libraryCanRemove(doc)&&libraryPicked.has(doc.id)).map(doc=>doc.id);
+  if(!removed.length)break;
+  folderContext().trash.push(...removed);saveDemo();closeDialog();resetLibraryBatch();render();
+  $('[data-action=library-tab][data-value="materials"]').focus();toast(`已将 ${removed.length} 份示例资料移到回收站。`);break;
+}
+case 'library-restore':
+  folderContext().trash=folderContext().trash.filter(id=>id!==Number(b.dataset.id));saveDemo();closeDialog();render();$('[data-action=library-tab][data-value="trash"]')?.focus();toast('示例资料已恢复。');break;
 case 'open-document':openDocument(b.dataset.id);break;
 case 'document-tab':openDocument(b.dataset.id,b.dataset.tab);break;
 case 'task-filter':taskFilter=b.dataset.value;render();break;
@@ -881,14 +1178,30 @@ case 'playbook':openDialog('已存的做法','<ol class="guide-list"><li>确认�
 case 'donate':openDialog('支持 PMBrain',`<p class="caption">沿用当前产品中的赞赏入口。</p><img src="${ASSETS.donation}" alt="微信赞赏二维码" style="display:block;max-width:230px;width:100%;margin:20px auto">`,button('关闭','close-dialog'));break;
 }
 });
-document.addEventListener('input',e=>{const el=e.target;if(el.id==='messageInput'){S.drafts[S.agent]=el.value;$('#sendButton').disabled=!el.value.trim();saveDemo()}if(el.id==='librarySearch'){libraryQuery=el.value;$('#libraryResults').innerHTML=libraryResults()}if(el.id==='graphSearch'){const q=el.value.trim();$$('[data-node]').forEach(n=>n.style.opacity=!q||graphNodes[Number(n.dataset.node)].n.includes(q)?'1':'.2')}});
-document.addEventListener('change',e=>{if(e.target.id==='dreamFilter'){dreamFilter=e.target.value;render()}if(e.target.id==='librarySource'){librarySource=e.target.value;$('#libraryResults').innerHTML=libraryResults()}if(e.target.id==='libraryVector'){libraryVector=e.target.value;$('#libraryResults').innerHTML=libraryResults()}if(e.target.id==='configSchedule')$('#scheduleFields').disabled=!e.target.checked});
+document.addEventListener('input',e=>{const el=e.target;if(el.id==='messageInput'){S.drafts[S.agent]=el.value;$('#sendButton').disabled=!el.value.trim();saveDemo()}if(el.id==='librarySearch'){libraryQuery=el.value;refreshLibraryResults()}if(el.id==='graphSearch'){const q=el.value.trim();$$('[data-node]').forEach(n=>n.style.opacity=!q||graphNodes[Number(n.dataset.node)].n.includes(q)?'1':'.2')}});
+document.addEventListener('change',e=>{
+  const field=e.target;
+  if(field.id==='librarySelectAll'){
+    libraryPicked.clear();if(field.checked)libraryRows().filter(libraryCanRemove).forEach(doc=>libraryPicked.add(doc.id));syncLibrarySelection();
+  }
+  if(field.dataset.libraryPick){
+    const id=Number(field.dataset.libraryPick);
+    if(field.checked)libraryPicked.add(id);else libraryPicked.delete(id);
+    syncLibrarySelection();
+  }
+  if(field.id==='dreamFilter'){dreamFilter=field.value;render()}
+  if(field.id==='librarySource'){librarySource=field.value;refreshLibraryResults()}
+  if(field.id==='libraryFactScope'){libraryFactScope=field.value;refreshLibraryResults()}
+  if(field.id==='libraryVector'){libraryVector=field.value;refreshLibraryResults()}
+  if(field.id==='configSchedule')$('#scheduleFields').disabled=!field.checked;
+});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){closeMenus();closeDialog();return}if(!$('#overlay').hidden&&e.key==='Tab'){const focusable=[...$('#overlay').querySelectorAll('button,input,select,textarea,summary,[tabindex="0"]')].filter(x=>!x.disabled&&x.getClientRects().length);const first=focusable[0],last=focusable[focusable.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}}if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&['homeInput','messageInput'].includes(e.target.id)){e.preventDefault();sendMessage(e.target.id==='homeInput')}if(['Enter',' '].includes(e.key)&&e.target.matches('[data-node]')){e.preventDefault();e.target.dispatchEvent(new MouseEvent('click',{bubbles:true}))}});
 document.addEventListener('fullscreenchange',()=>{syncGraphFullscreen();if(!document.fullscreenElement&&$('#overlay')?.parentElement!==document.body)document.body.append($('#overlay'))});
 window.addEventListener('message',e=>{if(!$$('iframe').some(f=>f.contentWindow===e.source))return;if(e.data?.type==='pmbrain-preview-ready'){e.source.postMessage({type:'pmbrain-demo-theme',theme:document.body.dataset.theme,mode:S.theme},'*')}if(e.data?.type==='pmbrain-preview-nav'&&validRoute(e.data.route))go(e.data.route)});
-window.addEventListener('hashchange',()=>{render();restoreSettings()});
+window.addEventListener('hashchange',()=>{if(location.hash!=='#data')resetLibraryBatch();render();restoreSettings()});
 $('.preview-badge').insertAdjacentHTML('beforebegin','<span id="startupHeader" class="header-right"></span>');
 render();restoreSettings();
+Object.keys(folderContext().folders).forEach(key=>scheduleFolderPreview(key));
 const maintenanceDemoCase=new URLSearchParams(location.search).get('maintenance-demo');
 if(Object.hasOwn(maintenanceDemoCases,maintenanceDemoCase))openMaintenanceDemo(tasks.find(t=>t.id===3),maintenanceDemoCase);
 

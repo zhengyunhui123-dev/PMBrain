@@ -17,6 +17,7 @@
  */
 
 import { readFileSync, writeFileSync, readdirSync, statSync, lstatSync, existsSync } from 'fs';
+import { isMissingSyncPath, readMaintenanceFile } from '../core/sync-file-runtime.ts';
 import { join, relative } from 'path';
 import { setImmediate as yieldExecution } from 'node:timers/promises';
 import { parseMarkdown, type ParseValidationCode } from '../core/markdown.ts';
@@ -352,13 +353,18 @@ export async function resolveLintContentSanity(
 }
 
 /** Collect markdown files from a directory */
-function collectPages(dir: string): string[] {
+function collectPages(dir: string, ignoreMissing = false): string[] {
   const pages: string[] = [];
   function walk(d: string) {
-    for (const entry of readdirSync(d)) {
+    let entries: string[];
+    try { entries = readdirSync(d); }
+    catch (error) { if (ignoreMissing && isMissingSyncPath(error)) return; throw error; }
+    for (const entry of entries) {
       if (entry.startsWith('.') || entry.startsWith('_')) continue;
       const full = join(d, entry);
-      if (lstatSync(full).isDirectory()) walk(full);
+      const info = lstatSync(full, { throwIfNoEntry: !ignoreMissing });
+      if (!info) continue;
+      if (info.isDirectory()) walk(full);
       else if (entry.endsWith('.md')) pages.push(full);
     }
   }
@@ -368,6 +374,7 @@ function collectPages(dir: string): string[] {
 
 export interface LintOpts {
   target: string;
+  syncCutoffAt?: number;
   signal?: AbortSignal;
   fix?: boolean;
   dryRun?: boolean;
@@ -401,7 +408,7 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
   }
 
   const isSingleFile = statSync(opts.target).isFile();
-  const pages = isSingleFile ? [opts.target] : collectPages(opts.target);
+  const pages = isSingleFile ? [opts.target] : collectPages(opts.target, opts.syncCutoffAt !== undefined);
 
   // Resolve content-sanity config once for this lint run (D1: lift DB
   // config when reachable). Caller can pre-pass via opts.contentSanity
@@ -412,12 +419,15 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
   let totalIssues = 0;
   let totalFixed = 0;
   let pagesWithIssues = 0;
+  let pagesScanned = 0;
 
   for (const page of pages) {
     opts.signal?.throwIfAborted();
     await yieldExecution();
     opts.signal?.throwIfAborted();
-    const content = readFileSync(page, 'utf-8');
+    const content = readMaintenanceFile(page, opts.syncCutoffAt, () => readFileSync(page, 'utf-8'));
+    if (content === null) continue;
+    pagesScanned++;
     const issues = lintContent(content, isSingleFile ? page : relative(opts.target, page), lintOpts);
     if (issues.length === 0) continue;
     pagesWithIssues++;
@@ -436,7 +446,7 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
   }
 
   return {
-    pages_scanned: pages.length,
+    pages_scanned: pagesScanned,
     pages_with_issues: pagesWithIssues,
     total_issues: totalIssues,
     total_fixed: totalFixed,

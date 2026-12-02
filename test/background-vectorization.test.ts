@@ -66,6 +66,7 @@ test('知识向量化等待空闲不显示失败或丢失已保存进度', () =>
 test('仅对暂时故障有限重试，不重复调用配置错误或无权限的模型', () => {
   expect(vectorizationRetryDelay('503 Service Unavailable', 0)).toBe(30000);
   expect(vectorizationRetryDelay('fetch failed', 2)).toBe(120000);
+  expect(vectorizationRetryDelay('[embed(ollama:qwen3-embedding:0.6b)] Cannot connect to API: Unable to connect. Is the computer able to access the url?', 0)).toBe(30000);
   expect(vectorizationRetryDelay('503 Service Unavailable', 5)).toBeNull();
   for (const message of ['401 Unauthorized', '未配置完整的向量模型', 'embedding dimensions mismatch', 'insufficient_quota']) expect(vectorizationRetryDelay(message, 0)).toBeNull();
   expect(vectorizationInterrupted('任务已停止')).toBe(true);

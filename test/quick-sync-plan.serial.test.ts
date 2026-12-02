@@ -6,6 +6,7 @@ import type { BrainEngine } from '../src/core/engine';
 import { WorkerPgliteEngine } from '../src/product/database/worker-engine';
 import { PostgresEngine } from '../src/core/postgres-engine';
 import { ProductTaskRuntime } from '../src/product/tasks/runtime';
+import { SyncFileQueue } from '../src/product/tasks/sync-file-queue';
 import { configPath } from '../src/core/config';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard';
 import { idleBackground } from './helpers/background-resources';
@@ -161,7 +162,7 @@ test('同一文件两次完成校验不一致后结束重试，其余资料继�
   }
 }, 240000);
 
-test('失败不计作已导入；修复原文件后仅核对未完成文件，继续同一轮清单',async()=>{
+test('失败不计作已导入；旧副本释放后继续原轮，修正的版本由下一轮导入',async()=>{
   const dir=join(root,'failed');mkdirSync(dir);
   writeFileSync(join(dir,'good.md'),'# 成功资料\n\n已经写入的资料应保留。');
   writeFileSync(join(dir,'bad.md'),'---\nslug: wrong-target\n---\n# 失败资料\n\n需要修复的原文件。');
@@ -170,15 +171,19 @@ test('失败不计作已导入；修复原文件后仅核对未完成文件，�
   expect(run.product?.syncFiles).toMatchObject({total:2,completed:1,failed:1});
   expect(run.product?.maintenance?.stages.find(stage=>stage.id==='sync')).toMatchObject({completed:1,total:2,status:'partial'});
   const original=await engine.getPage('good',{sourceId:'fixed-failed'});
-  writeFileSync(join(dir,'bad.md'),'# 修复后的资料\n\n继续时只重读这份失败资料。');
+  await new SyncFileQueue(engine).cleanupFinishedSessionSnapshots();
+  writeFileSync(join(dir,'bad.md'),'# 修复后的资料\n\n修订过的版本留到下一轮。');
   const resumed=await runtime.retry(run.id);expect(resumed?.id).toBe(run.id);
   expect(resumed?.status).not.toBe('failed');
   expect((await runtime.getRun(run.id))?.status).not.toBe('failed');
   const done=await finished(run.id);
   expect(done.status,JSON.stringify(done.result)).toBe('completed');
-  expect(done.product?.syncFiles).toMatchObject({total:2,completed:2,failed:0});
-  expect(done.product?.maintenance?.scan).toMatchObject({total:2,incremental:2});
+  expect(done.product?.syncFiles).toMatchObject({total:1,completed:1,failed:0,remaining:0});
+  expect(done.product?.maintenance?.scan).toMatchObject({total:2,incremental:1,nextRound:1});
   expect((await engine.getPage('good',{sourceId:'fixed-failed'}))?.content_hash).toBe(original?.content_hash);
+  expect(await engine.getPage('bad',{sourceId:'fixed-failed'})).toBeNull();
+  const next=await finished((await runtime.submitDream({preset:'quick',sourceId:'fixed-failed'})).id);
+  expect(next.product?.syncFiles).toMatchObject({total:1,completed:1,failed:0,remaining:0});
   expect((await engine.getPage('bad',{sourceId:'fixed-failed'}))?.compiled_truth).toContain('修复后的资料');
 },180000);
 
