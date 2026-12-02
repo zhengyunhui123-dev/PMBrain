@@ -230,6 +230,56 @@ test('Ollama 旧连接失败自动复用原任务，补齐已登记和随后目�
   });
 }, 90_000);
 
+test('恢复被失效页阻塞的后台向量任务，跳过该来源的缺页和移出页后继续', async () => {
+  await fixture(async ctx => {
+    const { engine, directory, calls } = ctx;
+    const folder = join(directory, '..', '续跑资料');
+    mkdirSync(folder);
+    const sourceId = await connectLibraryFolder(engine, folder);
+    const missing = '旧资料/缺页.pptx';
+    await engine.putPage(missing, { title: '另一来源同名资料', type: 'note', compiled_truth: '不得处理同名页' });
+    await engine.upsertChunks(missing, [{ chunk_index: 0, chunk_text: '不得处理同名页', chunk_source: 'compiled_truth' }]);
+    for (const [slug, body] of [['removed', '已移出资料'], ['next', '接着处理的资料']] as const) {
+      await engine.putPage(slug, { title: body, type: 'note', compiled_truth: body }, { sourceId });
+      await engine.upsertChunks(slug, [{ chunk_index: 0, chunk_text: body, chunk_source: 'compiled_truth' }], { sourceId });
+    }
+    await enqueueSearchOptimize(engine, sourceId, [missing, 'removed', 'next']);
+    await engine.softDeletePages(['removed'], { sourceId });
+    const [old] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs (name,queue,status,data,idempotency_key,error_text,finished_at)
+      VALUES ('pmbrain-product-task',$1,'dead',$2::jsonb,$3,$4,now()) RETURNING id`, [PRODUCT_TASK_QUEUE, { kind: 'embed_stale', task: { type: 'embed', input: { searchOptimize: true, catchUp: true } } }, SEARCH_OPTIMIZE_JOB_KEY, 'Page not found: ' + missing]);
+    const taskId = `task-${old!.id}`;
+
+    await ctx.restart();
+    const run = await until(() => ctx.runtime.getRun(taskId), row => row?.status === 'completed', '旧任务没有自动跳过失效页并处理后续资料');
+    expect(run?.result).toMatchObject({ skippedMissingPages: 2 });
+    expect(await loadSearchOptimize(engine)).toMatchObject({ done: 3, pending: 0 });
+    expect(calls.flat()).toEqual(['接着处理的资料']);
+    expect((await engine.getChunks('next', { sourceId }))[0]?.embedded_at).toBeTruthy();
+    expect(await engine.getPageIdentity('removed', { sourceId, includeDeleted: true })).not.toBeNull();
+    expect((await engine.getChunks(missing, { sourceId: 'default' }))[0]?.embedded_at).toBeFalsy();
+  });
+}, 90_000);
+
+test('模型请求发出后资料移出，后台向量任务继续保存下一份资料', async () => {
+  await fixture(async ({ engine, runtime, calls, state }) => {
+    for (const [slug, body] of [['moving', '正在移出的资料'], ['next', '随后收到的资料']] as const) {
+      await engine.putPage(slug, { title: body, type: 'note', compiled_truth: body });
+      await engine.upsertChunks(slug, [{ chunk_index: 0, chunk_text: body, chunk_source: 'compiled_truth' }]);
+    }
+    let release!: () => void;
+    state.delay = new Promise<void>(resolve => { release = resolve; });
+    const accepted = await runtime.acceptSearchOptimize('default', ['moving', 'next']);
+    try {
+      await until(async () => calls.length, count => count === 1, '向量请求没有开始');
+      await engine.softDeletePages(['moving'], { sourceId: 'default' });
+    } finally { state.delay = undefined; release(); }
+    const run = await until(() => runtime.getRun(`task-${accepted.jobId}`), row => row?.status === 'completed', '移出单份资料后没有继续');
+    expect(run?.result).toMatchObject({ skippedMissingPages: 1 });
+    expect((await engine.getChunks('next', { sourceId: 'default' }))[0]?.embedded_at).toBeTruthy();
+    expect(await engine.getPage('moving', { sourceId: 'default' })).toBeNull();
+  });
+}, 90_000);
+
 test('半闲置每次少量处理，电脑变忙后保存本批并等待，恢复后不重复已经完成的切块', async () => {
   await fixture(async ({ engine, runtime, calls, state }) => {
     state.cpu = 0.55;

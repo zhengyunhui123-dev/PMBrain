@@ -21,7 +21,7 @@ import { maintenanceFailure } from './maintenance-orchestration.ts';
 import { fetchSource, loadAllSources, parseSourceConfig } from '../../core/sources-load.ts';
 import { resolveSourceId } from '../../core/source-resolver.ts';
 import { EmbedPreflightSession, runEmbedCore } from '../../commands/embed.ts';
-import { assignSearchOptimizeAcceptance, vectorizationRetryDelay, type SearchOptimizeAcceptance } from './search-optimize.ts';
+import { assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationRetryDelay, type SearchOptimizeAcceptance } from './search-optimize.ts';
 import { parentPort } from 'node:worker_threads';
 import { format } from 'node:util';
 import { stat } from 'node:fs/promises';
@@ -828,6 +828,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       paused?: boolean;
       done?: number;
       total?: number;
+      skippedMissingPages?: number;
       items?: Array<{ sourceId?: string; slug?: string; revision?: string }>;
       schedule?: VectorizationSchedule;
     };
@@ -844,7 +845,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       await rpc('task.searchOptimizeRelease', []);
       const total = Math.max(done, Number.isFinite(state.total) ? Number(state.total) : done);
       send({ type: 'progress', event: { phase: 'embed', event: 'finish', done, total, unit: '份资料' } });
-      send({ type: 'result', result: { searchOptimize: true, status: 'ok' } });
+      send({ type: 'result', result: { searchOptimize: true, status: 'ok', ...(state.skippedMissingPages ? { skippedMissingPages: state.skippedMissingPages } : {}) } });
       return;
     }
     if (schedule?.mode === 'waiting' || Date.now() >= windowEndsAt) {
@@ -852,15 +853,23 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       return;
     }
     const next = items[0]!;
-    const [ocrPending]=await engine.executeRaw(`SELECT 1 FROM pages p
-      WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND p.frontmatter->>'document_ocr_deferred'='true'
-        AND NOT EXISTS (
-          SELECT 1 FROM minion_jobs j
-          WHERE j.id=(CASE WHEN p.frontmatter->>'document_ocr_task_id' ~ '^[0-9]{1,10}$' THEN p.frontmatter->>'document_ocr_task_id' END)::bigint
-            AND j.status='completed'
-        )`,[next.slug,next.sourceId]);
-    if(ocrPending){send({type:'deferred',phase:'search_optimize'});return;}
     const revision = next.revision;
+    const skipMissing = async () => {
+      const skipped = await rpc('task.searchOptimizeSkipMissing', [next.sourceId, next.slug, revision]);
+      if (skipped) {
+        stalePageAttempts = 0;
+        console.warn(`跳过失效资料 ${next.sourceId}:${next.slug}`);
+      }
+      return skipped === true;
+    };
+    const [page] = await engine.executeRaw<{ ocr_pending: boolean | null }>(`SELECT
+      p.frontmatter->>'document_ocr_deferred'='true' AND NOT EXISTS (
+        SELECT 1 FROM minion_jobs j
+        WHERE j.id=(CASE WHEN p.frontmatter->>'document_ocr_task_id' ~ '^[0-9]{1,10}$' THEN p.frontmatter->>'document_ocr_task_id' END)::bigint
+          AND j.status='completed'
+      ) AS ocr_pending FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`, [next.slug, next.sourceId]);
+    if (!page) { await skipMissing(); continue; }
+    if (page.ocr_pending) { send({ type: 'deferred', phase: 'search_optimize' }); return; }
     const total = Number.isFinite(state.total) ? Number(state.total) : done + items.length;
     send({ type: 'progress', background: schedule, event: { phase: 'embed', done, total, unit: '份资料', stage: schedule?.reason, file: next.slug } });
     await rpc('task.searchOptimizeForgetPage', [next.sourceId, next.slug]);
@@ -892,6 +901,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
         throw reason instanceof Error ? reason : new Error(typeof reason === 'string' ? reason : 'service_shutdown: 本地服务关闭');
       }
       const message = error instanceof Error ? error.message : String(error);
+      if ((isSearchOptimizePageMissing(message, next.slug) || message.includes('在处理期间已改变')) && await skipMissing()) continue;
       if (message.includes('在处理期间已改变') && stalePageAttempts < 3) {
         stalePageAttempts += 1;
         continue;
@@ -913,6 +923,7 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
     }
     if (embedded.error || embedded.failedPages > 0 || embedded.status === 'failed') {
       const message = embedded.error || '知识向量化未完成';
+      if ((isSearchOptimizePageMissing(message, next.slug) || message.includes('在处理期间已改变')) && await skipMissing()) continue;
       if (vectorizationRetryDelay(message, 0) !== null) {
         send({ type: 'deferred', phase: 'search_optimize', error: message });
         return;

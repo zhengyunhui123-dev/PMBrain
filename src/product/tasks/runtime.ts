@@ -31,10 +31,10 @@ import type { SyncResult } from '../../commands/sync.ts';
 import { maintenanceFailure } from './maintenance-orchestration.ts';
 import { claimMaintenanceCapture } from './maintenance-orchestration.ts';
 import {
-  SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, vectorizationInterrupted, vectorizationRetryDelay,
+  SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationInterrupted, vectorizationRetryDelay,
   type SearchOptimizeAcceptance,
 } from './search-optimize.ts';
-import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, handoffImportVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages } from './search-optimize-store.ts';
+import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, handoffImportVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages, skipMissingSearchOptimize } from './search-optimize-store.ts';
 import { TaskResourceGuard, PRODUCT_QUEUE_CAPACITY, isSyncCapacityError, type TaskResourceOptions } from './resource-guard.ts';
 import { WorkbenchMemoryCoordinator, memoryVersion, type WorkbenchMemoryTask } from '../workbench/memory';
 import { WorkbenchStore } from '../workbench/store';
@@ -533,7 +533,11 @@ export class ProductTaskRuntime {
     if (job && ['waiting', 'active', 'delayed', 'waiting-children'].includes(job.status)) return { job, queued: true };
     const interrupted = job?.error_text ?? '';
     const shutdown = /service_shutdown|本地服务关闭|软件退出|软件已退出/.test(interrupted);
-    if (job && (job.status === 'paused' || (['failed', 'dead'].includes(job.status) && shutdown))) {
+    const failed = job && ['failed', 'dead'].includes(job.status);
+    const head = state.items[0]!;
+    const missingHead = failed && isSearchOptimizePageMissing(interrupted, head.slug)
+      && !await this.engine.getPageIdentity(head.slug, { sourceId: head.sourceId });
+    if (job && (job.status === 'paused' || (failed && (shutdown || missingHead)))) {
       try {
         await this.retry(`task-${job.id}`);
         return { job: await this.queue.getJob(job.id), queued: true };
@@ -589,7 +593,8 @@ export class ProductTaskRuntime {
       const error = job.error_text ?? '';
       const retryCount = Number(job.data.vectorRetryCount ?? 0);
       if (!['failed', 'dead'].includes(job.status)
-        || (!vectorizationInterrupted(error) && vectorizationRetryDelay(error, retryCount) === null)) return;
+        || (!isSearchOptimizePageMissing(error, state.items[0]!.slug)
+          && !vectorizationInterrupted(error) && vectorizationRetryDelay(error, retryCount) === null)) return;
     }
     await this.ensureSearchOptimizeJob();
   }
@@ -678,7 +683,8 @@ export class ProductTaskRuntime {
 
   private async searchOptimizeView() {
     const state = await loadSearchOptimize(this.engine);
-    return { paused: state.paused, done: state.done, items: state.items, total: state.done + state.pending, schedule: await this.vectorizationDecision() };
+    return { paused: state.paused, done: state.done, items: state.items, total: state.done + state.pending,
+      skippedMissingPages: state.skippedMissingPages, schedule: await this.vectorizationDecision() };
   }
 
   noteActivity() { this.background.noteActivity(); }
@@ -1316,6 +1322,10 @@ export class ProductTaskRuntime {
               delete record.data.vectorRetryCount;
             }
             return state;
+          }
+          if (message.method === 'task.searchOptimizeSkipMissing') {
+            if (structuredTask.type !== 'embed' || !structuredTask.input.searchOptimize) throw new Error('无效的后台向量任务');
+            return skipMissingSearchOptimize(this.engine, String(message.args[0] ?? ''), String(message.args[1] ?? ''), typeof message.args[2] === 'string' ? message.args[2] : undefined);
           }
           if (message.method === 'task.searchOptimizeForgetPage') {
             host.forgetPage(String(message.args[0] ?? ''), String(message.args[1] ?? ''));

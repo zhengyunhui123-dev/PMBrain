@@ -8,6 +8,7 @@ interface QueueMeta {
   done: number;
   pending: number;
   sequence: number;
+  skippedMissingPages?: number;
   migration?: number;
 }
 
@@ -23,6 +24,7 @@ export interface SearchOptimizeView {
   done: number;
   pending: number;
   items: SearchOptimizeItem[];
+  skippedMissingPages?: number;
 }
 
 const pendingPrefix = `${SEARCH_OPTIMIZE_CONFIG}.pending.`;
@@ -114,12 +116,15 @@ export async function loadSearchOptimize(engine: BrainEngine): Promise<SearchOpt
   [SEARCH_OPTIMIZE_CONFIG, `${pendingPrefix}0000000000000000`, `${pendingPrefix}9999999999999999`, pendingPrefix]);
   const meta = decode<QueueMeta>(row.meta)!;
   const item = decode<SearchOptimizeItem>(row.item);
-  return { paused: meta.paused, done: meta.done, pending: meta.pending, items: item ? [item] : [] };
+  return { paused: meta.paused, done: meta.done, pending: meta.pending, items: item ? [item] : [], skippedMissingPages: meta.skippedMissingPages };
 }
 
 async function putPendingSlugs(tx: BrainEngine, sourceId: string, slugs: string[]): Promise<void> {
   const meta = decode<QueueMeta>(await tx.getConfig(SEARCH_OPTIMIZE_CONFIG))!;
-  if (!meta.pending) meta.done = 0;
+  if (!meta.pending) {
+    meta.done = 0;
+    delete meta.skippedMissingPages;
+  }
   const revisions = await searchOptimizeRevisions(tx, sourceId, slugs);
   for (const slug of slugs) await putPending(tx, meta, { sourceId, slug, ...(revisions[slug] && { revision: revisions[slug] }) }, true);
   await tx.setConfig(SEARCH_OPTIMIZE_CONFIG, JSON.stringify(meta));
@@ -193,23 +198,34 @@ export async function handoffDeepVectorBatch(engine: BrainEngine): Promise<numbe
   });
 }
 
-export async function completeSearchOptimize(engine: BrainEngine, sourceId: string, slug: string, revision?: string): Promise<SearchOptimizeView> {
+async function settleSearchOptimizeItem(engine: BrainEngine, sourceId: string, slug: string, revision: string | undefined, missing: boolean): Promise<boolean> {
   await ready(engine);
-  await locked(engine, async tx => {
+  return locked(engine, async tx => {
     const key = pageKey(sourceId, slug);
     const page = decode<QueuePage>(await tx.getConfig(key));
-    if (!page?.pendingKey) return;
+    if (!page?.pendingKey) return false;
     const item = decode<SearchOptimizeItem>(await tx.getConfig(page.pendingKey));
-    if (!item || (revision && item.revision && revision !== item.revision)) return;
+    if (!item || (revision && item.revision && revision !== item.revision)) return false;
+    if (missing && (revision !== item.revision || await tx.getPageIdentity(slug, { sourceId }))) return false;
     const meta = decode<QueueMeta>(await tx.getConfig(SEARCH_OPTIMIZE_CONFIG))!;
     await tx.executeRaw('DELETE FROM config WHERE key=$1', [page.pendingKey]);
     delete page.pendingKey;
     meta.pending--;
     meta.done++;
+    if (missing) meta.skippedMissingPages = (meta.skippedMissingPages ?? 0) + 1;
     await tx.setConfig(key, JSON.stringify(page));
     await tx.setConfig(SEARCH_OPTIMIZE_CONFIG, JSON.stringify(meta));
+    return true;
   });
+}
+
+export async function completeSearchOptimize(engine: BrainEngine, sourceId: string, slug: string, revision?: string): Promise<SearchOptimizeView> {
+  await settleSearchOptimizeItem(engine, sourceId, slug, revision, false);
   return loadSearchOptimize(engine);
+}
+
+export function skipMissingSearchOptimize(engine: BrainEngine, sourceId: string, slug: string, revision?: string): Promise<boolean> {
+  return settleSearchOptimizeItem(engine, sourceId, slug, revision, true);
 }
 
 export async function pauseSearchOptimize(engine: BrainEngine, paused: boolean): Promise<void> {
