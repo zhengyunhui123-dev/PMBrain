@@ -13,7 +13,7 @@ import { isCodeFilePath, isOfficeFilePath } from '../../core/sync.ts';
 import { isSessionExportPath } from '../../core/conversation-parser/session-import.ts';
 import { syncFileContentFingerprint } from './checkpoint.ts';
 import { TaskResourceGuard, SYNC_QUEUE_CAPACITY, streamFileHash, copyFileSnapshot, assertImportFileSize, isSyncCapacityError, matchesSyncFileStat, readSyncPath, SyncSnapshotSourceChanged } from './resource-guard.ts';
-import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
+import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { syncFileManifestKey } from '../../core/sync-file-identity.ts';
 import type { DeepRunTiming } from '../../../shared/deep-organize-progress.ts';
 export { syncFileManifestKey } from '../../core/sync-file-identity.ts';
@@ -348,19 +348,15 @@ export class SyncFileQueue {
   }
 
   private async completePage(slug:string,file:SyncFileInput,contentMatched=false){
-    const page=await this.engine.executeRaw<{id:number;content_hash:string;source_path:string|null;chunker_version:number;hasBody:boolean}>(
-      `SELECT id,content_hash,source_path,chunker_version,length(compiled_truth)>0 AS "hasBody"
-       FROM pages p WHERE slug=$1 AND source_id=$2 AND deleted_at IS NULL`,[slug,file.options.sourceId??'default']);
-    const row=page[0];
+    const row = await readSyncPageManifest(this.engine, slug, file.options.sourceId ?? 'default');
     if(!row || row.chunker_version<0 || !(contentMatched || row.source_path?.replace(/\\/g,'/')===file.relativePath.replace(/\\/g,'/')))return null;
-    const manifest=await readDocumentChunkManifest(this.engine,row.id);
-    if(row.hasBody&&!manifest.chunks)return null;
+    if(row.hasBody&&!row.chunks)return null;
     if(isOfficeFilePath(file.relativePath)){
       if(!file.scanValidated&&(await lstat(file.path)).isSymbolicLink())return null;
       const checked=await (await import('../../core/office-import.ts')).readStoredOfficeImport(this.engine,file.relativePath,file.hash,file.options,slug);
       if(!checked)return null;
     }
-    return {...row,chunks:manifest.chunks,chunkHash:manifest.chunk_hash};
+    return {...row,chunkHash:row.chunk_hash};
   }
 
   async remember(file:SyncFileInput,result:ImportResult & {pageHash?:string}){

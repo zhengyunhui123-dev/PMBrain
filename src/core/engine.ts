@@ -125,7 +125,7 @@ export interface BatchOpts {
   linkAudit?: import('./pmbrain-adapters/task-relations.ts').LinkAudit;
 }
 
-export type PageIdentity = Pick<Page, 'id' | 'source_id' | 'slug' | 'content_hash' | 'updated_at' | 'deleted_at'>;
+export type PageIdentity = Pick<Page, 'id' | 'source_id' | 'slug' | 'content_hash' | 'updated_at' | 'deleted_at'> & { chunker_version?: number };
 
 export interface ChunkReadOpts {
   sourceId?: string;

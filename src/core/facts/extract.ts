@@ -30,7 +30,7 @@ import { normalizeMetricLabel } from './extract-from-fence.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import {defaultMaxOutputTokens,isThinkingModel} from '../ai/model-compatibility.ts';
 import { parseDurationShorthandMs, isValidTransientTtl } from './ttl-parse.ts';
-import { ambientDayDeadline, isAmbientMemoryNoise, isShortLivedMemory } from './ambient-policy.ts';
+import { ambientDayDeadline, conflictsWithEvidence, isAmbientMemoryNoise, isShortLivedMemory } from './ambient-policy.ts';
 import { normalizeTurnText } from './writeback-gate.ts';
 import { scanText } from '../secret-scan.ts';
 
@@ -267,6 +267,7 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
   const junkFilterOn = await isJunkFilterEnabled(input.engine);
   if(input.transientTtl&&parsedRaw.some(row=>typeof row.transient!=='boolean'))throw new FactsExtractionOutputError('Facts extraction missing transient classification');
   const facts: ExtractedFact[] = [];
+  const seen = new Set<string>();
   const normalizedEvidence = input.ambient ? normalizeTurnText(cleaned) : '';
   for (const candidate of parsedRaw.slice(0, cap)) {
     if (input.abortSignal?.aborted) {
@@ -292,6 +293,10 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
       if (evidence.length < 4 || !normalizedEvidence.includes(evidence) || isAmbientMemoryNoise(factText) || scanText(factText).length) continue;
       if (!candidate.notability || !['high', 'medium', 'low'].includes(candidate.notability)) continue;
       if (input.ambient.mode === 'salient' && notability === 'low') continue;
+      if (conflictsWithEvidence(factText, evidence)) continue;
+      const key = JSON.stringify([normalizeTurnText(factText), kind, candidate.entity, candidate.supersedes, candidate.transient]);
+      if (seen.has(key)) continue;
+      seen.add(key);
     }
 
     let embedding: Float32Array | null = null;

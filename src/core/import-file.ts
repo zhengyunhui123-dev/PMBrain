@@ -373,11 +373,6 @@ export async function importFromContent(
   //     empty; the existing `tx.deleteChunks` at the empty-chunks
   //     branch fires to purge old chunks (D9 transition invariant).
   //
-  // Effective config: env > file > DB > defaults. The DB-plane lift
-  // adds ~4 SQL round-trips per import (one per content_sanity.* key);
-  // acceptable for the per-page cost since the gate runs at most once
-  // per ingest. Power-users with 10K-file syncs who care about this
-  // overhead can set the keys via env vars instead and skip the DB read.
   let pageQuarantined = false;
   let pageFlagged = false;
   let pageFlagReason: 'markup_heavy' | 'oversized' | undefined;
@@ -564,12 +559,18 @@ export async function importFromContent(
   const checkMetadata=opts.checkOnly?(await engine.executeRaw<{id:number;content_hash:string;chunker_version:number;chunks:number}>(
     `SELECT p.id,p.content_hash,p.chunker_version,(SELECT count(*)::int FROM content_chunks c WHERE c.page_id=p.id) AS chunks
      FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`,[slug,sourceId??'default']))[0]:undefined;
-  const existing = opts.checkOnly?(checkMetadata as unknown as Awaited<ReturnType<BrainEngine['getPage']>>??null):await engine.getPage(slug, sourceId ? { sourceId } : undefined);
-  const existingVersion = existing?.content_hash === hash
-    ? (checkMetadata ?? (await engine.executeRaw<{chunker_version:number}>(
+  const identity = sourceId && !opts.checkOnly && !opts.forceRechunk && !trustedLargeDocument
+    && opts.source_kind !== 'document_file' && engine.getPageIdentity
+    ? await engine.getPageIdentity(slug, { sourceId }) : undefined;
+  const unchangedIdentity = identity?.content_hash === hash && identity.chunker_version != null && identity.chunker_version >= 0;
+  const existing = opts.checkOnly || identity === null || unchangedIdentity
+    ? null : await engine.getPage(slug, sourceId ? { sourceId } : undefined);
+  const current = checkMetadata ?? (unchangedIdentity ? identity : existing);
+  const existingVersion = current?.content_hash === hash
+    ? (checkMetadata ?? (unchangedIdentity ? identity : undefined) ?? (await engine.executeRaw<{chunker_version:number}>(
       'SELECT chunker_version FROM pages WHERE slug=$1 AND source_id=$2 AND deleted_at IS NULL',[slug,sourceId??'default']))[0])?.chunker_version
     : undefined;
-  const contentUnchanged = existing?.content_hash === hash && (existingVersion === undefined || existingVersion >= 0) && !opts.forceRechunk;
+  const contentUnchanged = current?.content_hash === hash && (existingVersion === undefined || existingVersion >= 0) && !opts.forceRechunk;
   if (opts.checkOnly && !contentUnchanged) {
     return { slug, status: 'skipped', chunks: 0, error: '同步检查：需要处理', parsedPage, contentHash: hash };
   }

@@ -346,3 +346,24 @@ test('Dream 公共整理不能把私有记忆提升到公开实体的 Take', asy
   expect(publicTakes[0].claim).toStartWith('公开整理验收');
   expect((await engine.listFactsByEntity('work', 'projects/private-dream', { activeOnly: true, visibility: ['private'] })).every(row => row.consolidated_at === null)).toBe(true);
 }, 60000);
+
+test('一次读取命中归档，明确指定项目时过滤同一页内其他项目，保留无项目名的关联事实', async () => {
+  const facts = ['星海项目周三验收', '海风项目周二验收', '验收由王工主持'];
+  const ids = await Promise.all(facts.map(fact => engine.insertFact({ fact, kind: 'fact', source: 'manual', visibility: 'world' }, {source_id:'work'}).then(row => Number(row.id))));
+  const slugs = Array.from({length:12}, (_,i) => 'conversations/pmbrain/recall-scope/page-' + i);
+  for (const slug of slugs) await engine.putPage(slug, { type: 'conversation', title: '验收', compiled_truth: facts.join('。'), timeline: '', frontmatter: { pmbrain_memory:true, pmbrain_memory_fact_ids:ids } }, {sourceId:'work'});
+  const search = engine.searchKeyword, get = engine.getPage, raw = engine.executeRaw;
+  let pages = 0, batches = 0;
+  try {
+    engine.searchKeyword = async () => slugs.map(slug => ({source_id:'work', slug})) as any;
+    engine.getPage = async function (slug, opts) { if (slugs.includes(slug)) pages++; return get.call(this,slug,opts); };
+    engine.executeRaw = (async (sql:string, args?: unknown[]) => {
+      if (sql.includes('AS snippet') && args?.some(value => Array.isArray(value) && value.includes(slugs[0]))) batches++;
+      return raw.call(engine,sql,args);
+    }) as typeof raw;
+    const hits = await recallWorkbenchMemory(engine, {sourceId:'work', query:'星海项目验收情况', lexicalOnly:true});
+    expect({pages,batches,items:hits.map(row=>row.snippet).filter(s=>facts.includes(s))}).toEqual({pages:0,batches:1,items:[facts[0],facts[2]]});
+    const both = await recallWorkbenchMemory(engine, {sourceId:'work', query:'星海项目和海风项目验收情况', lexicalOnly:true});
+    expect(both.map(row=>row.snippet)).toContain(facts[1]);
+  } finally { engine.searchKeyword=search; engine.getPage=get; engine.executeRaw=raw; }
+}, 60000);

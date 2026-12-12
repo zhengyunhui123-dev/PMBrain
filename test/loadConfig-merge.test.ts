@@ -299,3 +299,35 @@ describe('loadConfigWithEngine (Phase 4 / F3)', () => {
     });
   });
 });
+
+test('每次合并配置只查一次，修改后立即生效，结果与逐键读取一致', async () => {
+  const entries: Record<string,string> = {
+    embedding_multimodal:'true', embedding_multimodal_model:'fixture:vision',
+    embedding_image_ocr:'true', embedding_image_ocr_model:'fixture:old',
+    ocr_enabled:'false', ocr_model:'fixture:ocr', embedding_columns:'{"main":{"dimensions":1280}}',
+    search_embedding_column:'main', 'content_sanity.bytes_warn':'1024', 'content_sanity.bytes_block':'4096',
+    'content_sanity.junk_patterns_enabled':'true', 'content_sanity.disabled':'false',
+    'content_sanity.junk_disposition':'reject', 'content_sanity.max_markup_ratio':'0.4',
+    'content_sanity.prose_check_enabled':'true', 'dream.synthesize.session_corpus_dir':'sessions',
+    'dream.synthesize.meeting_transcripts_dir':'meetings', 'dream.synthesize.verdict_model':'fixture:review',
+    'dream.synthesize.max_prompt_tokens':'100', 'dream.synthesize.max_chunks_per_transcript':'2',
+    'dream.patterns.lookback_days':'7', 'dream.patterns.min_evidence':'3',
+  };
+  let single = 0, batch = 0;
+  const engine = {
+    kind: 'pglite' as const,
+    async getConfig(key:string) { single++; return entries[key]; },
+    async executeRaw<T>(_sql:string, args?:unknown[]): Promise<T[]> {
+      batch++;
+      return (args![0] as string[]).map(key => ({key,value:entries[key]})) as T[];
+    },
+  };
+  const base = {engine:'pglite' as const, ocr_model:'file:override'};
+  const merged = await loadConfigWithEngine(engine,base);
+  expect(merged).toEqual(await loadConfigWithEngine(makeEngine(entries),base));
+  expect(merged?.ocr_model).toBe('file:override');
+  expect({single,batch}).toEqual({single:0,batch:1});
+  entries['content_sanity.bytes_block']='8192';
+  expect((await loadConfigWithEngine(engine,base))?.content_sanity?.bytes_block).toBe(8192);
+  expect(batch).toBe(2);
+});

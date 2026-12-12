@@ -45,6 +45,13 @@ function queryTerms(query: string): { words: string[]; anchors: string[] } {
   return { words: [...new Set(words.filter(word => !generic.has(word)))].slice(0, 8), anchors: [...new Set(anchors)].slice(0, 4) };
 }
 
+export function conflictsWithProject(topics: readonly string[], text: string): boolean {
+  const projects = topics.filter(topic => topic.endsWith('项目') || topic.startsWith('项目'));
+  if (!projects.length || !text.includes('项目')) return false;
+  const mentioned = queryTerms(text).anchors.filter(topic => topic.endsWith('项目') || topic.startsWith('项目'));
+  return mentioned.length > 0 && !mentioned.some(topic => projects.includes(topic));
+}
+
 export function ambientTopicMatches(query: string, title: string): boolean {
   const { anchors } = queryTerms(query);
   const normalized = title.toLowerCase();

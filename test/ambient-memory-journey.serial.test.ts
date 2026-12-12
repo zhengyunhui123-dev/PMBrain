@@ -210,3 +210,30 @@ test('整理读取限额之前排除临时对话事实，较早的稳定证据�
   expect((await engine.listFactsByEntity('default', entity, options)).map(row => Number(row.id))).toEqual([Number(durable.id)]);
   expect(await engine.listFactsByEntity('default', entity, { activeOnly: true, limit: 100 })).toHaveLength(100);
 });
+
+test('原话真实也不能改写金额、确认状态或项目，重复候选只处理一次', async () => {
+  const amount = '星海项目预算暂定为1,200.50万元';
+  const state = '星海项目尚未验收';
+  const done = '星海项目已完成联调';
+  const rows = [
+    ['星海项目预算暂定为1200.5万元', amount], ['星海项目预算为1205万元', amount],
+    ['星海项目预算暂定为1200.50亿元', amount], ['星海项目已验收', state],
+    ['海风项目尚未验收', state], [state, state], [done, done], [done, done],
+  ];
+  candidates = rows.map(([fact, evidence]) => ({ fact, evidence, kind: 'fact', notability: 'high', transient: false }));
+  const receipt = await runAmbientWriteback(engine, { sourceId: 'default', text: [amount, state, done].join('。'), provenance: 'PMBrain 外部会话 / Hook', sessionId: 'evidence' });
+  const stored = await engine.listFactsBySession('default', 'evidence');
+  expect(stored.map(row => row.fact).sort()).toEqual([rows[0][0], state, done].sort());
+  expect(receipt.duplicate).toBe(0);
+});
+
+test('一轮比较两个项目，模型错指另一项目的旧事实时两边都保留', async () => {
+  const a = '白云项目计划周一提交初稿';
+  const b = '青山项目计划周三提交初稿';
+  const previous = await engine.insertFact({ fact: a, kind: 'commitment', source: 'manual', visibility: 'world' }, { source_id: 'default' });
+  candidates = [{ fact: b, evidence: b, kind: 'commitment', notability: 'high', transient: false, supersedes: Number(previous.id) }];
+  const receipt = await runAmbientWriteback(engine, { sourceId: 'default', text: '白云项目不变。' + b, provenance: 'PMBrain 外部会话 / Hook' });
+  expect(receipt.superseded).toBe(0);
+  expect(receipt.inserted).toBe(1);
+  expect((await findAmbientFacts(engine, {sourceId:'default', query:'白云项目'})).map(row=>row.fact)).toContain(a);
+});

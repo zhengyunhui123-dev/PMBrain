@@ -34,7 +34,7 @@ import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../.
 import {EntityCaptureWindowDeferred} from '../../core/pmbrain-adapters/entity-capture-window.ts';
 import {mergeCaptureWindow} from './capture-window.ts';
 import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizationDeferred,type MaintenanceVectorizationState} from './maintenance-vectorization.ts';
-import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
+import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { classifyErrorCode, isInfrastructureFailureCode } from '../../core/sync-failure-ledger.ts';
 import { performSync } from '../../commands/sync.ts';
 import { readTaskCheckpoint, taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
@@ -1044,11 +1044,10 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
       const ocrOriginalPath = input.scanValidated && input.options.documentOcr ? null : input.originalPath ?? null;
       const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
       abort.signal.throwIfAborted();
-      const page = imported.slug ? await engine.getPage(imported.slug, { sourceId: input.options.sourceId }) : null;
-      const manifest=page?await readDocumentChunkManifest(engine,page.id):undefined;
+      const manifest = imported.slug ? await readSyncPageManifest(engine, imported.slug, input.options.sourceId ?? 'default') : undefined;
       result = { slug: imported.slug, status: imported.error && imported.error !== 'unchanged' ? 'failed' : imported.status, chunks: imported.chunks,
         error: imported.error, documentSummary: imported.documentSummary, largeDocument: imported.largeDocument,ocrPending:imported.ocrPending,ocrTaskId:imported.ocrTaskId,
-        pageHash: page?.content_hash, chunkHash:manifest?.chunk_hash, file: input.relativePath };
+        pageHash: manifest?.content_hash, chunkHash:manifest?.chunk_hash, file: input.relativePath };
     } catch (error) {
       abort.signal.throwIfAborted();
       const message = error instanceof Error ? error.message : String(error);

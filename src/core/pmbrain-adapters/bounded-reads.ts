@@ -3,7 +3,7 @@ import { currentMemoryPageSql } from './memory-projections.ts';
 import { rowToChunk } from '../utils.ts';
 
 export async function readPageIdentity(engine: Pick<BrainEngine, 'executeRaw'>, slug: string, opts?: { sourceId?: string; includeDeleted?: boolean }): Promise<PageIdentity | null> {
-  const rows = await engine.executeRaw<PageIdentity>(`SELECT p.id,p.source_id,p.slug,p.content_hash,p.updated_at,p.deleted_at FROM pages p
+  const rows = await engine.executeRaw<PageIdentity>(`SELECT p.id,p.source_id,p.slug,p.content_hash,p.updated_at,p.deleted_at,p.chunker_version FROM pages p
     WHERE p.slug=$1 AND p.source_id=$2 ${opts?.includeDeleted ? '' : 'AND p.deleted_at IS NULL'}
     ${!opts?.includeDeleted && slug.startsWith('conversations/pmbrain/') ? `AND ${currentMemoryPageSql('p')}` : ''}`, [slug, opts?.sourceId ?? 'default']);
   const page = rows[0];

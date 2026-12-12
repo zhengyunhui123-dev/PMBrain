@@ -9,7 +9,7 @@ import { ProductTaskRuntime } from '../src/product/tasks/runtime.ts';
 import { configPath } from '../src/core/config.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { SYNC_FILE_QUEUE, SYNC_FILE_TASK } from '../src/product/tasks/sync-file-queue.ts';
+import { SYNC_FILE_QUEUE, SYNC_FILE_TASK, SyncFileQueue, syncFileManifestKey } from '../src/product/tasks/sync-file-queue.ts';
 import { execFileSync } from 'node:child_process';
 import type { SyncFileInput } from '../src/product/tasks/types.ts';
 import { WorkerPgliteEngine } from '../src/product/database/worker-engine.ts';
@@ -606,3 +606,53 @@ describe('快速维护文件任务与恢复', () => {
     expect(Number(children[0].count)).toBe(0);
   }, 1800000);
 });
+
+test('同步保存回执一次读取页标识和分块校验值，分块缺失不写成功回执', async () => {
+  const path=join(root,'receipt-probe.md');
+  writeFileSync(path,'# 资料回执\n\n这是同步文件回执校验内容。');
+  const file={path,sourceRoot:root,relativePath:'receipt-probe.md',hash:'probe',fingerprint:'probe',modelFingerprint:'probe',options:{sourceId:'default',noEmbed:true}};
+  const result=await importFile(engine,path,file.relativePath,file.options);
+  const page=await engine.getPage(result.slug,{sourceId:'default'});
+  const queue=new SyncFileQueue(engine);
+  const raw=engine.executeRaw;
+  let reads=0;
+  try {
+    engine.executeRaw=(async (sql:string,args?:unknown[])=>{
+      if (/FROM (?:pages|content_chunks)\b/i.test(sql)) reads++;
+      return raw.call(engine,sql,args);
+    }) as typeof raw;
+    await queue.remember(file,{...result,pageHash:page!.content_hash});
+    expect(reads).toBe(1);
+    const key=syncFileManifestKey(file);
+    const first=JSON.parse((await engine.getConfig(key))!);
+    expect(first.chunks).toBeGreaterThan(0);
+    expect(first.chunkHash).toMatch(/^[a-f0-9]{32}$/);
+    await engine.deleteChunks(result.slug,{sourceId:'default'});
+    await queue.remember({...file,hash:'bad'},{...result,pageHash:page!.content_hash});
+    expect(JSON.parse((await engine.getConfig(key))!).hash).toBe('probe');
+  } finally {engine.executeRaw=raw;}
+},60000);
+
+test('同一来源重复导入未变 Markdown 不取旧正文，内容更改和失效分块仍会处理', async () => {
+  const name = 'unchanged-probe.md';
+  const path = join(root, name);
+  const opts = { sourceId: 'default', noEmbed: true };
+  writeFileSync(path, '# 资料快照\n\n旧正文。');
+  const initial = await importFile(engine, path, name, opts);
+  expect(initial.status).toBe('imported');
+  const get = engine.getPage;
+  let bodies = 0;
+  try {
+    engine.getPage = async function(slug, options) {
+      if (slug === initial.slug) bodies++;
+      return get.call(this,slug,options);
+    };
+    expect((await importFile(engine,path,name,opts)).status).toBe('skipped');
+    expect(bodies).toBe(0);
+    await engine.executeRaw("UPDATE pages SET chunker_version=-1 WHERE slug=$1 AND source_id='default'",[initial.slug]);
+    expect((await importFile(engine,path,name,opts)).status).toBe('imported');
+    writeFileSync(path, '# 资料快照\n\n新正文。');
+    expect((await importFile(engine,path,name,opts)).status).toBe('imported');
+    expect((await engine.getPage(initial.slug,opts))?.compiled_truth).toContain('新正文');
+  } finally { engine.getPage = get; }
+},60000);

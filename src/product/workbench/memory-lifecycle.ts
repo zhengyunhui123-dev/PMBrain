@@ -9,7 +9,7 @@ import { getConfiguredEmbeddingModel } from '../../core/ai/gateway';
 import { prepareLinkReconciliation } from '../../core/link-reconciliation';
 import { replaceDerivedLinks } from '../../core/derived-links';
 import { lockRelationPages, readRelationSnapshot } from '../../core/pmbrain-adapters/relation-writer';
-import { retireInvalidMemoryTakes } from '../../core/pmbrain-adapters/memory-projections';
+import { currentMemoryPageSql, retireInvalidMemoryTakes } from '../../core/pmbrain-adapters/memory-projections';
 import { WorkbenchStore } from './store';
 
 type ProjectionFact = { id: number; fact: string; entity_slug: string | null; current: boolean; valid_until: Date | null; visibility: string };
@@ -18,18 +18,45 @@ export function memoryArchiveBody(conversationId: string, messageId: string, has
 }
 
 export async function refreshWorkbenchMemoryArchives(engine: BrainEngine, store: WorkbenchStore, conversations = store.list(), sourceId?: string): Promise<void> {
+  const groups = new Map<string, Array<{ conversation: WorkbenchConversation; message: WorkbenchMessage; id: string }>>();
   for (const conversation of conversations) for (const message of conversation.messages) {
-    if (!message.memory || message.memory.status !== 'complete' || !message.memory.factIds?.length || sourceId && message.memory.sourceId !== sourceId) continue;
-    await refreshArchive(engine, store, conversation, message);
+    const memory = message.memory;
+    if (memory?.status !== 'complete' || !memory.factIds?.length || sourceId && memory.sourceId !== sourceId) continue;
+    const group = groups.get(memory.sourceId) ?? [];
+    group.push({ conversation, message, id: `${message.id}-${memory.hash}` });
+    groups.set(memory.sourceId, group);
+  }
+  for (const [source, group] of groups) {
+    for (let offset = 0; offset < group.length; offset += 500) {
+      const batch = group.slice(offset, offset + 500);
+      const rows = await engine.executeRaw<{id: string; slug: string; visibility: string; current: boolean}>(
+        `SELECT p.frontmatter->>'id' AS id,p.slug,p.frontmatter->>'visibility' AS visibility,
+          (jsonb_typeof(p.frontmatter->'pmbrain_memory_fact_ids')='array'
+            AND jsonb_typeof(p.frontmatter->'pmbrain_memory_origin')='object'
+            AND ${currentMemoryPageSql('p')}) AS current
+         FROM pages p WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.slug LIKE 'conversations/pmbrain/%'
+           AND p.frontmatter->>'pmbrain_memory'='true' AND p.frontmatter->>'id'=ANY($2::text[])`,
+        [source, batch.map(item => item.id)]);
+      const archives = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const list = archives.get(row.id) ?? [];
+        list.push(row);
+        archives.set(row.id, list);
+      }
+      for (const {conversation, message, id} of batch) {
+        const pending = (archives.get(id) ?? []).filter(row => row.slug.startsWith(`conversations/pmbrain/${conversation.id}/`)
+          && (!row.current || row.visibility !== message.memory!.visibility));
+        await refreshArchive(engine, store, conversation, message, pending);
+      }
+    }
   }
   const sources = sourceId ? [sourceId] : [...new Set(conversations.flatMap(row => row.messages.flatMap(message => message.memory ? [message.memory.sourceId] : [])))];
   for (const source of sources) await retireInvalidMemoryTakes(engine, source);
 }
 
-async function refreshArchive(engine: BrainEngine, store: WorkbenchStore, conversation: WorkbenchConversation, message: WorkbenchMessage) {
+async function refreshArchive(engine: BrainEngine, store: WorkbenchStore, conversation: WorkbenchConversation, message: WorkbenchMessage, archives: {slug:string}[]) {
   const memory = message.memory!;
   const sourceId = memory.sourceId;
-  const archives = await engine.executeRaw<{ slug: string }>("SELECT slug FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND slug LIKE $3 AND frontmatter->>'pmbrain_memory'='true' AND frontmatter->>'id'=$2", [sourceId, `${message.id}-${memory.hash}`, `conversations/pmbrain/${conversation.id}/%`]);
   for (const archive of archives) {
     let changed = false;
     await engine.transaction(async tx => {

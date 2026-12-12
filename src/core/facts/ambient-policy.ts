@@ -1,3 +1,4 @@
+import { ambientQueryTopics, conflictsWithProject } from './ambient-recall.ts';
 import { gateWritebackTurn, normalizeTurnText } from './writeback-gate.ts';
 
 const doNotSave = /(?:^|[。！？；，,.!?;]\s*)(?:(?:请)?(?:不要|别)(?:把.{0,15})?(?:记住|记下|保存|写入记忆)|(?:请)?(?:本轮|这段|这次|以上)(?:不用|不必|不要)(?:记|保存)|(?:please )?(?:do not|don't) (?:save|remember|store)\b)/iu;
@@ -36,4 +37,28 @@ export function ambientDayDeadline(text: string, capturedAt: Date) {
   deadline.setHours(0, 0, 0, 0);
   deadline.setDate(deadline.getDate() + days);
   return deadline;
+}
+
+function amounts(text: string) {
+  return Array.from(text.normalize('NFKC').matchAll(/([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(亿元|万元|元|%)/gu), ([, value, unit]) => {
+    const [whole, fraction = ''] = value.replaceAll(',', '').split('.');
+    const shift = unit === '亿元' ? 8 : unit === '万元' ? 4 : 0;
+    const integer = BigInt(whole + fraction.slice(0, shift).padEnd(shift, '0'));
+    const remainder = fraction.slice(shift).replace(/0+$/, '');
+    const sign = integer === 0n && remainder && whole.startsWith('-') ? '-' : '';
+    return (unit === '%' ? '%' : '元') + sign + integer + '.' + remainder;
+  });
+}
+
+export function conflictsWithEvidence(fact: string, evidence: string): boolean {
+  if (fact === evidence) return false;
+  if (conflictsWithProject(ambientQueryTopics(evidence), fact)) return true;
+  const given = amounts(evidence);
+  if (given.length && amounts(fact).some(amount => !given.includes(amount))) return true;
+  for (const [, before, after] of evidence.matchAll(/(?:未能|没有|未|待|计划|拟|暂缓|取消)(?:完成|通过|正式)?(验收|上线|交付|签署|发布|审批|立项|采纳|确认|提交|通过|完成)|(验收|审批|立项)(?:未通过|失败|待定|延期)/gu)) {
+    const action = before ?? after;
+    const done = new RegExp('(?:已经|已|正式)(?:完成|通过)?' + action + '|' + action + '(?:已经|已)?(?:通过|完成|成功)', 'u');
+    if (done.test(fact) && !done.test(evidence)) return true;
+  }
+  return false;
 }
