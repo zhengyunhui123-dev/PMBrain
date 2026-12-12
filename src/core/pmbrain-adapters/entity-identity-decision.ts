@@ -43,59 +43,48 @@ function brief(page: LinkPageMetadata): IdentityCandidate {
   };
 }
 
-const candidateSelect = `SELECT p.slug, p.source_id, p.type, p.title, p.knowledge_revision::text AS knowledge_revision,
-       COALESCE(jsonb_agg(COALESCE(a.alias_text, a.alias_norm)) FILTER (WHERE a.slug IS NOT NULL), p.frontmatter->'aliases') AS aliases
-  FROM pages p
-  LEFT JOIN page_aliases a ON a.slug=p.slug AND a.source_id=p.source_id`;
+type Candidate = LinkPageMetadata & { identity_revision?: string };
+type Change = Candidate & { removed?: number };
 
-const candidateGroup = `GROUP BY p.slug, p.source_id, p.type, p.title, p.knowledge_revision, p.frontmatter`;
-
-export async function loadIngestCandidates(engine: Pick<BrainEngine, 'executeRaw'>, sourceIds: string[]): Promise<LinkPageMetadata[]> {
-  return engine.executeRaw<LinkPageMetadata>(
-    `${candidateSelect}
-      WHERE p.deleted_at IS NULL AND p.source_id = ANY($1::text[]) AND p.type = ANY($2::text[])
-      ${candidateGroup}
-      ORDER BY p.source_id, p.slug`,
-    [[...new Set(sourceIds)], ENTITY_TYPES],
+async function candidateChanges(engine: Pick<BrainEngine, 'executeRaw'>, sourceIds: string[], previous: readonly Candidate[]) {
+  const revisions = previous.map(page => page.identity_revision ?? page.knowledge_revision);
+  return engine.executeRaw<Change>(
+    `WITH live AS (
+       SELECT p.id, p.knowledge_revision::text AS knowledge_revision,
+              md5(p.id::text || ':' || p.knowledge_revision::text ||
+                  array_agg(COALESCE(a.alias_text,a.alias_norm) ORDER BY COALESCE(a.alias_text,a.alias_norm))::text) AS identity_revision
+       FROM pages p LEFT JOIN page_aliases a ON a.source_id=p.source_id AND a.slug=p.slug
+       WHERE p.deleted_at IS NULL AND p.source_id=ANY($1::text[]) AND p.type = ANY($2::text[])
+       GROUP BY p.id
+     ), changed AS (
+       SELECT live.*, old.ord::int AS removed
+       FROM live FULL JOIN unnest($3::text[]) WITH ORDINALITY AS old(revision,ord)
+         ON old.revision=live.identity_revision
+       WHERE live.id IS NULL OR old.ord IS NULL
+     )
+     SELECT p.source_id,p.slug,p.title,p.type,c.knowledge_revision,c.identity_revision,c.removed,
+            COALESCE((SELECT jsonb_agg(COALESCE(a.alias_text,a.alias_norm) ORDER BY COALESCE(a.alias_text,a.alias_norm))
+                        FROM page_aliases a WHERE a.source_id=p.source_id AND a.slug=p.slug), p.frontmatter->'aliases') AS aliases
+       FROM changed c LEFT JOIN pages p ON p.id=c.id
+       ORDER BY p.source_id,p.slug`,
+    [[...new Set(sourceIds)], ENTITY_TYPES, revisions],
   );
 }
 
+export async function loadIngestCandidates(engine: Pick<BrainEngine, 'executeRaw'>, sourceIds: string[]): Promise<LinkPageMetadata[]> {
+  return candidateChanges(engine, sourceIds, []);
+}
+
 export async function refreshIngestCandidates(engine: Pick<BrainEngine, 'executeRaw'>, pages: readonly LinkPageMetadata[], sourceIds: string[]): Promise<LinkPageMetadata[]> {
-  const ids = [...new Set(sourceIds)];
-  const revisions = pages.map(page => page.knowledge_revision);
-  const [probe] = await engine.executeRaw<{ n: number | string; same: number | string }>(
-    `SELECT count(*)::int AS n,
-            count(*) FILTER (WHERE knowledge_revision::text = ANY($3::text[]))::int AS same
-       FROM pages
-      WHERE deleted_at IS NULL AND source_id = ANY($1::text[]) AND type = ANY($2::text[])`,
-    [ids, ENTITY_TYPES, revisions],
-  );
-  const total = Number(probe?.n ?? -1);
-  const same = Number(probe?.same ?? -1);
-  if (total === pages.length && same === pages.length) return pages as LinkPageMetadata[];
-  const delta = await engine.executeRaw<LinkPageMetadata>(
-    `${candidateSelect}
-      WHERE p.deleted_at IS NULL AND p.source_id = ANY($1::text[]) AND p.type = ANY($2::text[])
-        AND NOT (p.knowledge_revision::text = ANY($3::text[]))
-      ${candidateGroup}`,
-    [ids, ENTITY_TYPES, revisions],
-  );
-  const index = new Map(pages.map((page, position) => [`${page.source_id}:${page.slug}`, position]));
-  const next = [...pages];
-  let revised = 0;
-  for (const row of delta) {
-    const key = `${row.source_id}:${row.slug}`;
-    const at = index.get(key);
-    if (at === undefined) {
-      index.set(key, next.length);
-      next.push(row);
-    } else {
-      revised += 1;
-      next[at] = row;
-    }
+  const changes = await candidateChanges(engine, sourceIds, pages);
+  if (!changes.length) return pages as LinkPageMetadata[];
+  const removed = new Set<number>();
+  const added: LinkPageMetadata[] = [];
+  for (const row of changes) {
+    if (row.removed != null) removed.add(row.removed - 1);
+    else added.push(row);
   }
-  if (pages.length - same - revised !== 0 || next.length !== total) return loadIngestCandidates(engine, sourceIds);
-  return next;
+  return [...pages.filter((_, index) => !removed.has(index)), ...added];
 }
 
 export async function ingestSlugExists(engine: Pick<BrainEngine, 'executeRaw'>, slug: string, sourceId: string): Promise<boolean> {

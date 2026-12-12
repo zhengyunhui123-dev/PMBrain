@@ -33,6 +33,14 @@
 
 [向量交接](../../src/product/tasks/import-vector-handoff.ts) 按文件回执位置续跑，每批最多登记 16 个不同的有效页面。暂停时也从完整回执读取待处理页面，包含正文未变且仍缺向量的文档。[队列存储](../../src/product/tasks/search-optimize-store.ts) 在一个事务内按知识源批量读取页面版本、写入队列并推进文件位置。执行中须持有有效租约，结束后只接收对应轮次和位置的补交。事务内不请求模型。
 
+## 实体识别、回执与关系核对
+
+[批量识别](../../src/core/pmbrain-adapters/entity-capture-batch.ts) 先校验本轮输入和已完成步骤的回执。实体与时间线分开复核，每组最多 16 条。空批次和只复核回执的批次跳过查重目录。出现待写实体时，[候选目录](../../src/core/pmbrain-adapters/entity-identity-decision.ts) 仅查询当前知识源与共享的 default。目录刷新时，数据库仍需检查范围内的实体和别名，向调用方只返回新增、变化和移除的项。单独重建别名也会刷新候选。
+
+[回执核验](../../src/core/pmbrain-adapters/entity-capture-receipts.ts) 按输入顺序生成凭据，复用时在事务内核对原文和来源，按页面 ID 升序锁定目标。没有事实行的目标核对页面修订，有事实行的目标检查对应正文或时间线。目标发生变化时拒绝复用。持久化执行记录中的步骤与凭据不符时停止续跑。
+
+[实体清单验收](../../src/core/pmbrain-adapters/entity-ingest-workflow.ts) 对同一清单统一解析实体和关系端点。指定路径时只查相关路径，按名称引用时保留同名歧义判断。关系写入事务按来源、端点、类型、原文页和出处字段逐条比对，任何一条没有唯一匹配都回滚本次关系写入。写入后的页面链接检查仍需完整目录，用于识别正文里显式指定其他知识源的引用。
+
 ## 回归入口
 
 运行 `bun test test/task-run-reader.test.ts test/task-round-presentation.test.ts` 检查并发读取、查询失败后的重试、停止时序和状态展示。涉及数据库读取时，在隔离的 PGLite 和 PostgreSQL 测试库验证 `product-task-runtime.serial.test.ts`、`sync-file-queue.serial.test.ts` 及 `deferred-document-ocr.serial.test.ts` 的受影响用例。
@@ -40,3 +48,5 @@
 运行 `bun test test/task-worker-channel.test.ts test/import-oversized-file.test.ts` 核对线程复用、迟到回包、资源保护和事务作用域。级联取消的上级通知与文件重新放行使用 `test/sync-file-queue.serial.test.ts` 中的双库用例。
 
 运行 `bun test test/import-vector-handoff.test.ts` 检查稀疏回执和分批位置。双库验证另覆盖 `test/runtime-performance.serial.test.ts` 的调用次数、租约与修订检查，以及 `test/background-vectorization.serial.test.ts` 的混合导入和重启交接。
+
+在两个隔离库分别运行 `test/entity-identity-batch.serial.test.ts`、`test/entity-ingest-workflow.serial.test.ts`、`test/entity-capture-incremental.serial.test.ts`、`test/entity-capture-manifest.serial.test.ts` 和 `test/entity-ingest-completion.serial.test.ts`，验证别名重建、丢锁恢复、回执变更、关系回滚与重放。产品任务重复维护另由 `test/entity-capture-task-window.serial.test.ts` 使用模拟模型接口验证。
