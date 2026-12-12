@@ -237,3 +237,28 @@ test('一轮比较两个项目，模型错指另一项目的旧事实时两边�
   expect(receipt.inserted).toBe(1);
   expect((await findAmbientFacts(engine, {sourceId:'default', query:'白云项目'})).map(row=>row.fact)).toContain(a);
 });
+
+test('整段证据按项目核对金额与状态，错配候选不能替换旧事实或影响同批其他事实', async () => {
+  const text = '白鹭项目预算1,200万元，尚未验收；松林项目预算80万元，已验收。';
+  const previous = await engine.insertFact({ fact: '白鹭项目计划月底验收', kind: 'event', source: 'manual', visibility: 'world' }, { source_id: 'default' });
+  const accepted = ['白鹭项目预算1200万元', '松林项目已验收', '松林项目预算800000元'];
+  candidates = ['白鹭项目已验收', '松林项目预算1200万元', '白鹭项目预算80万元', ...accepted, '松林项目已验收。'].map((fact,i) =>
+    ({ fact, evidence: text, kind: 'event', notability: 'high', transient: false, supersedes: i === 0 ? Number(previous.id) : null }));
+  const receipt = await runAmbientWriteback(engine, { sourceId: 'default', text, provenance: 'PMBrain 外部会话 / Hook', sessionId: 'scoped-evidence' });
+  const stored = await engine.listFactsBySession('default', 'scoped-evidence');
+  expect(stored.map(row => row.fact).sort()).toEqual(accepted.sort());
+  expect(receipt).toMatchObject({ inserted: 3, superseded: 0, duplicate: 0 });
+  const original = stored.find(row => row.fact.startsWith('白鹭'));
+  expect(JSON.parse(original!.context!).evidence).toBe('白鹭项目预算1,200万元，尚未验收；');
+  expect((await findAmbientFacts(engine, { sourceId: 'default', query: '白鹭项目验收' })).map(row => row.fact)).toContain('白鹭项目计划月底验收');
+});
+
+test('外部上下文按完整项目编号先过滤再截断，短编号不会匹配长编号', async () => {
+  const wanted = '项目R-7预算为17万元';
+  await engine.insertFact({ fact: wanted, kind: 'fact', source: 'manual', visibility: 'world' }, { source_id: 'default' });
+  for (let i=0; i<9; i++) await engine.insertFact({ fact: '项目R-7' + i + '预算待核对', kind: 'fact', source: 'manual', visibility: 'world' }, { source_id: 'default' });
+  const pack = await operationsByName.context_pack.handler(context(), { session_id: 'code-scope', query: '项目 R-7 的预算' }) as { text: string };
+  expect(pack.text).toContain(wanted);
+  expect(pack.text).not.toContain('预算待核对');
+  expect((await findAmbientFacts(engine, { sourceId: 'default', query: '项目R-7', limit: 1 }))[0]?.fact).toBe(wanted);
+});

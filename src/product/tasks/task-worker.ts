@@ -28,7 +28,7 @@ import { stat } from 'node:fs/promises';
 import { setImmediate as yieldExecution, setTimeout as waitForBatch } from 'node:timers/promises';
 import type { VectorizationSchedule } from '../../../shared/background-vectorization';
 import {DocumentRuntime,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
-import { streamFileHash, assertImportFileSize, isOversizedImportError, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
+import { streamFileHash, assertImportFileSize, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
 import { relative, isAbsolute, join } from 'node:path';
 import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
 import {EntityCaptureWindowDeferred} from '../../core/pmbrain-adapters/entity-capture-window.ts';
@@ -37,7 +37,7 @@ import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizatio
 import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { classifyErrorCode, isInfrastructureFailureCode } from '../../core/sync-failure-ledger.ts';
 import { performSync } from '../../commands/sync.ts';
-import { readTaskCheckpoint, taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
+import { taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
 import { DeepOutputReceipt } from './deep-output-receipt';
 import { planDeepRelations } from './deep-relation-work';
 import { loadAllowedSlugPrefixes } from '../../core/cycle/allowed-slug-prefixes';
@@ -53,7 +53,7 @@ import { DEEP_ORGANIZE_PHASE_HORIZON_MS } from './timeout.ts';
 import { classifyQuickScanHash, classifyQuickScanStat } from './quick-scan-index';
 import type { MaintenanceRoundProgress, MaintenanceStageId, MaintenanceStageResult } from '../../../shared/maintenance-progress';
 import {QuickVectorProgress} from './vector-progress';
-import {importOutcome} from '../../../shared/import-outcome';
+import { createImportSession } from './import-session.ts';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { TaskWorkerChannel, type TaskWorkerSession } from './worker-channel.ts';
@@ -1052,18 +1052,7 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
     const filePhases = ['collect', 'process', 'write'];
     send({ type: 'progress', phases: filePhases });
     send({ type: 'progress', event: { phase: 'import.collect' } });
-    const completedPaths: string[] = [];
-    if (input.resumeCheckpointId) {
-      for (const file of await readTaskCheckpoint(input.resumeCheckpointId, true)) {
-        if (file.completed !== true || file.modelFingerprint !== taskModelFingerprint()) continue;
-        const current = await stat(String(file.absolutePath)).catch(() => null);
-        if (current?.size === file.size && typeof file.hash==='string' && await streamFileHash(String(file.absolutePath),session.signal)===file.hash) {
-          completedPaths.push(String(file.path));
-        }
-      }
-    }
-    let vectorsPending = false;
-    let fileSnapshot: Record<string, unknown> = {};
+    const files = await createImportSession(input, session);
     const imported = await runStructuredImport(engine, {
       path: input.path, noEmbed: true, fresh: true, jsonOutput: true, reportFiles: true,
       includeOffice: input.includeOffice !== false,
@@ -1074,36 +1063,9 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
     }, {
       sourceId: input.sourceId,
       documentRuntime:new DocumentRuntime({signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}),
-      runtime: {
-        signal: session.signal,
-        completedPaths,
-        beforeFile: async path => {
-          session.importFile = path;
-          send({ type: 'progress', event: { phase: 'import.process', file: path } });
-          const file = await stat(path);
-          const rawFileHash = await streamFileHash(path, session.signal);
-          fileSnapshot = { absolutePath: path, size: file.size, mtimeMs: file.mtimeMs, hash: rawFileHash, modelFingerprint: taskModelFingerprint() };
-          try {
-            await rpc('task.inputFile', [{ path, size: file.size, mtimeMs: file.mtimeMs }]);
-          } catch (error) {
-            if (!isOversizedImportError(error)) throw error;
-            return error instanceof Error ? error.message : String(error);
-          }
-          return { rawFileHash };
-        },
-        onFile: async progress => {
-          const outcome=importOutcome(progress);
-          if(outcome)send({type:'import-counts',value:{processed:outcome.processed,imported:Math.max(0,outcome.processed-outcome.failed-outcome.partial-outcome.unchanged),unchanged:outcome.unchanged,failed:outcome.failed,partial:outcome.partial}});
-          send({ type: 'progress', event: { phase: 'import.files', done: Number(progress.processed) } });
-          session.importFile = undefined;
-          const slug = progress.slug;
-          if (vectorsRequested && progress.vectorize === true && typeof slug === 'string' && slug && !slug.includes(':')) vectorsPending = true;
-          await rpc('task.checkpoint', [{ ...progress, ...fileSnapshot }]);
-        },
-      },
+      runtime: files.runtime,
     });
-    result = { ...imported, resumedFiles: completedPaths.length };
-    if (vectorsPending) result.vectorsPending = true;
+    result = files.finish(imported);
   } else if (task.type === 'dream') {
     result = await runWithDreamBudget(task.input,async()=>({...await runDreamTask(session, engine,task.input)}),request=>rpc('task.budget',[request]) as Promise<TaskBudgetReply>);
   } else if (task.type === 'sync') {

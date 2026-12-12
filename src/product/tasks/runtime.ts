@@ -17,7 +17,7 @@ import {
   type MaintenanceCheckpoint, type ProductTask, type SyncFileInput, type TaskWorkerCommand, type TaskWorkerMessage,
 } from './types.ts';
 import { removeAdminUploadTempDir } from '../../commands/pmbrain-admin-support.ts';
-import { appendTaskCheckpoint, readTaskCheckpoint, taskArtifactPath, resumeDeepOrganizeCheckpoint, resumeMaintenanceCheckpoint, retireAutomaticCapture, setMaintenanceCheckpoint } from './checkpoint.ts';
+import { appendTaskCheckpoint, taskArtifactPath, resumeDeepOrganizeCheckpoint, resumeMaintenanceCheckpoint, retireAutomaticCapture, setMaintenanceCheckpoint } from './checkpoint.ts';
 import { DEFAULT_PRODUCT_TASK_TIMEOUT_MS, DREAM_TASK_TIMEOUT_KEY, SLEEP_INTERRUPT_REASON, isUnboundedDeepOrganize, parseTaskTimeout } from './timeout.ts';
 import { IMAGE_BACKLOG_REASON } from '../../core/pmbrain-adapters/image-ocr-policy.ts';
 import { FileProjection } from './file-projection.ts';
@@ -35,7 +35,7 @@ import {
   SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationInterrupted, vectorizationRetryDelay,
   type SearchOptimizeAcceptance,
 } from './search-optimize.ts';
-import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, handoffImportVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages, skipMissingSearchOptimize } from './search-optimize-store.ts';
+import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages, skipMissingSearchOptimize } from './search-optimize-store.ts';
 import { TaskResourceGuard, PRODUCT_QUEUE_CAPACITY, isSyncCapacityError, type TaskResourceOptions } from './resource-guard.ts';
 import { WorkbenchMemoryCoordinator, memoryVersion, type WorkbenchMemoryTask } from '../workbench/memory';
 import { WorkbenchStore } from '../workbench/store';
@@ -55,6 +55,7 @@ import { deepOrganizeElapsed, deepStageClosed, isStagedDeepOrganize, pauseDeepSt
 
 import { deepRunTiming, toRun, type Progress } from './run-presentation.ts';
 import { TaskRunStore } from './run-store.ts';
+import { handoffImportVectors } from './import-vector-handoff.ts';
 import { TaskRunReader } from './run-reader.ts';
 
 export { PRODUCT_TASK_QUEUE };
@@ -355,31 +356,23 @@ export class ProductTaskRuntime {
     return { taskId: run.id, pages: eligible.length, paused: state.paused };
   }
 
-  private async queueDeferredImportVectors(task: ProductTask, payload: Record<string, unknown> | undefined, cancelled: boolean, jobId?: number): Promise<void> {
+  private async queueDeferredImportVectors(task: ProductTask, payload: Record<string, unknown> | undefined, cancelled: boolean, job: MinionJob): Promise<void> {
     if (cancelled || task.type !== 'import' || task.input.noEmbed === true || !payload) return;
     if (!task.input.ocrOnly) {
       if (payload.vectorsPending === true && (await loadSearchOptimize(this.engine)).paused) {
         const sourceId = task.input.sourceId ?? 'default';
-        let slugs = Array.isArray(payload.importedSlugs) ? payload.importedSlugs.filter((slug): slug is string => typeof slug === 'string' && slug.length > 0 && !slug.includes(':')) : [];
-        if (!slugs.length && jobId) {
-          const records = await readTaskCheckpoint(jobId).catch(() => []);
-          slugs = records.flatMap(file => file.vectorize === true && typeof file.slug === 'string' && file.slug && !String(file.slug).includes(':') ? [String(file.slug)] : []);
+        try {
+          const handoff = await handoffImportVectors(this.engine, job, sourceId,
+            () => this.stopped || this.paused || !!this.recoveringOwner || this.stopIntents.has(job.id), payload.importedSlugs);
+          if (!handoff.finished) return;
+          this.pendingImportVectors.delete(job.id);
+          assignSearchOptimizeAcceptance(payload, await this.acceptSearchOptimize(sourceId, []));
+          return;
+        } catch (error) {
+          console.error('[tasks] deferred embed:', error);
         }
-        if (slugs.length) {
-          try {
-            assignSearchOptimizeAcceptance(payload, await this.acceptSearchOptimize(sourceId, slugs));
-            if (jobId) {
-              await this.engine.executeRaw(`UPDATE minion_jobs SET data=data || $2::jsonb WHERE id=$1 AND status='active'`, [jobId, { importVectorsPending: false, importVectorOffset: slugs.length }]);
-              this.pendingImportVectors.delete(jobId);
-            }
-            return;
-          } catch (error) {
-            console.error('[tasks] deferred embed:', error);
-          }
-        }
-        payload.searchOptimizePaused = true;
-        payload.searchOptimizeAccepted = true;
-        delete payload.vectorsPending;
+        payload.searchOptimizeError = true;
+        delete payload.searchOptimizeAccepted;
         delete payload.searchOptimizeNotice;
       }
       return;
@@ -426,23 +419,13 @@ export class ProductTaskRuntime {
       if (!['completed','failed','dead','cancelled','paused'].includes(job.status)) continue;
       const task = job.data.task as ProductTask;
       if (task.type !== 'import' || task.input.ocrOnly || task.input.noEmbed === true) continue;
-      const records = await readTaskCheckpoint(id).catch(error => {
-        console.error(`[tasks] import checkpoint ${id}:`, error instanceof Error ? error.message : error);
-        return null;
-      });
-      if (!records) continue;
-      let offset = Number(job.data.importVectorOffset ?? 0);
-      do {
-        if (this.stopped || this.paused || this.recoveringOwner) return;
-        const batch = records.slice(offset, offset + 16);
-        const next = offset + batch.length;
-        const finished = next >= records.length;
-        const slugs = batch.flatMap(file => file.vectorize === true && typeof file.slug === 'string' && file.slug && !file.slug.includes(':') ? [file.slug] : []);
-        if (!await handoffImportVectorBatch(this.engine, { jobId: id, attempt: job.attempts_started, sourceId: task.input.sourceId ?? 'default', offset, next, finished, slugs })) break;
-        queued ||= slugs.length > 0;
-        if (finished) this.pendingImportVectors.delete(id);
-        offset = next;
-      } while (offset < records.length);
+      const handoff = await handoffImportVectors(this.engine, job, task.input.sourceId ?? 'default',
+        () => this.stopped || this.paused || !!this.recoveringOwner).catch(error => {
+          console.error(`[tasks] import checkpoint ${id}:`, error instanceof Error ? error.message : error);
+          return null;
+        });
+      if (handoff?.finished) this.pendingImportVectors.delete(id);
+      queued ||= handoff?.queued === true;
     }
     if (queued && !this.stopped && !this.paused && !this.recoveringOwner) {
       const scheduled = await this.ensureSearchOptimizeJob();
@@ -1387,7 +1370,7 @@ export class ProductTaskRuntime {
     const queueImportVectors = async () => {
       if (importVectorsQueued) return;
       importVectorsQueued = true;
-      await this.queueDeferredImportVectors(structuredTask, progress.result, cancelRequested, context.id);
+      await this.queueDeferredImportVectors(structuredTask, progress.result, cancelRequested, record);
     };
     try {
       let outcome = await finished;

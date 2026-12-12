@@ -114,6 +114,31 @@ async function repairWorkbenchArchiveVisibility(engine: BrainEngine, conversatio
   });
 }
 
+type MemoryOrigin = { conversationId?: string; messageId?: string; hash?: string };
+
+async function legacyArchiveFacts(engine: BrainEngine, sourceId: string, slugs: string[]) {
+  const bySlug = new Map<string, Array<{ id: number; origin: MemoryOrigin }>>();
+  if (!slugs.length) return bySlug;
+  const rows = await engine.executeRaw<{ slug: string; id: number; context: string }>(
+    `WITH candidates AS (
+       SELECT f.id, f.context, substring(f.context FROM '"sourceSlug"[[:space:]]*:[[:space:]]*"([^"]+)"') AS slug
+       FROM facts f WHERE f.source_id=$1 AND strpos(f.context, '"sourceSlug"')>0
+     ), ranked AS (
+       SELECT slug, id, context, row_number() OVER (PARTITION BY slug ORDER BY id DESC) AS position
+       FROM candidates WHERE slug=ANY($2::text[])
+     )
+     SELECT slug, id, context FROM ranked WHERE position<=100 ORDER BY id DESC`, [sourceId, slugs]);
+  for (const row of rows) {
+    let origin: MemoryOrigin & { sourceSlug?: string };
+    try { origin = JSON.parse(row.context); } catch { continue; }
+    if (origin?.sourceSlug !== row.slug) continue;
+    const group = bySlug.get(row.slug) ?? [];
+    group.push({ id: Number(row.id), origin });
+    bySlug.set(row.slug, group);
+  }
+  return bySlug;
+}
+
 export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceId: string; query: string; sessionId?: string; budget?: number; window?: WindowTurn[]; lexicalOnly?: boolean }): Promise<WorkbenchCitation[]> {
   if (!opts.query.trim() || !(await engine.executeRaw('SELECT id FROM sources WHERE id=$1 AND archived=false', [opts.sourceId])).length) return [];
   const entities = extractCandidatesFromWindow(opts.window ?? [{ role: 'user', text: opts.query }]).map(item => item.query);
@@ -142,19 +167,24 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
   }
   const directFacts = await findAmbientFacts(engine, { sourceId: opts.sourceId, query: opts.query, entities: pointers.map(row => row.slug) });
   const ids = new Set(directFacts.map(row => Number(row.id)));
-  const origins = new Map<number, { conversationId?: string; messageId?: string; hash?: string }>();
+  const origins = new Map<number, MemoryOrigin>();
   const checkpoints: Array<{ slug: string; title: string }> = [];
-  for (const slug of slugs) {
+  const archives = slugs.flatMap(slug => {
     const page = pageBySlug.get(slug);
-    if (!page || page.frontmatter.pmbrain_memory !== true || !slug.startsWith('conversations/pmbrain/')) continue;
-    const factIds = Array.isArray(page.frontmatter.pmbrain_memory_fact_ids) ? page.frontmatter.pmbrain_memory_fact_ids.map(Number).filter(Number.isSafeInteger) : [];
-    let origin = page.frontmatter.pmbrain_memory_origin as { conversationId?: string; messageId?: string; hash?: string } | undefined;
-    if (!factIds.length) {
-      const legacy = await engine.executeRaw<FactRow>("SELECT * FROM facts WHERE source_id=$1 AND context LIKE '%'||$2||'%' ORDER BY id DESC LIMIT 100", [opts.sourceId, slug]);
-      for (const row of legacy) { try { const context = JSON.parse(row.context!); if (context.sourceSlug === slug) { factIds.push(Number(row.id)); origin ??= context; } } catch {} }
+    if (!page || page.frontmatter.pmbrain_memory !== true || !slug.startsWith('conversations/pmbrain/')) return [];
+    const values = page.frontmatter.pmbrain_memory_fact_ids;
+    const factIds = Array.isArray(values) ? values.map(Number).filter(Number.isSafeInteger) : [];
+    const origin = page.frontmatter.pmbrain_memory_origin as MemoryOrigin | undefined;
+    return [{ slug, title: page.title, references: factIds.map(id => ({ id, origin })) }];
+  });
+  const legacy = await legacyArchiveFacts(engine, opts.sourceId, archives.filter(page => !page.references.length).map(page => page.slug));
+  for (const { slug, title, references } of archives) {
+    const linked = references.length ? references : legacy.get(slug) ?? [];
+    for (const { id, origin } of linked) {
+      ids.add(id);
+      if (origin && !origins.has(id)) origins.set(id, origin);
     }
-    for (const id of factIds) { ids.add(id); if (origin) origins.set(id, origin); }
-    if (factIds.length) checkpoints.push({ slug, title: page.title });
+    if (linked.length) checkpoints.push({ slug, title });
   }
   const rows = ids.size ? await engine.executeRaw<FactRow>(`SELECT f.* FROM facts f JOIN sources s ON s.id=f.source_id AND s.archived=false WHERE f.source_id=$1 AND f.id=ANY($2::bigint[]) AND ${ACTIVE_FACT_SQL} AND ${USEFUL_FACT_SQL} AND f.source IS DISTINCT FROM 'cli:extract-conversation-facts:terminal'`, [opts.sourceId, [...ids]]) : [];
   const order = new Map([...ids].map((id, index) => [id, index]));
@@ -166,7 +196,7 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
     if (conflictsWithProject(topics, row.fact) || scanText(row.fact).length) continue;
     const cost = estimateTokens(row.fact) + 80;
     if (used + cost > (opts.budget ?? 1500) || result.length >= 10) continue;
-    let origin: { conversationId?: string; messageId?: string; hash?: string } = {};
+    let origin: MemoryOrigin = {};
     if (row.context) { try { origin = JSON.parse(row.context); } catch {} }
     origin = origins.get(Number(row.id)) ?? origin;
     const kinds:Record<string,string>={event:'事件',preference:'偏好',commitment:'决定',belief:'观点',fact:'事实',idea:'想法'};

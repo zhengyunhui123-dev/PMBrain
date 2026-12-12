@@ -310,6 +310,17 @@ export async function importFromContent(
   } = {},
   trustedStructuredToken?: symbol,
 ): Promise<ImportResult> {
+  return importParsedContent(engine, slug, content, opts, trustedStructuredToken);
+}
+
+async function importParsedContent(
+  engine: BrainEngine,
+  slug: string,
+  content: string,
+  opts: NonNullable<Parameters<typeof importFromContent>[3]>,
+  trustedStructuredToken?: symbol,
+  file?: { path: string; parsed: ReturnType<typeof parseMarkdown> },
+): Promise<ImportResult> {
   slug = validateSlug(slug);
 
   // v0.18.0+ multi-source: when caller is syncing under a non-default source,
@@ -344,7 +355,7 @@ export async function importFromContent(
     };
   }
 
-  const parsed = parseMarkdown(content, slug + '.md', { activePack: opts.activePack });
+  const parsed = file?.path === slug + '.md' ? file.parsed : parseMarkdown(content, slug + '.md', { activePack: opts.activePack });
   if (opts.remote === true && parsed.frontmatter) {
     delete parsed.frontmatter[QUARANTINE_KEY];
     delete parsed.frontmatter[CONTENT_FLAG_KEY];
@@ -1258,6 +1269,7 @@ export async function importFromFile(
   filePath: string,
   relativePath: string,
   opts: {
+    onRawFileHash?: (hash: string) => void;
     noEmbed?: boolean;
     inferFrontmatter?: boolean;
     sourceId?: string;
@@ -1286,6 +1298,7 @@ export async function importFromFile(
   let content: string;
   if (opts.desktopDeepSync && !isCodeFilePath(relativePath)) {
     const bytes = readFileSync(filePath);
+    opts.onRawFileHash?.(createHash('sha256').update(bytes).digest('hex'));
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
       : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : undefined;
     try {
@@ -1294,6 +1307,10 @@ export async function importFromFile(
       return { slug: '', status: 'skipped', chunks: 0, error: '文件编码无效，未导入原文' };
     }
     if (content.includes('\x00')) return { slug: '', status: 'skipped', chunks: 0, error: 'Content contains null bytes，文件含空字节，未导入原文' };
+  } else if (opts.onRawFileHash) {
+    const bytes = readFileSync(filePath);
+    opts.onRawFileHash(createHash('sha256').update(bytes).digest('hex'));
+    content = bytes.toString('utf-8');
   } else content = readFileSync(filePath, 'utf-8');
 
   // Route code files through the code import path
@@ -1393,11 +1410,11 @@ export async function importFromFile(
       });
     }
   }
-  return importFromContent(engine, resolvedSlug, content, {
+  return importParsedContent(engine, resolvedSlug, content, {
     ...opts,
     filename: fileBasename,
     sourcePath: relativePath,
-  });
+  }, undefined, { path: relativePath, parsed });
 }
 
 /**
@@ -1844,6 +1861,7 @@ export async function extractImageOcrText(
 }
 
 export interface ImportImageOptions {
+  onRawFileHash?: (hash: string) => void;
   deferDocumentOcr?:boolean;
   ocrOriginalPath?:string|null;
   deferredOcrVectors?:boolean;
@@ -1905,6 +1923,7 @@ export async function importImageFile(
   const imageSlug = relativePath.replace(/[\\\/]/g, '/').toLowerCase();
   const buf = readFileSync(filePath);
   const hash = createHash('sha256').update(buf).digest('hex');
+  opts.onRawFileHash?.(hash);
 
   const existing = await engine.getPage(imageSlug, { sourceId: opts.sourceId });
   if (opts.sourcePath && existing?.content_hash === hash) {

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { ambientQueryTopics, ambientTopicMatches } from '../src/core/facts/ambient-topics';
 import { gateWritebackTurn } from '../src/core/facts/writeback-gate';
 import { conflictsWithEvidence, gateAmbientMemoryTurn, isAmbientMemoryNoise, isShortLivedMemory } from '../src/core/facts/ambient-policy';
 
@@ -41,4 +42,32 @@ test('同一金额的不同写法保留，比例、正负、验收结论和项�
   expect(conflictsWithEvidence('海星项目已上线', '海星项目计划上线')).toBe(true);
   expect(conflictsWithEvidence('海星项目预计上线', '海星项目计划上线')).toBe(false);
   expect(conflictsWithEvidence('青山项目已验收', '白云项目已验收')).toBe(true);
+});
+
+test('多项目对照只使用对应原话，保留同项目的单位换算和进度更新', () => {
+  const evidence = '云海项目预算1,200万元，计划周五验收；松林项目预算80万元，已验收。';
+  expect(conflictsWithEvidence('云海项目预算12000000元', evidence)).toBe(false);
+  expect(conflictsWithEvidence('云海项目预算80万元', evidence)).toBe(true);
+  expect(conflictsWithEvidence('松林项目预算80万元', evidence)).toBe(false);
+  expect(conflictsWithEvidence('云海项目已验收', evidence)).toBe(true);
+  expect(conflictsWithEvidence('松林项目已验收', evidence)).toBe(false);
+  expect(conflictsWithEvidence('项目A-01已上线', '项目A-02已上线')).toBe(true);
+  expect(conflictsWithEvidence('星海项目已验收', '星海项目验收尚未通过')).toBe(true);
+  expect(conflictsWithEvidence('星海项目已验收', '星海项目尚未验收，测试已完成')).toBe(true);
+  expect(conflictsWithEvidence('星海项目已验收', '星海项目原计划周五验收，今天已验收')).toBe(false);
+  expect(conflictsWithEvidence('星海项目预算80万元', '星海项目预算暂未确定')).toBe(true);
+  expect(conflictsWithEvidence('星海项目预算80万元', '星海项目预算八十万元')).toBe(false);
+  expect(conflictsWithEvidence('用户明天出差', '我今天去杭州出差')).toBe(true);
+  expect(conflictsWithEvidence('用户今天要开会', '我今晚要开会')).toBe(false);
+  expect(conflictsWithEvidence('用户明天开会', '我今天确认明天开会')).toBe(false);
+});
+
+test('项目编号按完整边界匹配，名称后的年份不改写项目，缩写仍能找到同名指针', () => {
+  expect(ambientQueryTopics('星海项目2026年验收')).toEqual(['星海项目']);
+  expect(ambientQueryTopics('星海项目80万元的预算')).toEqual(['星海项目']);
+  expect(ambientTopicMatches('PMBrain项目进展', 'projects/pmbrain')).toBe(true);
+  expect(ambientTopicMatches('K项目进展', 'SK项目')).toBe(false);
+  expect(ambientTopicMatches('项目K-2进展', '项目K-21')).toBe(false);
+  expect(ambientTopicMatches('项目K-2与项目K-21进展', '项目K-21')).toBe(true);
+  expect(conflictsWithEvidence('白云项目已验收', '白云项目和青山项目均已验收')).toBe(false);
 });

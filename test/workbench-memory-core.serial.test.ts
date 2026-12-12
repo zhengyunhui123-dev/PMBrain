@@ -367,3 +367,58 @@ test('一次读取命中归档，明确指定项目时过滤同一页内其他�
     expect(both.map(row=>row.snippet)).toContain(facts[1]);
   } finally { engine.searchKeyword=search; engine.getPage=get; engine.executeRaw=raw; }
 }, 60000);
+
+test('中文项目事实固定题集按原始事实编号和消息逐题核对，排除同前缀编号及其他来源', async () => {
+  const questions = [
+    ['项目K-1', '项目K-1验收进展'], ['项目K-10', '项目 K-10 的验收进展'],
+    ['项目K-11', '项目K-11'], ['项目K', '项目K的验收进展'], ['项目K2', '项目K2验收进展'],
+    ['项目K21', '项目K21的验收进展'], ['K项目', 'K项目验收进展'], ['SK项目', 'SK项目验收进展'],
+    ['星海项目', '我负责的星海项目验收进展'], ['雪松项目', '雪松项目验收进展'],
+    ['项目丙', '项目丙'], ['项目丁', '项目丁的验收进展'],
+  ];
+  const gold: Array<{ id: number; query: string; fact: string; index: number }> = [];
+  for (const [index, [name, query]] of questions.entries()) {
+    const fact = name + '验收进展记录第' + (index+1) + '号';
+    const context = JSON.stringify({ conversationId: 'bench', messageId: 'source-' + index, hash: 'hash-' + index });
+    const row = await engine.insertFact({ fact, kind: 'fact', source: 'manual', context, visibility: 'world' }, { source_id: 'work' });
+    await engine.insertFact({ fact, kind: 'fact', source: 'manual', visibility: 'world' }, { source_id: 'other' });
+    gold.push({ id: Number(row.id), query, fact, index });
+  }
+  const scores = [];
+  for (const item of gold) {
+    const hits = await recallWorkbenchMemory(engine, { sourceId: 'work', query: item.query, lexicalOnly: true });
+    const rank = hits.findIndex(row => row.factId === item.id) + 1;
+    const hit = hits[rank - 1];
+    scores.push({ q: item.index + 1, rank, citation: !!hit && hit.snippet === item.fact && hit.messageId === 'source-' + item.index && hit.conversationId === 'bench',
+      wrong: hits.filter(row => row.sourceId !== 'work' || gold.some(other => other.id === row.factId && other.id !== item.id)).length });
+  }
+  console.log('MEMORY_SCOPE_EVAL', engine.kind, JSON.stringify(scores));
+  expect(scores.filter(row => row.rank !== 1 || !row.citation || row.wrong)).toEqual([]);
+}, 90000);
+
+test('多份旧归档一次补读事实出处，重复命中时引用排名靠前的有效消息', async () => {
+  const slugs = Array.from({ length: 4 }, (_, index) => 'conversations/pmbrain/old-history/page-' + index);
+  const ids: number[] = [];
+  for (const [index, slug] of slugs.entries()) {
+    const context = JSON.stringify({ sourceSlug: slug, conversationId: 'old-history', messageId: 'message-' + index });
+    const row = await engine.insertFact({ fact: '旧版归档记录' + index, context, kind: 'fact', source: 'manual', visibility: 'world' }, { source_id: 'work' });
+    ids.push(Number(row.id));
+    await engine.putPage(slug, { type: 'conversation', title: '旧版', compiled_truth: '旧版', timeline: '', frontmatter: { pmbrain_memory: true } }, { sourceId: 'work' });
+  }
+  const repeat = 'conversations/pmbrain/old-history/repeat';
+  await engine.putPage(repeat, { type: 'conversation', title: '重复', compiled_truth: '重复', timeline: '', frontmatter: {
+    pmbrain_memory: true, pmbrain_memory_fact_ids: [ids[0]], pmbrain_memory_origin: { conversationId: 'repeat', messageId: 'late' },
+  } }, { sourceId: 'work' });
+  const search = engine.searchKeyword, raw = engine.executeRaw;
+  let reads = 0;
+  try {
+    engine.searchKeyword = async () => [...slugs, repeat].map(slug => ({ source_id: 'work', slug })) as any;
+    engine.executeRaw = (async (sql: string, args?: unknown[]) => {
+      if (/FROM facts\b/i.test(sql) && /context/i.test(sql) && !/FROM pages p WHERE p.source_id/i.test(sql)) reads++;
+      return raw.call(engine, sql, args);
+    }) as typeof raw;
+    const hits = await recallWorkbenchMemory(engine, { sourceId: 'work', query: '旧档定位', lexicalOnly: true });
+    expect(hits.filter(hit => ids.includes(hit.factId!)).map(hit => hit.messageId)).toEqual(slugs.map((_, i) => 'message-' + i));
+    expect(reads).toBe(1);
+  } finally { engine.searchKeyword = search; engine.executeRaw = raw; }
+}, 60000);

@@ -173,6 +173,7 @@ export async function importOfficeFile(
     deferredOcrMaintenanceOwnerId?:number;
     runtime?:DocumentRuntime;
     rawFileHash?: string;
+    onRawFileHash?: (hash: string) => void;
     activePack?: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string> }> };
   } = {},
 ): Promise<ImportResult> {
@@ -196,6 +197,7 @@ export async function importOfficeFile(
   const ocrEnabled = !opts.checkOnly && ocrRequested;
   const deferOcr=opts.deferDocumentOcr===true&&ocrRequested;
   const rawHash = opts.rawFileHash ?? await documentFileHash(filePath,runtime);
+  opts.onRawFileHash?.(rawHash);
   const validate=async()=>{
     if(lstatSync(filePath).isSymbolicLink()||await documentFileHash(filePath,runtime)!==rawHash)throw new Error(`资料在导入期间已修改，请重新导入：${relativePath}`);
   };

@@ -1,4 +1,7 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
+import * as markdown from '../src/core/markdown.ts';
+import { importFromFile } from '../src/core/import-file.ts';
+import { expectRejection } from './helpers/await-rejection.ts';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -7,7 +10,8 @@ import { PostgresEngine } from '../src/core/postgres-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import { configureGateway, resetGateway, __setEmbedTransportForTests } from '../src/core/ai/gateway.ts';
 import { runEmbedCore } from '../src/commands/embed.ts';
-import { loadSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, pauseSearchOptimize, enqueueCapturedSearchOptimize } from '../src/product/tasks/search-optimize-store.ts';
+import { searchOptimizeRevisions } from '../src/product/tasks/search-optimize.ts';
+import { handoffImportVectorBatch, loadSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, pauseSearchOptimize, enqueueCapturedSearchOptimize } from '../src/product/tasks/search-optimize-store.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { LATEST_VERSION } from '../src/core/migrate.ts';
@@ -152,8 +156,11 @@ test('队列迁移中断后可续跑，重复回执不重复计数，手动暂�
       if (++commits === 2) throw new Error('simulated restart');
       return result;
     };
-    await expect(loadSearchOptimize(engine)).rejects.toThrow('simulated restart');
-    engine.transaction = transaction;
+    try {
+      await expectRejection(loadSearchOptimize(engine), 'simulated restart');
+    } finally {
+      engine.transaction = transaction;
+    }
     expect(await loadSearchOptimize(engine)).toMatchObject({ paused: true, done: 3, pending: 40 });
     await completeSearchOptimize(engine, 'default', 'resume-0');
     expect(await completeSearchOptimize(engine, 'default', 'resume-0')).toMatchObject({ paused: true, done: 4, pending: 39 });
@@ -179,5 +186,97 @@ test('处理期间入队新版本，旧回执不能删掉新版本，同名资�
     const next = await completeSearchOptimize(engine, 'default', slug, second.items[0].revision);
     expect(next.pending).toBe(1);
     expect(next.items[0].sourceId).toBe('another-source');
+  });
+}, 60000);
+
+test('同源 16 页向量登记按批读写，重复登记保序且缺页保留原修订', async () => {
+  await fixture(async (engine, calls) => {
+    const slugs = Array.from({ length: 16 }, (_, index) => 'vector-batch-' + index);
+    for (const slug of slugs) await engine.putPage(slug, { title: slug, type: 'note', compiled_truth: '资料 ' + slug });
+    await pauseSearchOptimize(engine, true);
+    let statements = 0;
+    const counted = Object.create(engine) as BrainEngine;
+    counted.transaction = fn => engine.transaction(tx => fn(new Proxy(tx, {
+      get(target, property) {
+        const value = Reflect.get(target, property);
+        if (!['getConfig', 'setConfig', 'getPageIdentity', 'executeRaw'].includes(String(property))) return value;
+        return (...args: unknown[]) => { statements++; return value.apply(target, args); };
+      },
+    })));
+    const first = await enqueueSearchOptimize(counted, 'default', [...slugs, slugs[0]]);
+    expect(first).toMatchObject({ pending: 16, paused: true, done: 0 });
+    expect(first.items[0].slug).toBe(slugs[0]);
+    expect(first.items[0].revision).toBeTruthy();
+    expect(statements).toBeLessThanOrEqual(5);
+    statements = 0;
+    expect((await enqueueSearchOptimize(counted, 'default', slugs)).pending).toBe(16);
+    expect(statements).toBeLessThanOrEqual(5);
+    await engine.executeRaw('UPDATE pages SET deleted_at=now() WHERE source_id=$1 AND slug=$2', ['default', slugs[0]]);
+    const next = await enqueueSearchOptimize(counted, 'default', slugs);
+    expect(next.items[0]).toEqual(first.items[0]);
+    expect((await completeSearchOptimize(engine, 'default', slugs[0], first.items[0].revision)).items[0].slug).toBe(slugs[1]);
+    expect(calls).toHaveLength(0);
+  });
+}, 60000);
+
+test('向量交接校验当前租约、轮次和文件偏移，终态只补交剩余部分', async () => {
+  await fixture(async (engine, calls) => {
+    const [job] = await engine.executeRaw<{ id: number }>(`INSERT INTO minion_jobs(name,queue,status,lock_token,lock_until,attempts_started,data)
+      VALUES ('pmbrain-product-task','pmbrain-product','active','current',now()+interval '1 minute',2,'{"importVectorsPending":true}'::jsonb) RETURNING id`);
+    const batch = { jobId: job.id, attempt: 2, sourceId: 'default', offset: 0, next: 12, finished: false, slugs: ['x'], activeToken: 'current' };
+    for (const change of [{ activeToken: null }, { activeToken: 'stale' }, { attempt: 1 }, { offset: 1 }]) {
+      expect(await handoffImportVectorBatch(engine, { ...batch, ...change })).toBe(false);
+    }
+    await engine.executeRaw("UPDATE minion_jobs SET lock_until=now()-interval '1 second' WHERE id=$1", [job.id]);
+    expect(await handoffImportVectorBatch(engine, batch)).toBe(false);
+    expect((await loadSearchOptimize(engine)).pending).toBe(0);
+    await engine.executeRaw("UPDATE minion_jobs SET lock_until=now()+interval '1 minute' WHERE id=$1", [job.id]);
+    expect(await handoffImportVectorBatch(engine, batch)).toBe(true);
+    expect(await handoffImportVectorBatch(engine, batch)).toBe(false);
+    await engine.executeRaw("UPDATE minion_jobs SET status='completed',lock_token=NULL,lock_until=NULL WHERE id=$1", [job.id]);
+    const tail = { ...batch, offset: 12, next: 21, finished: true, slugs: ['y'] };
+    expect(await handoffImportVectorBatch(engine, tail)).toBe(false);
+    expect(await handoffImportVectorBatch(engine, { ...tail, activeToken: null })).toBe(true);
+    expect((await loadSearchOptimize(engine)).pending).toBe(2);
+    const [saved] = await engine.executeRaw('SELECT data FROM minion_jobs WHERE id=$1', [job.id]);
+    expect(saved.data).toMatchObject({ importVectorsPending: false, importVectorOffset: 21 });
+    expect(calls).toHaveLength(0);
+  });
+}, 60000);
+
+test('普通 Markdown 只解析一次，路径规范化后仍按目标路径核对标题', async () => {
+  await fixture(async (engine, calls) => {
+    const parse = spyOn(markdown, 'parseMarkdown');
+    try {
+      for (const name of ['plain.md', 'Other Name.md']) {
+        const path = join(process.env.PMBRAIN_HOME!, name);
+        writeFileSync(path, '没有标题的正文 ' + name);
+        expect((await importFromFile(engine, path, name, { noEmbed: true })).status).toBe('imported');
+      }
+      expect(parse.mock.calls.map(args => args[1])).toEqual(['plain.md', 'Other Name.md', 'other-name.md']);
+      expect(calls).toHaveLength(0);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+}, 60000);
+
+test('批量版本查询沿用单页可见性，排除失效记忆、已删除页面和其他知识源', async () => {
+  await fixture(async engine => {
+    const slug = 'conversations/pmbrain/demo/item';
+    await engine.putPage(slug, { type: 'note', title: '失效记忆', compiled_truth: '模拟失效内容', frontmatter: {
+      pmbrain_memory: true, pmbrain_memory_fact_ids: [], source_ref: 'pmbrain://conversations/demo/test', id: 'test-' + 'a'.repeat(64),
+    } });
+    await engine.putPage('visible', { type: 'note', title: '有效资料', compiled_truth: '普通资料' });
+    await engine.putPage('removed', { type: 'note', title: '回收站', compiled_truth: '已删除' });
+    await engine.executeRaw('UPDATE pages SET deleted_at=now() WHERE source_id=$1 AND slug=$2', ['default', 'removed']);
+    expect(await engine.getPageIdentity(slug)).toBeNull();
+    const pages = [slug, 'removed', 'visible', 'other:visible'];
+    const revisions = await searchOptimizeRevisions(engine, 'default', pages);
+    const visible = await engine.getPageIdentity('visible');
+    if (!visible?.content_hash) throw new Error('有效页面未生成版本摘要');
+    expect(Object.keys(revisions)).toEqual(['visible']);
+    expect(revisions.visible).toBe(visible.content_hash);
+    expect(Object.keys(await searchOptimizeRevisions(engine, 'other', pages))).toEqual([]);
   });
 }, 60000);
