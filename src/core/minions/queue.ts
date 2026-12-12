@@ -492,22 +492,13 @@ export class MinionQueue {
       );
       if (rows.length === 0) return null;
 
-      // v0.15: emit child_done(outcome='cancelled') for every cancelled row
-      // that had a parent. Without this, an aggregator waiting for N
-      // child_done messages hangs forever when a child is cancelled (codex
-      // iteration 3). Also unblock any aggregator parents whose last
-      // non-terminal child we just cancelled.
+      const cancelledIds = new Set(rows.map(row => row.id as number));
       const parentIds = new Set<number>();
       for (const r of rows) {
         const childId = r.id as number;
         const parentJobId = r.parent_job_id as number | null;
         const name = r.name as string;
-        // Skip the root if it's the caller's cancel target AND has no parent.
-        // Descendants whose parent got cancelled in the same sweep still
-        // benefit from the inbox message — their parent exits waiting-children
-        // via the resolve sweep below even though the parent is itself
-        // cancelled (EXISTS guard on inbox INSERT handles it).
-        if (parentJobId == null) continue;
+        if (parentJobId == null || cancelledIds.has(parentJobId)) continue;
         parentIds.add(parentJobId);
         const childDone: ChildDoneMessage = {
           type: 'child_done',

@@ -5,7 +5,7 @@ import {setTimeout as waitForCleanup} from 'node:timers/promises';
 import type { BrainEngine } from '../../core/engine.ts';
 import { MinionQueue } from '../../core/minions/queue.ts';
 import { gbrainPath, loadConfig } from '../../core/config.ts';
-import type { SyncFileInput } from './types.ts';
+import { PRODUCT_TASK_NAME, PRODUCT_TASK_QUEUE, type SyncFileInput } from './types.ts';
 import type { ImportResult } from '../../core/import-file.ts';
 import { rowToMinionJob, type MinionJob } from '../../core/minions/types.ts';
 import { importFile, isImageFilePath } from '../../core/import-file.ts';
@@ -290,6 +290,21 @@ export class SyncFileQueue {
           AND (status IN ('delayed','paused','waiting','active','completed','dead','failed') OR (status='cancelled' AND data->>'capacityParked'='true'))
         RETURNING id`,[ids,sessionId,SYNC_FILE_QUEUE,String(sessionId)]);
       if(updated.length!==ids.length)throw new Error('同步文件任务不存在或已停止');
+    });
+  }
+
+  async deferUntilParent(sessionId: number, childId: number, token: string): Promise<'changed' | 'held' | 'stale'> {
+    return this.engine.transaction(async tx => {
+      const parents = await tx.executeRaw(`SELECT id FROM minion_jobs
+        WHERE id=$1 AND queue=$2 AND name=$3 AND status IN ('waiting','delayed')
+          AND data->'task'->>'type'='dream' FOR UPDATE`, [sessionId, PRODUCT_TASK_QUEUE, PRODUCT_TASK_NAME]);
+      if (!parents.length) return 'changed';
+      const held = await tx.executeRaw(`UPDATE minion_jobs SET status='delayed', delay_until=now()+interval '1 day',
+        lock_token=NULL, lock_until=NULL, timeout_at=NULL, attempts_started=GREATEST(attempts_started-1,0), updated_at=now()
+        WHERE id=$1 AND queue=$2 AND name=$3 AND status='active' AND lock_token=$4 AND lock_until>now()
+          AND data->>'sessionId'=$5 AND (parent_job_id IS NULL OR parent_job_id=$6) RETURNING id`,
+      [childId, SYNC_FILE_QUEUE, SYNC_FILE_TASK, token, String(sessionId), sessionId]);
+      return held.length ? 'held' : 'stale';
     });
   }
 

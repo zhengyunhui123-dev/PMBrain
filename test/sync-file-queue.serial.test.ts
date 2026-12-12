@@ -656,3 +656,78 @@ test('同一来源重复导入未变 Markdown 不取旧正文，内容更改和�
     expect((await engine.getPage(initial.slug,opts))?.compiled_truth).toContain('新正文');
   } finally { engine.getPage = get; }
 },60000);
+
+test('批量停止跳过同轮已取消的父任务，外层仍收到唯一回执并继续', async () => {
+  const queue = new MinionQueue(engine);
+  const outer = await queue.add('aggregate', {}, { queue: 'test-stop-tree' });
+  const root = await queue.add('branch', {}, { queue: 'test-stop-tree', parent_job_id: outer.id });
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children' WHERE id IN ($1,$2)", [outer.id, root.id]);
+  await engine.executeRaw(`INSERT INTO minion_jobs (name, queue, parent_job_id, status, data)
+    SELECT 'file', 'test-stop-tree', $1, 'waiting', '{}'::jsonb FROM generate_series(1,120)`, [root.id]);
+  let queries = 0;
+  const counted = new MinionQueue({
+    transaction: <T>(operation: (tx: BrainEngine) => Promise<T>) => engine.transaction(tx => {
+      const scoped = Object.create(tx) as BrainEngine;
+      scoped.executeRaw = (sql, params) => {
+        queries++;
+        return tx.executeRaw(sql, params);
+      };
+      return operation(scoped);
+    }),
+  } as BrainEngine);
+  expect((await counted.cancelJob(root.id))?.status).toBe('cancelled');
+  const [children] = await engine.executeRaw<{ n: number }>(
+    "SELECT count(*)::int n FROM minion_jobs WHERE parent_job_id=$1 AND status='cancelled'", [root.id]);
+  expect(children.n).toBe(120);
+  expect((await queue.getJob(outer.id))?.status).toBe('waiting');
+  const messages = await engine.executeRaw<{ job_id: number; payload: unknown }>(
+    'SELECT job_id,payload FROM minion_inbox WHERE job_id IN ($1,$2)', [outer.id, root.id]);
+  expect(messages).toEqual([{ job_id: outer.id, payload: {
+    type: 'child_done', child_id: root.id, job_name: 'branch', result: null, outcome: 'cancelled', error: 'cancelled',
+  } }]);
+  expect(queries).toBe(3);
+  expect(await counted.cancelJob(root.id)).toBeNull();
+  expect(queries).toBe(4);
+}, 60000);
+
+test('快速维护父任务重新排队时，先领到的文件等本轮重新放行，不暂停整批', async () => {
+  const queue = new MinionQueue(engine);
+  const parent = await queue.add('pmbrain-product-task', {
+    kind: 'dream_quick', task: { type: 'dream', input: { preset: 'quick' } },
+  }, { queue: PRODUCT_TASK_QUEUE, delay: 86400000 });
+  const child = await queue.add(SYNC_FILE_TASK, {
+    sessionId: parent.id, kind: 'sync_file',
+    task: { type: 'sync-file', input: { quickMaintenance: true, relativePath: 'held.md', options: { noEmbed: true } } },
+  }, { queue: SYNC_FILE_QUEUE, parent_job_id: parent.id, delay: 86400000 });
+  try {
+    await engine.executeRaw("UPDATE minion_jobs SET status='delayed',stalled_counter=1,delay_until=now()+interval '1 hour' WHERE id=$1", [parent.id]);
+    await engine.executeRaw("UPDATE minion_jobs SET status='waiting',delay_until=NULL WHERE id=$1", [child.id]);
+    for (let i = 0; i < 200; i++) {
+      const job = await queue.getJob(child.id);
+      if (job && !['waiting', 'active'].includes(job.status)) break;
+      await Bun.sleep(40);
+    }
+    const held = await queue.getJob(child.id);
+    expect(held?.status).toBe('delayed');
+    expect(held?.attempts_started).toBe(0);
+    expect(held?.lock_token).toBeNull();
+    expect((await queue.getJob(parent.id))?.status).toBe('delayed');
+    await runtime.close();
+    runtime = new ProductTaskRuntime(engine);
+    const files = new SyncFileQueue(engine);
+    await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='expired',lock_until=now()-interval '1 minute' WHERE id=$1", [child.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'expired')).toBe('stale');
+    expect((await queue.getJob(child.id))?.lock_token).toBe('expired');
+    await engine.executeRaw("UPDATE minion_jobs SET lock_token='fresh',lock_until=now()+interval '1 minute' WHERE id=$1", [child.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'expired')).toBe('stale');
+    expect((await queue.getJob(child.id))?.lock_token).toBe('fresh');
+    expect(await files.deferUntilParent(parent.id, child.id, 'fresh')).toBe('held');
+    await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='new-owner',lock_until=now()+interval '1 minute' WHERE id=$1", [parent.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'fresh')).toBe('changed');
+    await files.activateDuringQuickScanBatch(parent.id, 'new-owner', [child.id]);
+    expect((await queue.getJob(child.id))?.status).toBe('waiting');
+  } finally {
+    await queue.cancelJob(parent.id);
+    await runtime.start();
+  }
+}, 60000);

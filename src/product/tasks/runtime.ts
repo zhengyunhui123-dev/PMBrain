@@ -6,30 +6,31 @@ import type { BrainEngine } from '../../core/engine.ts';
 import { isExpectedDatabaseInterruptReason } from '../../core/process-cleanup.ts';
 import { MinionQueue } from '../../core/minions/queue.ts';
 import { MinionWorker } from '../../core/minions/worker.ts';
-import { MINION_DEFERRED, rowToMinionJob, type MinionJob, type MinionJobContext } from '../../core/minions/types.ts';
+import { MINION_DEFERRED, type MinionJob, type MinionJobContext } from '../../core/minions/types.ts';
 import type { ConsoleRun } from '../../commands/natural-lang/types.ts';
 import { resolveImportSourceIdForPath } from '../../commands/natural-lang/api.ts';
 import { ALL_PHASES } from '../../core/cycle.ts';
 import { assertDreamPresetAllowGenerative, assertPhasesAllowGenerative } from '../../core/model-usage.ts';
 import { TaskEngineHost } from './engine-host.ts';
-import type { DreamTaskInput, ImportTaskInput, ProductTask, TaskWorkerMessage } from './types.ts';
+import {
+  PRODUCT_TASK_QUEUE, PRODUCT_TASK_NAME as TASK_NAME, type DreamTaskInput, type ImportTaskInput,
+  type MaintenanceCheckpoint, type ProductTask, type SyncFileInput, type TaskWorkerCommand, type TaskWorkerMessage,
+} from './types.ts';
 import { removeAdminUploadTempDir } from '../../commands/pmbrain-admin-support.ts';
 import { appendTaskCheckpoint, readTaskCheckpoint, taskArtifactPath, resumeDeepOrganizeCheckpoint, resumeMaintenanceCheckpoint, retireAutomaticCapture, setMaintenanceCheckpoint } from './checkpoint.ts';
 import { DEFAULT_PRODUCT_TASK_TIMEOUT_MS, DREAM_TASK_TIMEOUT_KEY, SLEEP_INTERRUPT_REASON, isUnboundedDeepOrganize, parseTaskTimeout } from './timeout.ts';
 import { IMAGE_BACKLOG_REASON } from '../../core/pmbrain-adapters/image-ocr-policy.ts';
 import { FileProjection } from './file-projection.ts';
 import { WorkerPgliteEngine } from '../database/worker-engine.ts';
-import { TaskProgressAdapter, finishTaskProgress,applyTaskBudget } from './progress-adapter.ts';
-import { taskUsesFileQueue, usesSyncFileQueue, type DocumentOcrOverview, type SyncFileDetails, type TaskProductProgress } from '../../../shared/task-progress.ts';
+import { TaskProgressAdapter, finishTaskProgress } from './progress-adapter.ts';
+import { taskUsesFileQueue, usesSyncFileQueue, type TaskProductProgress } from '../../../shared/task-progress.ts';
 import { withDatabasePriority } from '../database/priority';
 import { SyncFileQueue, SYNC_FILE_QUEUE, SYNC_FILE_TASK } from './sync-file-queue.ts';
-import type { MaintenanceCheckpoint, SyncFileInput } from './types.ts';
 import { resolveSourceId } from '../../core/source-resolver.ts';
 import { recordSyncedGitFile, recordSyncedGitFiles, commitQuickMaintenanceSource } from './synced-git.ts';
 import { isSourceGitRepository } from '../../core/source-git.ts';
 import type { SyncResult } from '../../commands/sync.ts';
-import { maintenanceFailure } from './maintenance-orchestration.ts';
-import { claimMaintenanceCapture } from './maintenance-orchestration.ts';
+import { claimMaintenanceCapture, maintenanceFailure } from './maintenance-orchestration.ts';
 import {
   SEARCH_OPTIMIZE_JOB_KEY, SEARCH_OPTIMIZE_NOTICE, SEARCH_OPTIMIZE_PAUSED, assignSearchOptimizeAcceptance, isSearchOptimizePageMissing, vectorizationInterrupted, vectorizationRetryDelay,
   type SearchOptimizeAcceptance,
@@ -42,7 +43,7 @@ import { resolveWritebackConfig } from '../../core/facts/writeback-config';
 import { loadConfigFileOnly } from '../../core/config';
 import { withDatabaseRequest, withoutDatabaseRequest } from '../database/request-context.ts';
 import { withDeadline } from '../deadline.ts';
-import {handleTaskBudget,type TaskBudgetRequest,type TaskBudgetState} from './task-budget';
+import {handleTaskBudget,type TaskBudgetRequest} from './task-budget';
 import { BackgroundVectorizationScheduler } from './background-vectorization';
 import { documentResourcePlan } from '../../core/document/resource-policy';
 import type { BackgroundResourceSample, VectorizationSchedule } from '../../../shared/background-vectorization';
@@ -52,63 +53,11 @@ import type {TaskDatabaseStatistics} from '../../../shared/maintenance-progress'
 import {QuickVectorProgress} from './vector-progress';
 import { deepOrganizeElapsed, deepStageClosed, isStagedDeepOrganize, pauseDeepStage, type DeepRunTiming } from '../../../shared/deep-organize-progress.ts';
 
-export const PRODUCT_TASK_QUEUE = 'pmbrain-product';
-const TASK_NAME = 'pmbrain-product-task';
-const FILE_DETAIL_FIELDS = `id, COALESCE(data->'task'->'input'->'options'->>'sourceId','default') AS "sourceId",
-  data->'task'->'input'->>'relativePath' AS path,
-  CASE WHEN result->>'status' IN ('failed','partial','error') OR status IN ('dead','failed') THEN 'failed'
-    WHEN status='completed' THEN 'completed' WHEN status='active' THEN 'running' ELSE 'pending' END AS status,
-  left(COALESCE(result->>'error',error_text),2048) AS error,
-  CASE WHEN status='active' THEN progress->'product'->'activeFiles'->0 END AS activity`;
-type Progress = { product?: TaskProductProgress; output?: string; result?: Record<string, unknown>; cancelRequested?: boolean; files?: Record<string, unknown>[] };
+import { deepRunTiming, toRun, type Progress } from './run-presentation.ts';
+import { TaskRunStore } from './run-store.ts';
+import { TaskRunReader } from './run-reader.ts';
 
-function deepRunTiming(job: MinionJob, endedAt: Date | null): DeepRunTiming {
-  const saved = job.data.deepTiming as DeepRunTiming | undefined;
-  const timing = saved ?? { elapsedMs: 0, activeSince: job.started_at?.getTime() ?? null };
-  return endedAt ? { elapsedMs: deepOrganizeElapsed(timing, endedAt.getTime()), activeSince: null } : timing;
-}
-
-function toRun(job: MinionJob, stopping = false): ConsoleRun {
-  const progress = (job.progress ?? {}) as Progress;
-  const settled = !['waiting', 'active', 'delayed', 'waiting-children'].includes(job.status);
-  const savedResult = settled ? job.result ?? progress.result : undefined;
-  const failure = settled && String(job.data.kind).startsWith('dream_') ? maintenanceFailure(savedResult) : null;
-  const heldPartial = failure === null && !!savedResult && typeof savedResult === 'object' && (savedResult as { status?: string }).status === 'partial';
-  const adapter = new TaskProgressAdapter(String(job.data.kind), progress.product);
-  if (!progress.product) adapter.write(progress.output ?? '');
-  const task = job.data.task as ProductTask;
-  if(task?.type==='embed'&&task.input.quickVector&&!adapter.view.vectorTotals&&job.data.initialVectorTotals)adapter.view.vectorTotals=job.data.initialVectorTotals as TaskProductProgress['vectorTotals'];
-  const searchOptimize = task?.type === 'embed' && (task.input.searchOptimize === true || task.input.quickVector === true);
-  const status: ConsoleRun['status'] = stopping ? 'running' : failure ? 'failed' : job.status === 'completed' || (heldPartial && ['failed', 'dead'].includes(job.status)) ? 'completed'
-    : job.status === 'cancelled' ? 'cancelled' : searchOptimize && job.status === 'paused' ? 'paused'
-    : ['dead', 'failed', 'paused'].includes(job.status) ? 'failed'
-    : ['active', 'waiting-children'].includes(job.status) ? 'running' : 'queued';
-  const endedAt = job.finished_at ?? (['completed', 'cancelled', 'dead', 'failed', 'paused'].includes(job.status) ? job.updated_at : null);
-  const deepTiming = task?.type === 'dream' && isStagedDeepOrganize(task.input) ? deepRunTiming(job, endedAt) : undefined;
-  adapter.view.relations = { available: Object.hasOwn(job.data, 'relations'), total: Object.keys((job.data.relations ?? {}) as object).length };
-  adapter.view.gitResults = Object.values(job.data.gitResults ?? {});
-  if (searchOptimize && status === 'running' && job.data.searchOptimizePause === 'manual') {
-    adapter.view.stage = '正在暂停，当前批次保存后停止';
-  }
-  if(job.data.taskBudget){const {reservations,pendingPricing,exemptReservations,...budget}=job.data.taskBudget as TaskBudgetState;adapter.view.budget=budget;}
-  if (task?.type === 'import') adapter.view.material = { ...adapter.view.material,
-    name: (task.input.ocrOnly?.relativePath??task.input.path).split(/[\\/]/).filter(Boolean).at(-1) ?? task.input.path,
-    sourceId: task.input.sourceId ?? 'default', directory: task.input.directory === true,
-  };
-  return {
-    product: finishTaskProgress(adapter.view, status, job.result ?? progress.result, failure ?? job.error_text, (job.finished_at ?? job.updated_at).getTime()),
-    id: `task-${job.id}`, kind: String(job.data.kind), command: [], status,
-    ...(searchOptimize ? { searchOptimize: true } : {}),
-    trigger: job.data.trigger === 'scheduled' ? 'scheduled' : 'manual',
-    stdout: progress.output ?? '', stderr: '', error: stopping ? '正在停止任务…' : failure ?? job.error_text,
-    exitCode: status === 'completed' ? 0 : ['failed', 'cancelled'].includes(status) ? 1 : null,
-    startedAt: (job.started_at ?? job.created_at).toISOString(),
-    completedAt: job.finished_at?.toISOString() ?? null,
-    durationMs: deepTiming && endedAt ? deepTiming.elapsedMs : job.finished_at ? job.finished_at.getTime() - (job.started_at ?? job.created_at).getTime() : null,
-    ...(deepTiming ? { deepTiming } : {}),
-    result: task?.type === 'assistant' ? { assistantId: task.input.assistantId, conversationId: task.input.conversationId, ...((job.result ?? progress.result) as Record<string, unknown> ?? {}) } : job.result ?? progress.result,
-  };
-}
+export { PRODUCT_TASK_QUEUE };
 
 export class ProductTaskRuntime {
   private queue: MinionQueue;
@@ -121,7 +70,7 @@ export class ProductTaskRuntime {
   private stoppingSessions = new Map<number, Promise<void>>();
   private stopAcknowledgements = new Map<number, Promise<void>>();
   private stopIntents = new Set<number>();
-  private fileProjection = new FileProjection();
+  private readonly fileProjection: FileProjection;
   private databaseStatistics=new Map<number,TaskDatabaseStatistics>();
   private recoveringOwner: Promise<void> | null = null;
   private dirtyFiles = new Map<number,Set<number>>();
@@ -137,12 +86,8 @@ export class ProductTaskRuntime {
   private stopped = false;
   private paused = false;
   private failure: Error | null = null;
-  private cached: ConsoleRun[] = [];
-  private refreshingRuns: Promise<void> | null = null;
-  private ocrOverviewCache: DocumentOcrOverview | null = null;
-  private ocrOverviewRefreshing: Promise<void> | null = null;
-  private ocrOverviewAt = 0;
-  private ocrOverviewError: string | null = null;
+  private readonly runStore: TaskRunStore;
+  private readonly runs: TaskRunReader;
   private executions = new Map<number, { background?: boolean; detached?: boolean; pause?: () => void; cancel: (reason?:string) => void; done: Promise<unknown>; run: () => ConsoleRun; ownsLockedTransaction: () => boolean; adjust:(constrained:boolean)=>void }>();
   private assistantAsides = new Map<number, { cancel: (reason?: string) => void; done: Promise<void>; outcome?: { ok: true; value: unknown } | { ok: false; error: unknown } }>();
   private cancelledExecutions = new WeakSet<object>();
@@ -181,6 +126,17 @@ export class ProductTaskRuntime {
     const memoryOptions={maxRssMb:0};
     this.queue = new MinionQueue(engine);
     this.fileQueue = new SyncFileQueue(engine,job=>this.fileProjection.record(job),id=>!this.stopIntents.has(id)&&!this.paused&&!this.stopped,this.resources);
+    this.runStore = new TaskRunStore(engine, this.queue);
+    this.runs = new TaskRunReader(this.runStore, this.fileProjection, this.fileQueue, {
+      executions: this.executions,
+      sessionViews: this.sessionViews,
+      stoppingSessions: this.stoppingSessions,
+      stopIntents: this.stopIntents,
+      fileSessions: this.fileSessions,
+      isRecovering: () => !!this.recoveringOwner,
+      isStopped: () => this.stopped,
+      onSettled: id => this.sessionViews.delete(id),
+    });
     this.fileWorker = new MinionWorker(engine, { ...memoryOptions, queue: SYNC_FILE_QUEUE, concurrency: engine.kind==='pglite'?1:2, pollInterval: 100, healthCheckInterval: 0, lockDuration: 30_000, stalledInterval: 5000, ownsLockedTransaction: id => this.executions.get(id)?.ownsLockedTransaction() === true });
     this.fileWorker.on('job-finished', (job:MinionJob)=>{
       if(this.stopped||this.paused)return;
@@ -198,7 +154,12 @@ export class ProductTaskRuntime {
       if(!this.dirtyFiles.has(sessionId))this.dirtyFiles.set(sessionId,new Set());
       this.dirtyFiles.get(sessionId)!.add(context.id);
       try {
-        const parent = await this.queue.getJob(sessionId);
+        let parent = await this.queue.getJob(sessionId);
+        if (parent?.queue === PRODUCT_TASK_QUEUE && ['waiting', 'delayed'].includes(parent.status) && context.lockToken) {
+          const decision = await this.fileQueue.deferUntilParent(sessionId, context.id, context.lockToken);
+          if (decision !== 'changed' || !await context.isActive()) return MINION_DEFERRED;
+          parent = await this.queue.getJob(sessionId);
+        }
         const parentTask = parent?.data.task as ProductTask;
         const childTask = context.data.task as ProductTask;
         const inlineFile = childTask?.type === 'sync-file' && childTask.input.quickMaintenance === true;
@@ -277,7 +238,7 @@ export class ProductTaskRuntime {
       WHERE queue=$1 AND name=$2 AND data->>'importVectorsPending'='true'`, [PRODUCT_TASK_QUEUE, TASK_NAME]);
     for (const job of pendingImports) this.pendingImportVectors.add(job.id);
     await this.listRuns();
-    await this.hydrateFiles(this.cached.filter(run => taskUsesFileQueue(run.kind) && ['running','queued'].includes(run.status)).map(run => Number(run.id.slice(5))));
+    await this.hydrateFiles(this.runs.activeFileRunIds());
     await this.clearImageBacklog();
     this.fileLoop = withDatabasePriority(2, () => this.fileWorker.start()).catch(error => { this.failure = error instanceof Error ? error : new Error(String(error)); console.error('[tasks] file worker stopped:', error); });
     this.loop = withDatabasePriority(3, () => this.worker.start()).catch(error => {
@@ -308,7 +269,7 @@ export class ProductTaskRuntime {
     });
     const run = toRun(job);
     if(task.type === 'dream' && usesSyncFileQueue(task.input))this.fileProjection.seed(job.id,[]);
-    this.cached = [run, ...this.cached.filter(row => row.id !== run.id)].slice(0, 120);
+    this.runs.remember(run);
     return run;
   }
 
@@ -716,134 +677,16 @@ export class ProductTaskRuntime {
     return this.submit({ type: 'sync', input: { sourceId } }, 'sync_all', undefined, sourceId ? 'scheduled' : 'manual');
   }
 
-  async files(id: string, after = 0): Promise<SyncFileDetails | null> {
-    if (!/^task-\d+$/.test(id) || !Number.isSafeInteger(after) || after < 0) return null;
-    const projected=this.fileProjection.details(Number(id.slice(5)),after);
-    if (projected) return projected;
-    if (this.recoveringOwner) return null;
-    const parent = await this.queue.getJob(Number(id.slice(5)));
-    if (parent?.queue !== PRODUCT_TASK_QUEUE || parent.name !== TASK_NAME) return null;
-    const rows = await this.engine.executeRaw<SyncFileDetails['rows'][number]>(
-      `SELECT * FROM (
-         SELECT DISTINCT ON ("sourceId", path) ${FILE_DETAIL_FIELDS}
-         FROM minion_jobs WHERE queue=$1 AND (parent_job_id=$2 OR (parent_job_id IS NULL AND data->>'sessionId'=$2::int::text))
-           AND id>$3::bigint AND data->>'superseded' IS DISTINCT FROM 'true'
-         ORDER BY "sourceId", path, id DESC
-       ) AS files ORDER BY id LIMIT 51`, [SYNC_FILE_QUEUE, parent.id, after]);
-    return { rows: rows.slice(0,50), next: rows.length > 50 ? rows[49].id : null, updatedAt: parent.updated_at.toISOString() };
-  }
-
-  async listRuns(): Promise<ConsoleRun[]> {
-    if (this.recoveringOwner) return this.cachedRuns();
-    if (this.executions.size) {
-      if (!this.refreshingRuns) {
-        this.refreshingRuns = withDatabasePriority(3, () => this.historyJobs())
-          .then(jobs => { this.cached = jobs.map(job => toRun(job)); })
-          .catch(error => console.error('[tasks] history read failed:', error instanceof Error ? error.message : error))
-          .finally(() => { this.refreshingRuns = null; });
-      }
-      return this.cachedRuns();
-    }
-    this.cached = (await this.historyJobs())
-      .map(job => toRun(job, job.status === 'cancelled' && this.executions.has(job.id)));
-    return this.cached;
-  }
-
-  async documentOcrOverview(): Promise<DocumentOcrOverview> {
-    const [row]=await this.engine.executeRaw<{total:number;queued:number;running:number;completed:number;failed:number;cancelled:number;latest_at:Date|string|null;latest_completed_at:Date|string|null}>(`SELECT count(*)::int total,
-      count(*) FILTER (WHERE status IN ('waiting','delayed'))::int queued,
-      count(*) FILTER (WHERE status IN ('active','waiting-children'))::int running,
-      count(*) FILTER (WHERE status='completed')::int completed,
-      count(*) FILTER (WHERE status IN ('failed','dead','paused'))::int failed,
-      count(*) FILTER (WHERE status='cancelled')::int cancelled,
-      max(created_at) latest_at,max(finished_at) FILTER (WHERE status='completed') latest_completed_at FROM minion_jobs WHERE queue=$1 AND name=$2`,[DOCUMENT_OCR_QUEUE,DOCUMENT_OCR_TASK]);
-    return {total:Number(row.total),queued:Number(row.queued),running:Number(row.running),completed:Number(row.completed),failed:Number(row.failed),cancelled:Number(row.cancelled),latestAt:row.latest_at?new Date(row.latest_at).toISOString():null,latestCompletedAt:row.latest_completed_at?new Date(row.latest_completed_at).toISOString():null};
-  }
-
-  cachedDocumentOcrOverview(): DocumentOcrOverview | null { return this.ocrOverviewCache; }
-  cachedDocumentOcrError(): string | null { return this.ocrOverviewError; }
-
-  refreshDocumentOcrOverview(): void {
-    if(this.stopped||this.recoveringOwner||this.ocrOverviewRefreshing||Date.now()-this.ocrOverviewAt<5000)return;
-    this.ocrOverviewRefreshing=withDatabasePriority(3,()=>this.documentOcrOverview())
-      .then(overview=>{this.ocrOverviewCache=overview;this.ocrOverviewError=null;this.ocrOverviewAt=Date.now();})
-      .catch(error=>{this.ocrOverviewError=error instanceof Error?error.message:String(error);this.ocrOverviewAt=Date.now();console.error('[tasks] OCR overview:',this.ocrOverviewError);})
-      .finally(()=>{this.ocrOverviewRefreshing=null;});
-  }
-
-  async documentOcrRuns(options:{before?:number|null;limit?:number}={}):Promise<{rows:ConsoleRun[];next:number|null}>{
-    const before=options.before??null,limit=options.limit??50;
-    if(before!==null&&(!Number.isSafeInteger(before)||before<=0)||!Number.isSafeInteger(limit)||limit<1||limit>100)throw new Error('无效的识图任务分页');
-    const rows=await this.engine.executeRaw<Record<string,unknown>>(`SELECT * FROM minion_jobs WHERE queue=$1 AND name=$2 AND ($3::bigint IS NULL OR id<$3) ORDER BY id DESC LIMIT $4`,[DOCUMENT_OCR_QUEUE,DOCUMENT_OCR_TASK,before,limit+1]);
-    const jobs=rows.map(rowToMinionJob),selected=jobs.slice(0,limit);
-    return {rows:selected.map(job=>this.executions.get(job.id)?.run()??toRun(job)),next:jobs.length>limit?selected.at(-1)!.id:null};
-  }
-
-  private async historyJobs(){
-    const [ordinary,ocr]=await Promise.all([this.queue.getJobs({queue:PRODUCT_TASK_QUEUE,name:TASK_NAME,limit:100}),this.queue.getJobs({queue:DOCUMENT_OCR_QUEUE,name:DOCUMENT_OCR_TASK,limit:20})]);
-    return this.refreshOcrProgress([...ordinary,...ocr].sort((a,b)=>b.created_at.getTime()-a.created_at.getTime()));
-  }
-  private async refreshOcrProgress(jobs:MinionJob[]){
-    const ids=[...new Set(jobs.flatMap(job=>Array.isArray(job.result?.ocrTaskIds)?job.result.ocrTaskIds as number[]:[]))];
-    if(!ids.length)return jobs;
-    const rows=await this.engine.executeRaw<{id:number;status:string;pending:number}>(`SELECT j.id,j.status,CASE WHEN j.status='completed' THEN 0 ELSE GREATEST(COALESCE((p.frontmatter->>'document_ocr_failed')::int,0)+COALESCE((p.frontmatter->>'document_ocr_skipped')::int,0),1) END pending
-      FROM minion_jobs j LEFT JOIN pages p ON p.slug=j.data->'task'->'input'->'ocrOnly'->>'slug' AND p.source_id=j.data->'task'->'input'->>'sourceId' AND p.frontmatter->>'raw_sha256'=j.data->'task'->'input'->'ocrOnly'->>'hash' AND p.deleted_at IS NULL WHERE j.id=ANY($1::int[])`,[ids]);
-    const states=new Map(rows.map(row=>[row.id,row]));
-    return jobs.map(job=>{
-      if(!Array.isArray(job.result?.ocrTaskIds))return job;
-      const selected=(job.result.ocrTaskIds as number[]).map(id=>states.get(id));
-      return {...job,result:{...job.result,ocrPending:selected.reduce((sum,row)=>sum+(row?.pending??1),0),ocrFailed:selected.filter(row=>!row||['failed','dead','paused','cancelled'].includes(row.status)).length}};
-    });
-  }
-
-  cachedRuns(): ConsoleRun[] {
-    const live = [...this.executions.entries()].map(([id,execution]) => this.stopIntents.has(id)?this.sessionViews.get(id)??execution.run():execution.run()).filter(run => run.kind !== 'sync_file');
-    live.push(...[...this.sessionViews.values()].filter(run => !live.some(row => row.id === run.id)
-      && (this.stoppingSessions.has(Number(run.id.slice(5))) || !this.cached.some(row=>row.id===run.id && ['completed','cancelled'].includes(row.status)))));
-    for (const run of live) {
-      const saved = this.cached.find(item=>item.id===run.id)?.product;
-      if(run.product && saved) {run.product.relations=saved.relations;run.product.gitResults=saved.gitResults;if(saved.budget&&(saved.budget.revision??0)>(run.product.budget?.revision??0))applyTaskBudget(run.product,saved.budget);}
-    }
-    for (const run of live) if (run.product && taskUsesFileQueue(run.kind)) run.product.activeFiles = this.fileProjection.active(Number(run.id.slice(5)));
-    return [...live, ...this.cached.filter(row => !live.some(run => run.id === row.id))]
-      .sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 120);
-  }
-
-  async getRun(id: string): Promise<ConsoleRun | null> {
-    if (!/^task-\d+$/.test(id)) return null;
-    const stopping = this.sessionViews.get(Number(id.slice(5)));
-    if (stopping && this.stopIntents.has(Number(id.slice(5)))) return stopping;
-    const execution = this.executions.get(Number(id.slice(5)));
-    if (execution) {
-      const live = execution.run();
-      if (!this.refreshingRuns) {
-        this.refreshingRuns = withDatabasePriority(3, () => this.queue.getJob(Number(id.slice(5))))
-          .then(job => { if (job) this.cached = [toRun(job), ...this.cached.filter(run => run.id !== id)].slice(0,120); })
-          .catch(error => console.error('[tasks] status read failed:', error instanceof Error ? error.message : error))
-          .finally(() => { this.refreshingRuns = null; });
-      }
-      const saved = this.cached.find(run => run.id === id)?.product;
-      if (saved && live.product) { live.product.relations=saved.relations; live.product.gitResults=saved.gitResults;if(saved.budget&&(saved.budget.revision??0)>(live.product.budget?.revision??0))applyTaskBudget(live.product,saved.budget); }
-      return live;
-    }
-    const session = this.sessionViews.get(Number(id.slice(5)));
-    if (session && (this.stoppingSessions.has(Number(id.slice(5))) || session.status==='failed'
-      || (['running','queued'].includes(session.status) && [...this.fileSessions.values()].includes(Number(id.slice(5)))))) {
-      if(session.product)session.product.activeFiles=this.fileProjection.active(Number(id.slice(5)));
-      return session;
-    }
-    if (this.recoveringOwner) return this.cachedRuns().find(run => run.id === id) ?? null;
-    const job = await this.queue.getJob(Number(id.slice(5)));
-    if (!job||!(job.queue===PRODUCT_TASK_QUEUE&&job.name===TASK_NAME||job.queue===DOCUMENT_OCR_QUEUE&&job.name===DOCUMENT_OCR_TASK)) return null;
-    const [resolved]=await this.refreshOcrProgress([job]);
-    const run = toRun(resolved, job.status === 'cancelled' && this.executions.has(job.id));
-    if (run.product?.deep?.stages.some(stage => stage.id === 'sync') && !run.product.syncFiles) {
-      const counts = await this.fileQueue.counts(job.id);
-      if (counts.total) run.product.syncFiles = counts;
-    }
-    if(!['running','queued'].includes(run.status))this.sessionViews.delete(job.id);
-    this.cached = [run, ...this.cached.filter(row => row.id !== run.id)].slice(0, 120);
-    return run;
+  files(id: string, after = 0) { return this.runs.files(id, after); }
+  listRuns() { return this.runs.listRuns(); }
+  cachedRuns() { return this.runs.cachedRuns(); }
+  getRun(id: string) { return this.runs.getRun(id); }
+  documentOcrOverview() { return this.runs.documentOcrOverview(); }
+  cachedDocumentOcrOverview() { return this.runs.cachedDocumentOcrOverview(); }
+  cachedDocumentOcrError() { return this.runs.cachedDocumentOcrError(); }
+  refreshDocumentOcrOverview() { this.runs.refreshDocumentOcrOverview(); }
+  documentOcrRuns(options: { before?: number | null; limit?: number } = {}) {
+    return this.runs.documentOcrRuns(options);
   }
 
   async cancel(id: string): Promise<ConsoleRun | null> {
@@ -868,10 +711,10 @@ export class ProductTaskRuntime {
       this.cancelTracked(jobId, reason);
       for (const [child, owner] of this.fileSessions) if (owner === jobId) this.cancelTracked(child, reason);
       await this.stopAcknowledgements.get(jobId);
-      return this.sessionViews.get(jobId) ?? this.cached.find(run => run.id === id) ?? null;
+      return this.sessionViews.get(jobId) ?? this.runs.findCached(id) ?? null;
     }
     const view = this.executions.get(jobId)?.run() ?? this.sessionViews.get(jobId)
-      ?? this.cached.find(run => run.id === id)
+      ?? this.runs.findCached(id)
       ?? await withDeadline(this.getRun(id), 1000, '数据库未及时响应，无法确认该任务的状态');
     if (!view || !['running','queued'].includes(view.status)) return view;
     this.stopIntents.add(jobId);
@@ -1185,7 +1028,7 @@ export class ProductTaskRuntime {
     let settleResolve!: (value: unknown) => void;
     let settleReject!: (error: Error) => void;
     const result = new Promise<unknown>((resolve, reject) => { settleResolve = resolve; settleReject = reject; });
-    const send = (message: unknown) => {
+    const send = (message: TaskWorkerCommand) => {
       if (threadExited || threadClosing) return;
       try { thread.postMessage(message); }
       catch (error) {
@@ -1539,7 +1382,7 @@ export class ProductTaskRuntime {
     flush = setInterval(() => {if(progressDirty&&Date.now()-lastPersistedAt>=5000)void persist().catch(settleReject);}, 1000);
     const skipBudget = quickTimeoutOwner !== undefined && structuredTask.type === 'sync-file' && structuredTask.input.options.noEmbed === true
       && structuredTask.input.options.documentOcr !== true && structuredTask.input.modelMayRun !== true;
-    send({ type: 'start', kind: this.engine.kind, task: record.data.task, ownerJobId: context.id, ownerToken:record.lock_token, constrained:this.localPressure||this.externalPressure, skipBudget });
+    send({ type: 'start', kind: this.engine.kind, task: structuredTask, ownerJobId: context.id, ownerToken:record.lock_token, constrained:this.localPressure||this.externalPressure, skipBudget });
     let importVectorsQueued = false;
     const queueImportVectors = async () => {
       if (importVectorsQueued) return;
@@ -1857,8 +1700,7 @@ export class ProductTaskRuntime {
     await this.importVectorHandoff;
     await this.searchOptimizeResume;
     await Promise.all([...this.idleFileThreads.splice(0),...this.idleMaintenanceThreads.splice(0)].map(thread => thread.terminate()));
-    await this.refreshingRuns;
-    await this.ocrOverviewRefreshing;
+    await this.runs.drain();
     await Promise.allSettled([...this.executions.values()].map(execution => execution.done));
     this.databaseStatistics.clear();
     if (interrupted.length) {
@@ -1974,7 +1816,7 @@ export class ProductTaskRuntime {
       }
     }
     this.sessionViews.set(id, run);
-    this.cached = [run, ...this.cached.filter(row => row.id !== run.id)].slice(0, 120);
+    this.runs.remember(run);
   }
 
   private scheduleSessionRefresh(id: number, file?: string) {
@@ -2054,7 +1896,7 @@ export class ProductTaskRuntime {
       ...(timing ? { deepTiming: timing, durationMs: timing.elapsedMs } : {}),
       product: original.product ? finishTaskProgress(original.product, status, original.result, reason ?? null) : undefined };
     this.sessionViews.set(id, finished);
-    this.cached = [finished, ...this.cached.filter(run => run.id !== original.id)].slice(0, 120);
+    this.runs.remember(finished);
   }
 
   private async recoverStoppedDatabase(): Promise<void> {
@@ -2128,10 +1970,7 @@ export class ProductTaskRuntime {
       const seen=dirtyOnly?null:new Set<number>();
       let after=0;
       for(;;){
-        const rows=await this.engine.executeRaw<SyncFileDetails['rows'][number]>(
-          `SELECT ${FILE_DETAIL_FIELDS}
-           FROM minion_jobs WHERE queue=$1 AND (parent_job_id=$2 OR (parent_job_id IS NULL AND data->>'sessionId'=$2::int::text)) AND id>$3
-             AND data->>'superseded' IS DISTINCT FROM 'true' AND ($4::bigint[] IS NULL OR id=ANY($4::bigint[])) ORDER BY id LIMIT 200`,[SYNC_FILE_QUEUE,id,after,selected]);
+        const rows = await this.runStore.fileBatch(id, after, selected);
           this.fileProjection.seed(id,rows,dirtyOnly);
           if(seen)for(const row of rows)seen.add(row.id);
           await this.fileProjection.flush();

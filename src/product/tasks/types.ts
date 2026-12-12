@@ -2,6 +2,9 @@ import type { CyclePhase } from '../../core/cycle.ts';
 import type { PhaseResult } from '../../core/cycle.ts';
 import type { SyncFileOptions } from '../../core/sync-file-runtime.ts';
 
+export const PRODUCT_TASK_QUEUE = 'pmbrain-product';
+export const PRODUCT_TASK_NAME = 'pmbrain-product-task';
+
 export interface SyncFileInput {
   path: string;
   relativePath: string;
@@ -92,3 +95,11 @@ export type TaskWorkerMessage =
   | { type: 'log'; text: string }
   | { type: 'result'; result: Record<string, unknown> }
   | { type: 'error'; error: string; result?: Record<string, unknown> };
+
+export type TaskWorkerReply = { id: number; error?: string; value?: unknown };
+
+export type TaskWorkerCommand =
+  | { type: 'start'; task: ProductTask; kind: import('../../core/engine.ts').BrainEngine['kind']; ownerJobId: number; ownerToken?: string | null; constrained: boolean; skipBudget: boolean }
+  | { type: 'cancel'; reason: string }
+  | { type: 'resource-pressure'; constrained: boolean }
+  | ({ type: 'reply' } & TaskWorkerReply);
