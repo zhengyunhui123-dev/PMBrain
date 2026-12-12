@@ -38,7 +38,7 @@ export function mergePolledConversation(current: WorkbenchConversation | undefin
     }),
   };
 }
-export function useWorkbench({ serviceReady = true, databaseReady = true, surface = 'workbench' }: { serviceReady?: boolean; databaseReady?: boolean; surface?: 'home' | 'workbench' } = {}) {
+export function useWorkbench({ serviceReady = true, surface = 'workbench' }: { serviceReady?: boolean; surface?: 'home' | 'workbench' } = {}) {
   const [rows, setRows] = useState<ConversationRow[]>([]);
   const [models, setModels] = useState<WorkbenchModel[]>([]);
   const [modelsLoaded, setModelsLoaded] = useState(false);
@@ -158,8 +158,6 @@ export function useWorkbench({ serviceReady = true, databaseReady = true, surfac
   };
   const send = async (text: string, retry = false, editMessageId?: string, files?: { id: string; name: string; file?: File; saved?: boolean; mime?: string }[], attachmentsHydrated = false) => {
     if (pending || !serviceReady) return false;
-    const useKnowledge = knowledge;
-    if (useKnowledge && !databaseReady) { setError('知识库正在准备，请取消勾选知识库后进行普通对话。'); return false; }
     setPending(true); setError('');
     let createdId: string | undefined;
     try {
@@ -167,13 +165,13 @@ export function useWorkbench({ serviceReady = true, databaseReady = true, surfac
       if (!id) {
         const opened = await workbenchRequest<{ conversation: WorkbenchConversation | null }>('/conversations/open', { assistantId: assistantRef.current });
         if (opened.conversation) { id = opened.conversation.id; active.current = id; setConversation(opened.conversation); }
-        else { const created = await workbenchRequest<WorkbenchConversation>('/conversations', { model, knowledge: useKnowledge, assistantId: assistantRef.current }); id = created.id; createdId = id; active.current = id; setConversation(created); }
+        else { const created = await workbenchRequest<WorkbenchConversation>('/conversations', { model, knowledge, assistantId: assistantRef.current }); id = created.id; createdId = id; active.current = id; setConversation(created); }
       }
       const attachments = files ? await Promise.all(files.map(file => filePayload(file))) : undefined;
       const attachmentFields = editMessageId
         ? { editMessageId, attachments: attachments ?? [], attachmentsHydrated }
         : (attachments?.some(item => item.data || item.keep) ? { attachments } : {});
-      const next = await workbenchRequest<WorkbenchConversation>(`/conversations/${id}/messages`, { text, model, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, knowledge: useKnowledge, retry, ...attachmentFields });
+      const next = await workbenchRequest<WorkbenchConversation>(`/conversations/${id}/messages`, { text, model, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, knowledge, retry, ...attachmentFields });
       if (active.current === id) setConversation(next);
       try { await refresh(); } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
       return id;
