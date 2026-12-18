@@ -1,3 +1,4 @@
+import { currentMemoryPageSql } from './memory-projections.ts';
 import { createHash } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
 import { finalizeEntityIngest,type EntityIngestContext } from './entity-ingest-workflow.ts';
@@ -35,18 +36,28 @@ export function quickCaptureReceipt(receipt:CaptureReceipt,sourceId:string):Capt
     ingest_entities:allowed.map(item=>({slug:item.proof!.slug,sourceId:item.proof!.sourceId})),capture_proof:proofs.filter(proof=>selected.has(`${proof.sourceId}:${proof.slug}`))};
 }
 
-export async function captureReceiptProof(engine:BrainEngine,context:EntityIngestContext,entities:EntityReference[]):Promise<EntityProof[]>{
-  const proofs:EntityProof[]=[];
-  for(const entity of entities){
-    const page=await engine.getPage(entity.slug,{sourceId:entity.sourceId});
-    if(!page||page.deleted_at)throw new Error('实体识别回执目标已改变');
-    const rows=Array.isArray(page.frontmatter.pmbrain_ingest_provenance)?page.frontmatter.pmbrain_ingest_provenance as Array<Record<string,unknown>>:[];
-    const [revision]=await engine.executeRaw<{revision:string}>('SELECT knowledge_revision::text revision FROM pages WHERE id=$1',[page.id]);
-    proofs.push({...entity,id:page.id,title:page.title,type:page.type,aliases:aliases(page.frontmatter.aliases),revision:revision!.revision,
-      lines:rows.filter(record=>record.sourceId===context.sourceId&&record.slug===context.slug&&record.pageId===String(context.pageId)
-        &&record.chunkHash===hash(context.chunkBody)).map(record=>String(record.line))});
-  }
-  return proofs;
+type ProofRow = {
+  id: number; source_id: string; slug: string; title: string; type: string; revision: string;
+  aliases: unknown; provenance: unknown;
+};
+
+export async function captureReceiptProof(engine: BrainEngine, context: EntityIngestContext, entities: EntityReference[]): Promise<EntityProof[]> {
+  if (!entities.length) return [];
+  const targets = await engine.executeRaw<ProofRow>(
+    `SELECT p.id,p.source_id,p.slug,p.title,p.type,p.knowledge_revision::text AS revision,
+            p.frontmatter->'aliases' AS aliases,p.frontmatter->'pmbrain_ingest_provenance' AS provenance
+       FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS requested(source_id,slug,ord)
+       JOIN pages p ON p.source_id=requested.source_id AND p.slug=requested.slug
+      WHERE p.deleted_at IS NULL ${entities.some(row=>row.slug.startsWith('conversations/pmbrain/')) ? `AND ${currentMemoryPageSql('p')}` : ''}
+      ORDER BY requested.ord`, [entities.map(row=>row.sourceId),entities.map(row=>row.slug)]);
+  if (targets.length !== entities.length) throw new Error('实体识别回执目标已改变');
+  const chunkHash = hash(context.chunkBody);
+  return targets.map((page, index) => {
+    const rows = Array.isArray(page.provenance) ? page.provenance as Record<string,unknown>[] : [];
+    return { ...entities[index], id:page.id, title:page.title, type:page.type, aliases:aliases(page.aliases), revision:page.revision,
+      lines:rows.filter(record=>record.sourceId===context.sourceId && record.slug===context.slug && record.pageId===String(context.pageId)
+        && record.chunkHash===chunkHash).map(record=>String(record.line)) };
+  });
 }
 
 export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityIngestContext,receipt:CaptureReceipt,duplicateOf?:EntityIngestContext):Promise<{entities:EntityReference[];links:number;rebound:boolean;unresolved?:unknown[]}|null>{
@@ -63,27 +74,54 @@ export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityInges
           FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`,[duplicateOf.slug,duplicateOf.sourceId]);
         if(!original||original.id!==duplicateOf.pageId||original.body!==duplicateOf.body||original.incarnation!==duplicateOf.sourceIncarnation)throw new UnrecoverableError('cached original document changed');
       }
-      for(const proof of receipt.capture_proof!){
-        if(![context.sourceId,'default'].includes(proof.sourceId))throw new Error('实体识别回执越过 Source 边界');
-        await tx.executeRaw('SELECT id FROM pages WHERE id=$1 FOR UPDATE',[proof.id]);
-        const page=await tx.getPage(proof.slug,{sourceId:proof.sourceId});
-        if(!page||page.deleted_at||page.id!==proof.id||page.title!==proof.title||page.type!==proof.type||aliases(page.frontmatter.aliases)!==proof.aliases)throw new UnrecoverableError('cached entity identity changed');
-        const lines=new Set(`${page.compiled_truth}\n${page.timeline}`.split('\n').map(hash));
-        if(proof.lines.some(line=>!lines.has(line)))throw new UnrecoverableError('cached entity facts changed');
-        if(proof.lines.length===0){
-          const [revision]=await tx.executeRaw<{revision:string}>('SELECT knowledge_revision::text revision FROM pages WHERE id=$1',[proof.id]);
-          if(revision?.revision!==proof.revision)throw new UnrecoverableError('cached entity revision changed');
-        }
-        const records=Array.isArray(page.frontmatter.pmbrain_ingest_provenance)?page.frontmatter.pmbrain_ingest_provenance as Array<Record<string,unknown>>:[];
-        const next=records.map(record=>proof.lines.includes(String(record.line))&&record.sourceId===context.sourceId&&record.slug===context.slug&&record.pageId===String(context.pageId)&&record.chunkHash===hash(context.chunkBody)
-          ? {...record,bodyHash:hash(context.body)}:record);
-        if(duplicateOf)for(const record of records){
-          if(!proof.lines.includes(String(record.line))||record.sourceId!==duplicateOf.sourceId||record.slug!==duplicateOf.slug||record.pageId!==String(duplicateOf.pageId)||record.bodyHash!==hash(duplicateOf.body)||record.chunkHash!==hash(duplicateOf.chunkBody))continue;
-          if(!next.some(item=>item.line===record.line&&item.sourceId===context.sourceId&&item.slug===context.slug&&item.pageId===String(context.pageId)&&item.chunkHash===hash(context.chunkBody)))next.push({...record,sourceId:context.sourceId,slug:context.slug,pageId:String(context.pageId),bodyHash:hash(context.body),chunkHash:hash(context.chunkBody)});
-        }
-        if(JSON.stringify(next)!==JSON.stringify(records)){
-          await tx.putPage(page.slug,{type:page.type,title:page.title,compiled_truth:page.compiled_truth,timeline:page.timeline,frontmatter:{...page.frontmatter,pmbrain_ingest_provenance:next}},{sourceId:proof.sourceId});
-          rebound=true;
+      const proofs = receipt.capture_proof!;
+      if (proofs.some(proof => ![context.sourceId,'default'].includes(proof.sourceId))) throw new Error('实体识别回执越过 Source 边界');
+      const chunkHash = hash(context.chunkBody);
+      const bodyHash = hash(context.body);
+      const originalHash = duplicateOf && hash(duplicateOf.body);
+      const grouped = new Map<number, EntityProof[]>();
+      for (const proof of proofs) {
+        const group = grouped.get(proof.id) ?? [];
+        group.push(proof);
+        grouped.set(proof.id, group);
+      }
+      const ordered = [...grouped.keys()].sort((a,b) => a-b);
+      const batchSize = 16;
+      for (let start = 0; start < ordered.length; start += batchSize) {
+        const ids = ordered.slice(start, start + batchSize);
+        const batch = ids.flatMap(id => grouped.get(id)!);
+        const withLines = batch.filter(proof => proof.lines.length).map(proof => proof.id);
+        const locked = await tx.executeRaw<Omit<ProofRow,'aliases'|'provenance'> & {
+          frontmatter: Record<string,unknown>; compiled_truth: string; timeline: string;
+        }>(`SELECT p.id,p.source_id,p.slug,p.title,p.type,p.knowledge_revision::text AS revision,
+            CASE WHEN p.id=ANY($2::int[]) THEN p.frontmatter ELSE jsonb_build_object('aliases', p.frontmatter->'aliases') END AS frontmatter,
+            CASE WHEN p.id=ANY($2::int[]) THEN p.compiled_truth END AS compiled_truth,
+            CASE WHEN p.id=ANY($2::int[]) THEN p.timeline END AS timeline
+          FROM pages p WHERE p.id=ANY($1::int[]) AND p.source_id=ANY($3::text[]) AND p.deleted_at IS NULL
+            ${batch.some(row=>row.slug.startsWith('conversations/pmbrain/')) ? `AND ${currentMemoryPageSql('p')}` : ''}
+          ORDER BY p.id FOR UPDATE OF p`,[ids,withLines,[context.sourceId,'default']]);
+        const pages = new Map(locked.map(row => [row.id,row]));
+        for (const proof of batch) {
+          const page = pages.get(proof.id);
+          if (!page || page.source_id!==proof.sourceId || page.slug!==proof.slug || page.title!==proof.title || page.type!==proof.type || aliases(page.frontmatter.aliases)!==proof.aliases) throw new UnrecoverableError('cached entity identity changed');
+          if (!proof.lines.length) {
+            if (page.revision!==proof.revision) throw new UnrecoverableError('cached entity revision changed');
+            continue;
+          }
+          const lines=new Set(`${page.compiled_truth}\n${page.timeline}`.split('\n').map(hash));
+          if(proof.lines.some(line=>!lines.has(line)))throw new UnrecoverableError('cached entity facts changed');
+          const records=Array.isArray(page.frontmatter.pmbrain_ingest_provenance)?page.frontmatter.pmbrain_ingest_provenance as Array<Record<string,unknown>>:[];
+          const next=records.map(record=>proof.lines.includes(String(record.line))&&record.sourceId===context.sourceId&&record.slug===context.slug&&record.pageId===String(context.pageId)&&record.chunkHash===chunkHash
+            ? {...record,bodyHash}:record);
+          if(duplicateOf)for(const record of records){
+            if(!proof.lines.includes(String(record.line))||record.sourceId!==duplicateOf.sourceId||record.slug!==duplicateOf.slug||record.pageId!==String(duplicateOf.pageId)||record.bodyHash!==originalHash||record.chunkHash!==chunkHash)continue;
+            if(!next.some(item=>item.line===record.line&&item.sourceId===context.sourceId&&item.slug===context.slug&&item.pageId===String(context.pageId)&&item.chunkHash===chunkHash))next.push({...record,sourceId:context.sourceId,slug:context.slug,pageId:String(context.pageId),bodyHash,chunkHash});
+          }
+          if(JSON.stringify(next)!==JSON.stringify(records)){
+            await tx.putPage(page.slug,{type:page.type,title:page.title,compiled_truth:page.compiled_truth,timeline:page.timeline,frontmatter:{...page.frontmatter,pmbrain_ingest_provenance:next}},{sourceId:proof.sourceId});
+            page.frontmatter={...page.frontmatter,pmbrain_ingest_provenance:next};
+            rebound=true;
+          }
         }
       }
       if(typeof receipt.result!=='string')return {entities:receipt.ingest_entities??[],links:0,rebound};

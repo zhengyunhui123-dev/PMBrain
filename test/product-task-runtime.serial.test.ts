@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { statSync, utimesSync } from 'node:fs';
+import { readTaskCheckpoint } from '../src/product/tasks/checkpoint.ts';
 import { idleBackground } from './helpers/background-resources';
 import { expectRejection } from './helpers/await-rejection.ts';
 import { afterAll, beforeAll, describe, expect, test, spyOn } from 'bun:test';
@@ -636,6 +639,50 @@ describe('软件后台任务共用 owner 数据库', () => {
     }
   }, 45_000);
 
+
+  test('会话文件回执保留原始字节摘要，包含 BOM 与换行', async () => {
+    const path = join(root, 'rollout.jsonl');
+    const raw = '\uFEFF' + [
+      { type: 'session_meta', payload: { id: 'example-session' } },
+      { type: 'event_msg', payload: { type: 'user_message', message: '这是一份合成会话。' } },
+      { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到。' }] } },
+    ].map(row => JSON.stringify(row)).join('\r\n');
+    writeFileSync(path, raw);
+    const task = await runtime.submitImport({ path, noEmbed: true, documentOcr: false });
+    expect((await finished(task.id)).status).toBe('completed');
+    const [record] = await readTaskCheckpoint(Number(task.id.slice(5)));
+    expect(record).toMatchObject({ completed: true, hash: createHash('sha256').update(raw).digest('hex') });
+  });
+
+  test('同一目录多次续跑只统计本轮核对通过的文件，原始哈希来自实际导入内容', async () => {
+    const directory = join(root, 'resume-repeated');
+    mkdirSync(directory);
+    const good = join(directory, 'good.md');
+    const broken = join(directory, 'broken.docx');
+    const body = '# 初始标题\n\n完整内容甲';
+    writeFileSync(good, body);
+    writeFileSync(broken, 'invalid archive');
+    const accepted = await runtime.submitImport({ path: directory, noEmbed: true });
+    expect((await finished(accepted.id)).status).toBe('failed');
+    for (let i = 0; i < 2; i++) {
+      await runtime.retry(accepted.id);
+      const retried = await finished(accepted.id);
+      expect(retried.status).toBe('failed');
+      expect(retried.result).toMatchObject({ resumedFiles: 1, imported: 0, unchanged: 1, errors: 1 });
+    }
+    const previous = statSync(good);
+    const changed = body.replace('甲', '乙');
+    writeFileSync(good, changed);
+    utimesSync(good, previous.atime, previous.mtime);
+    await runtime.retry(accepted.id);
+    const updated = await finished(accepted.id);
+    expect(updated.result).toMatchObject({ resumedFiles: 0, imported: 1, errors: 1 });
+    const records = await readTaskCheckpoint(Number(accepted.id.slice(5)));
+    const latest = records.filter(file => file.absolutePath === good).at(-1);
+    expect(latest?.hash).toBe(createHash('sha256').update(changed).digest('hex'));
+    expect((await engine.getPage('resume-repeated/good'))?.compiled_truth).toContain('完整内容乙');
+  }, 90000);
+
   test('失败目录导入可继续，已确认完成的文件不重新处理', async () => {
     const directory = join(root, 'resume');
     mkdirSync(directory);
@@ -644,6 +691,10 @@ describe('软件后台任务共用 owner 数据库', () => {
     const accepted = await runtime.submitImport({ path: directory, noEmbed: true });
     const initial = await finished(accepted.id);
     expect(initial.status).toBe('failed');
+    const records = await readTaskCheckpoint(Number(accepted.id.slice(5)));
+    const oversized = records.find(row => String(row.path).endsWith('bad.md'));
+    expect(oversized?.completed).toBe(false);
+    expect(oversized?.hash).toBeUndefined();
     writeFileSync(join(directory, 'bad.md'), '# 修复后的内容\n\n现在这份资料也可以被处理。');
     const retry = await runtime.retry(accepted.id);
     expect(retry?.id).toBe(accepted.id);

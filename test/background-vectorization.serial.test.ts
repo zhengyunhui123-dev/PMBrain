@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkerPgliteEngine } from '../src/product/database/worker-engine';
@@ -10,8 +11,8 @@ import { assertSafeE2eDatabaseUrl } from './helpers/db-guard';
 import { LATEST_VERSION } from '../src/core/migrate';
 import { PRODUCT_TASK_QUEUE, ProductTaskRuntime } from '../src/product/tasks/runtime';
 import { SEARCH_OPTIMIZE_JOB_KEY } from '../src/product/tasks/search-optimize';
-import { enqueueSearchOptimize, loadSearchOptimize } from '../src/product/tasks/search-optimize-store';
-import { taskArtifactPath } from '../src/product/tasks/checkpoint';
+import { enqueueSearchOptimize, loadSearchOptimize, pauseSearchOptimize } from '../src/product/tasks/search-optimize-store';
+import { taskArtifactPath, readTaskCheckpoint } from '../src/product/tasks/checkpoint';
 import { configPath } from '../src/core/config';
 import { reloadLiveGateway } from '../src/core/ai/reload-live-gateway';
 import { resetGateway } from '../src/core/ai/gateway';
@@ -456,5 +457,34 @@ test('导入失败不会停掉知识向量化；被停止的向量任务空闲�
     await Bun.sleep(300);
     expect(calls.length).toBe(seen);
     expect((await engine.getChunks('paused-page')).every(chunk => !chunk.embedded_at)).toBe(true);
+  });
+}, 90000);
+
+test('暂停时混合导入新文件和仍需向量的旧文档，按完整文件回执交接', async () => {
+  await fixture(async ({ engine, directory, runtime, calls, state }) => {
+    state.cpu = 0.95;
+    const { default: JSZip } = await import('jszip');
+    const zip = new JSZip();
+    zip.file('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>原来已保存的文档</w:t></w:r></w:p></w:body></w:document>');
+    const office = join(directory, 'existing.docx');
+    writeFileSync(office, await zip.generateAsync({ type: 'nodebuffer' }));
+    writeFileSync(join(directory, 'same.md'), '# 已导入\n\n不重复创建页面。');
+    const previous = await runtime.submitImport({ path: directory, noEmbed: true, documentOcr: false });
+    await until(() => runtime.getRun(previous.id), row => row?.status === 'completed', '初次导入未完成');
+    await pauseSearchOptimize(engine, true);
+    writeFileSync(join(directory, 'added.md'), '# 新文件\n\n第二轮的新资料。');
+    const current = await runtime.submitImport({ path: directory, documentOcr: false });
+    const result = await until(() => runtime.getRun(current.id), row => row?.status === 'completed', '目录导入未完成');
+    expect(result?.result).toMatchObject({ imported: 1, unchanged: 2 });
+    const id = Number(current.id.slice(5));
+    const records = await readTaskCheckpoint(id);
+    expect(records).toHaveLength(3);
+    const expected = records.filter(record => record.vectorize === true);
+    expect(expected.find(record => record.slug === 'existing.docx')?.hash).toBe(createHash('sha256').update(readFileSync(office)).digest('hex'));
+    expect(expected.map(record => record.slug)).toContain('added');
+    expect((await loadSearchOptimize(engine)).pending).toBe(expected.length);
+    const [row] = await engine.executeRaw<{ n: number }>("SELECT (data->>'importVectorOffset')::int n FROM minion_jobs WHERE id=$1", [id]);
+    expect(row.n).toBe(records.length);
+    expect(calls).toHaveLength(0);
   });
 }, 90000);

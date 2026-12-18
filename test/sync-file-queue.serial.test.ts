@@ -9,7 +9,7 @@ import { ProductTaskRuntime } from '../src/product/tasks/runtime.ts';
 import { configPath } from '../src/core/config.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
-import { SYNC_FILE_QUEUE, SYNC_FILE_TASK } from '../src/product/tasks/sync-file-queue.ts';
+import { SYNC_FILE_QUEUE, SYNC_FILE_TASK, SyncFileQueue, syncFileManifestKey } from '../src/product/tasks/sync-file-queue.ts';
 import { execFileSync } from 'node:child_process';
 import type { SyncFileInput } from '../src/product/tasks/types.ts';
 import { WorkerPgliteEngine } from '../src/product/database/worker-engine.ts';
@@ -606,3 +606,128 @@ describe('快速维护文件任务与恢复', () => {
     expect(Number(children[0].count)).toBe(0);
   }, 1800000);
 });
+
+test('同步保存回执一次读取页标识和分块校验值，分块缺失不写成功回执', async () => {
+  const path=join(root,'receipt-probe.md');
+  writeFileSync(path,'# 资料回执\n\n这是同步文件回执校验内容。');
+  const file={path,sourceRoot:root,relativePath:'receipt-probe.md',hash:'probe',fingerprint:'probe',modelFingerprint:'probe',options:{sourceId:'default',noEmbed:true}};
+  const result=await importFile(engine,path,file.relativePath,file.options);
+  const page=await engine.getPage(result.slug,{sourceId:'default'});
+  const queue=new SyncFileQueue(engine);
+  const raw=engine.executeRaw;
+  let reads=0;
+  try {
+    engine.executeRaw=(async (sql:string,args?:unknown[])=>{
+      if (/FROM (?:pages|content_chunks)\b/i.test(sql)) reads++;
+      return raw.call(engine,sql,args);
+    }) as typeof raw;
+    await queue.remember(file,{...result,pageHash:page!.content_hash});
+    expect(reads).toBe(1);
+    const key=syncFileManifestKey(file);
+    const first=JSON.parse((await engine.getConfig(key))!);
+    expect(first.chunks).toBeGreaterThan(0);
+    expect(first.chunkHash).toMatch(/^[a-f0-9]{32}$/);
+    await engine.deleteChunks(result.slug,{sourceId:'default'});
+    await queue.remember({...file,hash:'bad'},{...result,pageHash:page!.content_hash});
+    expect(JSON.parse((await engine.getConfig(key))!).hash).toBe('probe');
+  } finally {engine.executeRaw=raw;}
+},60000);
+
+test('同一来源重复导入未变 Markdown 不取旧正文，内容更改和失效分块仍会处理', async () => {
+  const name = 'unchanged-probe.md';
+  const path = join(root, name);
+  const opts = { sourceId: 'default', noEmbed: true };
+  writeFileSync(path, '# 资料快照\n\n旧正文。');
+  const initial = await importFile(engine, path, name, opts);
+  expect(initial.status).toBe('imported');
+  const get = engine.getPage;
+  let bodies = 0;
+  try {
+    engine.getPage = async function(slug, options) {
+      if (slug === initial.slug) bodies++;
+      return get.call(this,slug,options);
+    };
+    expect((await importFile(engine,path,name,opts)).status).toBe('skipped');
+    expect(bodies).toBe(0);
+    await engine.executeRaw("UPDATE pages SET chunker_version=-1 WHERE slug=$1 AND source_id='default'",[initial.slug]);
+    expect((await importFile(engine,path,name,opts)).status).toBe('imported');
+    writeFileSync(path, '# 资料快照\n\n新正文。');
+    expect((await importFile(engine,path,name,opts)).status).toBe('imported');
+    expect((await engine.getPage(initial.slug,opts))?.compiled_truth).toContain('新正文');
+  } finally { engine.getPage = get; }
+},60000);
+
+test('批量停止跳过同轮已取消的父任务，外层仍收到唯一回执并继续', async () => {
+  const queue = new MinionQueue(engine);
+  const outer = await queue.add('aggregate', {}, { queue: 'test-stop-tree' });
+  const root = await queue.add('branch', {}, { queue: 'test-stop-tree', parent_job_id: outer.id });
+  await engine.executeRaw("UPDATE minion_jobs SET status='waiting-children' WHERE id IN ($1,$2)", [outer.id, root.id]);
+  await engine.executeRaw(`INSERT INTO minion_jobs (name, queue, parent_job_id, status, data)
+    SELECT 'file', 'test-stop-tree', $1, 'waiting', '{}'::jsonb FROM generate_series(1,120)`, [root.id]);
+  let queries = 0;
+  const counted = new MinionQueue({
+    transaction: <T>(operation: (tx: BrainEngine) => Promise<T>) => engine.transaction(tx => {
+      const scoped = Object.create(tx) as BrainEngine;
+      scoped.executeRaw = (sql, params) => {
+        queries++;
+        return tx.executeRaw(sql, params);
+      };
+      return operation(scoped);
+    }),
+  } as BrainEngine);
+  expect((await counted.cancelJob(root.id))?.status).toBe('cancelled');
+  const [children] = await engine.executeRaw<{ n: number }>(
+    "SELECT count(*)::int n FROM minion_jobs WHERE parent_job_id=$1 AND status='cancelled'", [root.id]);
+  expect(children.n).toBe(120);
+  expect((await queue.getJob(outer.id))?.status).toBe('waiting');
+  const messages = await engine.executeRaw<{ job_id: number; payload: unknown }>(
+    'SELECT job_id,payload FROM minion_inbox WHERE job_id IN ($1,$2)', [outer.id, root.id]);
+  expect(messages).toEqual([{ job_id: outer.id, payload: {
+    type: 'child_done', child_id: root.id, job_name: 'branch', result: null, outcome: 'cancelled', error: 'cancelled',
+  } }]);
+  expect(queries).toBe(3);
+  expect(await counted.cancelJob(root.id)).toBeNull();
+  expect(queries).toBe(4);
+}, 60000);
+
+test('快速维护父任务重新排队时，先领到的文件等本轮重新放行，不暂停整批', async () => {
+  const queue = new MinionQueue(engine);
+  const parent = await queue.add('pmbrain-product-task', {
+    kind: 'dream_quick', task: { type: 'dream', input: { preset: 'quick' } },
+  }, { queue: PRODUCT_TASK_QUEUE, delay: 86400000 });
+  const child = await queue.add(SYNC_FILE_TASK, {
+    sessionId: parent.id, kind: 'sync_file',
+    task: { type: 'sync-file', input: { quickMaintenance: true, relativePath: 'held.md', options: { noEmbed: true } } },
+  }, { queue: SYNC_FILE_QUEUE, parent_job_id: parent.id, delay: 86400000 });
+  try {
+    await engine.executeRaw("UPDATE minion_jobs SET status='delayed',stalled_counter=1,delay_until=now()+interval '1 hour' WHERE id=$1", [parent.id]);
+    await engine.executeRaw("UPDATE minion_jobs SET status='waiting',delay_until=NULL WHERE id=$1", [child.id]);
+    for (let i = 0; i < 200; i++) {
+      const job = await queue.getJob(child.id);
+      if (job && !['waiting', 'active'].includes(job.status)) break;
+      await Bun.sleep(40);
+    }
+    const held = await queue.getJob(child.id);
+    expect(held?.status).toBe('delayed');
+    expect(held?.attempts_started).toBe(0);
+    expect(held?.lock_token).toBeNull();
+    expect((await queue.getJob(parent.id))?.status).toBe('delayed');
+    await runtime.close();
+    runtime = new ProductTaskRuntime(engine);
+    const files = new SyncFileQueue(engine);
+    await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='expired',lock_until=now()-interval '1 minute' WHERE id=$1", [child.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'expired')).toBe('stale');
+    expect((await queue.getJob(child.id))?.lock_token).toBe('expired');
+    await engine.executeRaw("UPDATE minion_jobs SET lock_token='fresh',lock_until=now()+interval '1 minute' WHERE id=$1", [child.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'expired')).toBe('stale');
+    expect((await queue.getJob(child.id))?.lock_token).toBe('fresh');
+    expect(await files.deferUntilParent(parent.id, child.id, 'fresh')).toBe('held');
+    await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='new-owner',lock_until=now()+interval '1 minute' WHERE id=$1", [parent.id]);
+    expect(await files.deferUntilParent(parent.id, child.id, 'fresh')).toBe('changed');
+    await files.activateDuringQuickScanBatch(parent.id, 'new-owner', [child.id]);
+    expect((await queue.getJob(child.id))?.status).toBe('waiting');
+  } finally {
+    await queue.cancelJob(parent.id);
+    await runtime.start();
+  }
+}, 60000);

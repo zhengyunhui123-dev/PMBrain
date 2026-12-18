@@ -71,6 +71,11 @@ export interface RunImportResult {
   importedSlugs: string[];
 }
 
+interface ImportFileProbe {
+  rawFileHash?: string;
+  onRawFileHash?: (hash: string) => void;
+}
+
 export interface ImportOptions {
     preparedFiles?: string[];
     documentRuntime?:DocumentRuntime;
@@ -87,8 +92,8 @@ export interface ImportOptions {
     strictPaths?: boolean;
     runtime?: {
       signal: AbortSignal;
-      onFile: (result: Record<string, unknown>) => Promise<void>;
-      beforeFile?: (path: string) => Promise<void | string | { rawFileHash: string }>;
+      onFile: (result: Record<string, unknown>, unchanged?: boolean) => Promise<void>;
+      beforeFile?: (path: string) => Promise<void | string | ImportFileProbe>;
       completedPaths?: string[];
     };
 }
@@ -110,7 +115,10 @@ export interface StructuredImportInput {
   workers?: string;
 }
 
-export async function importSyncFile(engine: BrainEngine, path: string, relativePath: string, options: SyncFileOptions,documentRuntime?:DocumentRuntime) {
+export async function importSyncFile(
+  engine: BrainEngine, path: string, relativePath: string,
+  options: SyncFileOptions & ImportFileProbe, documentRuntime?: DocumentRuntime,
+) {
   if (options.session && isSessionExportPath(relativePath)) return importSessionExport(engine, path, relativePath, options);
   if (options.includeImages && isImageFilePath(relativePath)) return importImageFile(engine, path, relativePath, { ...options, sourcePath: options.imageSourcePath, forceOcr: options.documentOcr });
   if (options.includeOffice && isOfficeFilePath(relativePath)) return importOfficeFile(engine, path, relativePath, {...options,runtime:documentRuntime});
@@ -395,6 +403,7 @@ export async function runStructuredImport(
       return;
     }
     let savedSlug = '';
+    let reused = false;
     let vectorize = false;
     // v0.31.2 (D5): per-file slow-path log. Fires only when a single
     // file takes >5s. The user's hang surfaces as one file taking
@@ -406,24 +415,19 @@ export async function runStructuredImport(
       // up images when GBRAIN_EMBEDDING_MULTIMODAL=true so this branch is
       // unreachable when the gate is off; defense-in-depth check anyway.
       const imageImportEnabled = input.includeImages===false?false:includeImages || (process.env.PMBRAIN_EMBEDDING_MULTIMODAL ?? process.env.GBRAIN_EMBEDDING_MULTIMODAL) === 'true';
+      const options: SyncFileOptions = {
+        noEmbed, sourceId, includeOffice, includeImages: imageImportEnabled, documentOcr,
+        structured: structuredDocuments, session: sourceType === 'file' && strategy !== 'code', activePack: importActivePack,
+      };
       let result = opts.fileRuntime
-        ? await opts.fileRuntime.importFile(filePath, relativePath, { noEmbed, sourceId, includeOffice, includeImages: imageImportEnabled, documentOcr, structured: structuredDocuments, session: sourceType === 'file' && strategy !== 'code', activePack: importActivePack })
-        : sourceType === 'file' && strategy !== 'code' && isSessionExportPath(relativePath)
-        ? await importSessionExport(eng, filePath, relativePath, { noEmbed, sourceId })
-        : isImageFilePath(relativePath) && imageImportEnabled
-        ? await importImageFile(eng, filePath, relativePath, { noEmbed, sourceId, forceOcr: documentOcr,deferDocumentOcr:input.deferDocumentOcr,deferredOcrVectors:input.deferredOcrVectors,ocrOriginalPath:input.transientDocumentSource?null:undefined })
-        : includeOffice && isOfficeFilePath(relativePath)
-          ? await importOfficeFile(eng, filePath, relativePath, {
-              runtime:opts.documentRuntime,
-              rawFileHash: typeof preflight === 'object' ? preflight.rawFileHash : undefined,
-              noEmbed,
-              sourceId,
-              structured: structuredDocuments,
-              documentOcr,
-              deferDocumentOcr:input.deferDocumentOcr,deferredOcrVectors:input.deferredOcrVectors,ocrOriginalPath:input.transientDocumentSource?null:undefined,
-              activePack: importActivePack,
-            })
-        : await importFile(eng, filePath, relativePath, { noEmbed, sourceId, activePack: importActivePack });
+        ? await opts.fileRuntime.importFile(filePath, relativePath, options)
+        : await importSyncFile(eng, filePath, relativePath, {
+          ...options,
+          rawFileHash: typeof preflight === 'object' ? preflight.rawFileHash : undefined,
+          onRawFileHash: typeof preflight === 'object' ? preflight.onRawFileHash : undefined,
+          deferDocumentOcr: input.deferDocumentOcr, deferredOcrVectors: input.deferredOcrVectors,
+          ocrOriginalPath: input.transientDocumentSource ? null : undefined,
+        }, opts.documentRuntime);
       if ('nextRound' in result && result.nextRound) {
         skipped++;
         processed++;
@@ -503,6 +507,7 @@ export async function runStructuredImport(
           failures.push({ path: relativePath, error: result.error });
         } else {
           unchanged++;
+          reused = true;
           reportFile({ status: 'unchanged', path: relativePath, reason: '内容未变化或知识库已有相同资料', document: result.documentSummary });
           if (result.embeddingPending&&!result.ocrPending) { savedSlug = result.slug; vectorize = true; }
           // 'unchanged' or no-error skip: content_hash matched a prior
@@ -540,7 +545,7 @@ export async function runStructuredImport(
       failures.push({ path: relativePath, error: msg });
     }
     processed++;
-    await opts.runtime?.onFile({ path: relativePath, completed: completed.has(relativePath), processed, imported, skipped, errors, unchanged, partialFiles, chunksCreated, slug: savedSlug, vectorize });
+    await opts.runtime?.onFile({ path: relativePath, completed: completed.has(relativePath), processed, imported, skipped, errors, unchanged, partialFiles, chunksCreated, slug: savedSlug, vectorize }, reused);
     tickProgress();
     // Save checkpoint every 100 SUCCESSFUL adds (not every 100 processed).
     // Failed files never enter `completed`, so a flaky file can't push the

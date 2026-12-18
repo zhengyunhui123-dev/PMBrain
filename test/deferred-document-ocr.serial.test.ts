@@ -227,7 +227,9 @@ test('失败项保留后台失败反馈，继续原任务只请求剩余图片',
 test('独立图片先保存文件与元数据，临时文件清理后仍能识图和重载',async()=>{
   await engine.setConfig('dream.image_ocr.enabled','true');
   cpu=0.95;const path=join(dir,'image.png'),canvas=createCanvas(40,40);canvas.getContext('2d').fillText('unique image',1,20);writeFileSync(path,canvas.toBuffer('image/png'));const before=calls;
-  const result=await importImageFile(engine,path,'image.png',{sourceId:'default',noEmbed:true,forceOcr:true,deferDocumentOcr:true,ocrOriginalPath:null});expect(result.ocrPending).toBe(1);expect(calls).toBe(before);
+  let digest = '';
+  const result=await importImageFile(engine,path,'image.png',{sourceId:'default',noEmbed:true,forceOcr:true,deferDocumentOcr:true,ocrOriginalPath:null,onRawFileHash: hash => { digest = hash; }});expect(result.ocrPending).toBe(1);expect(calls).toBe(before);
+  expect(digest).toBe(createHash('sha256').update(readFileSync(path)).digest('hex'));
   const original=(await engine.getPage('image.png'))!;const [type]=await engine.executeRaw<{dimensions:number}>("SELECT atttypmod dimensions FROM pg_attribute WHERE attrelid='content_chunks'::regclass AND attname='embedding_image'");await engine.executeRaw('UPDATE content_chunks SET embedding_image=$2::vector WHERE page_id=$1',[original.id,JSON.stringify(Array.from({length:type.dimensions},(_,i)=>i===0?1:0))]);const kept=await engine.executeRaw('SELECT id,chunk_index,chunk_text,embedding_image::text FROM content_chunks WHERE page_id=$1',[original.id]);unlinkSync(path);cpu=0.1;
   expect((await finish(result.ocrTaskId!)).status).toBe('completed');expect(calls-before).toBe(1);const page=(await engine.getPage('image.png'))!;expect(page.compiled_truth).toContain('DeferredEvidence');expect(page.frontmatter.document_ocr_deferred).not.toBe(true);
   const [file]=await engine.executeRaw<{storage_path:string}>('SELECT storage_path FROM files WHERE page_id=$1',[page.id]);expect(existsSync(file.storage_path)).toBe(true);

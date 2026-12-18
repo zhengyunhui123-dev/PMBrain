@@ -13,6 +13,21 @@ import { visibleAssistantText } from '../../../src/product/workbench/playbook';
 import { AgentCards } from './AgentCards';
 import { knowledgePageHash, messageClock } from './conversation-display';
 
+function replyError(message: WorkbenchMessage): string | undefined {
+  const error = message.error ?? '';
+  if (/工具指令|工具回执|没有写出正文/.test(error)) return '助手还没有写出正文，请重新生成。可以把主题说得更具体一些。';
+  if (/回答缺少对应资料|引用了本轮来源|引用 \[\d+\] 的来源/.test(error)) {
+    const creation = message.toolCalls?.filter(call => call.name === 'assistant_create').at(-1);
+    if (creation?.status === 'error' && creation.error === '新助手的工作目录需由用户明确指定') {
+      return '新助手的工作目录需要单独指定。点击「重新生成」可以核对创建草稿，也可以创建后再选择工作目录。';
+    }
+    if (creation?.status === 'error' && creation.error) return creation.error;
+    return '这次回答的资料引用有误，请重试。';
+  }
+  if (/SQL|checkpoint|检查点|database|TypeError|undefined|ECONN/i.test(error)) return '这次处理未完成，可以重试。具体原因保留在对话详情中。';
+  return message.error;
+}
+
 export function Message({ message, assistantName, assistantEmoji, assistantRole, canRetry, onRetry, canEdit, onEdit, onUndoRules, onTranslate, onQuote, agents, onAgent, onConversation, onReviseArtifact }: { message: WorkbenchMessage; assistantName: string; assistantEmoji: string; assistantRole?: string; canRetry: boolean; onRetry: () => void; canEdit?: boolean; onEdit?: () => void; onUndoRules?: () => void; onTranslate?: () => void; onQuote?: () => void; agents?: WorkbenchAgent[]; onAgent?: (id: string) => void; onConversation?: (id: string) => void; onReviseArtifact?: (text: string) => void }) {
   const modelLabel = message.modelName || message.model;
   const [now,setNow]=useState(Date.now());
@@ -45,10 +60,10 @@ export function Message({ message, assistantName, assistantEmoji, assistantRole,
       {message.ruleNotice && <p className="wb-notice" role="status">{message.ruleNotice}{!!message.learnedRules?.length && <button type="button" onClick={onUndoRules} disabled={!onUndoRules}>撤销</button>}</p>}
       {message.playbookNotice ? <p className="wb-notice" role="status">{message.playbookNotice}</p> : null}
       {message.skillNotice ? <p className="wb-notice" role="status">{message.skillNotice}</p> : null}
-      {message.knowledge === 'none' && message.status === 'complete' && !message.evidenceGap ? <p className="wb-notice">这次没有从知识库检索到相关资料。下面的内容是模型基于一般知识的回答，请再核对。</p> : null}
+      {message.knowledge === 'none' && message.status === 'complete' && !message.evidenceGap ? <p className="wb-notice">本轮未使用知识库资料。</p> : null}
       {!!message.attachments?.length && <ul className="wb-attachments">{message.attachments.map(item => <li key={item.id} className={item.preview ? 'wb-thumb' : 'wb-file-card'}>{item.preview ? <img src={item.preview} alt={item.name} /> : <span className="wb-attachment-name">{item.name}</span>}{item.note && <small className="wb-attachment-note">{item.note}</small>}</li>)}</ul>}{!!message.toolCalls?.length && <ToolActivity calls={message.toolCalls} />}{visibleText && <MarkdownArticle markdown={visibleText} citations={message.citations} />}
       {message.status === 'running' && <p className="wb-progress" role="status"><i />{message.stage || '正在生成回答…'}{message.request&&waitingSeconds>=5?` · 已等待 ${waitingSeconds} 秒`:''}</p>}
-      {message.status === 'error' && <p className="wb-error" role="alert">{/工具指令|工具回执|没有写出正文/.test(message.error || "") ? "助手还没有写出正文，请重新生成。可以把主题说得更具体一些。" : /引用|未通过核对/.test(message.error || "") ? "这次回答的资料引用有误，请重试。" : /SQL|checkpoint|检查点|database|TypeError|undefined|ECONN/i.test(message.error || "") ? "这次处理未完成，可以重试。具体原因保留在对话详情中。" : message.error}</p>}
+      {message.status === 'error' && <p className="wb-error" role="alert">{replyError(message)}</p>}
       {message.status === 'cancelled' && <p className="wb-muted">已停止生成，可以重试或继续提问。</p>}
       {agents && onAgent && onConversation && <AgentCards calls={message.toolCalls ?? []} agents={agents} onAgent={onAgent} onConversation={onConversation} />}
       {!!message.artifacts?.length && <div className="wb-deliverables">{message.artifacts.map(item => <div className="wb-artifact-card" key={item.id}><button className="wb-artifact-open" aria-label={`预览 ${item.title}`} onClick={() => setPreview(item.id)}><FileText size={24} /><span><strong>{item.title}</strong><small>{item.revision && item.revision > 1 ? `第 ${item.revision} 版 · ` : ''}{item.publishedPath ? `已保存到 ${item.publishedPath}` : `${item.format === 'docx' ? 'Word 文档' : 'Markdown'} · 点击预览`}</small></span></button>{onReviseArtifact ? <button type="button" onClick={() => onReviseArtifact(quoteArtifact({ id: item.id, revision: item.revision, title: item.title }).text)}>按这份改</button> : null}<button aria-label={`下载 ${item.title}`} title="下载文件" onClick={() => { setArtifactError(''); void downloadArtifact(item.id).catch(error => setArtifactError(String(error))); }}><Download size={16} /></button></div>)}</div>}

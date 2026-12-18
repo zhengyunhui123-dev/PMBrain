@@ -8,8 +8,9 @@ test('只有超过大小上限不中断整批，磁盘和队列保护仍然停�
   expect(resourceProtectionAbortsTask('资源保护：磁盘空间不足，已停止导入。')).toBe(true);
   expect(resourceProtectionAbortsTask('资源保护：队列容量已达到 128，已拒绝新任务。请先完成或停止已有任务。')).toBe(true);
   expect(resourceProtectionAbortsTask('这份资料打不开')).toBe(false);
-  const worker = readFileSync(join(import.meta.dir, '../src/product/tasks/task-worker.ts'), 'utf8');
-  expect(worker).toContain('resourceProtectionAbortsTask(message.error)');
-  expect(worker).toContain('isOversizedImportError(error)');
-  expect(worker).not.toContain("message.error.startsWith('资源保护：')");
+  const session = readFileSync(join(import.meta.dir, '../src/product/tasks/import-session.ts'), 'utf8');
+  const channel = readFileSync(join(import.meta.dir, '../src/product/tasks/worker-channel.ts'), 'utf8');
+  expect(channel).toContain('resourceProtectionAbortsTask(message.error)');
+  expect(session).toContain('isOversizedImportError(error)');
+  expect(channel).not.toContain("message.error.startsWith('资源保护：')");
 });

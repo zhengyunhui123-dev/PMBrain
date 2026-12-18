@@ -1,4 +1,5 @@
 import type { BrainEngine } from '../../core/engine.ts';
+import { readPageRevisions } from '../../core/pmbrain-adapters/bounded-reads.ts';
 
 export const SEARCH_OPTIMIZE_CONFIG = 'pmbrain.search_optimize';
 export const SEARCH_OPTIMIZE_JOB_KEY = 'search-optimize:active';
@@ -133,12 +134,10 @@ export function addCapturedSearchOptimize(state: SearchOptimizeState, sourceId: 
 }
 
 export async function searchOptimizeRevisions(tx: BrainEngine, sourceId: string, slugs: string[]): Promise<Record<string, string>> {
-  const revisions: Record<string, string> = {};
-  for (const slug of slugs) {
-    if (!slug || slug.includes(':')) continue;
-    const revision = (await tx.getPageIdentity(slug, { sourceId }))?.content_hash;
-    if (typeof revision === 'string' && revision.length > 0) revisions[slug] = revision;
-  }
+  const selected = slugs.filter(slug => slug && !slug.includes(':'));
+  const revisions: Record<string, string> = Object.create(null);
+  const rows = await readPageRevisions(tx, sourceId, selected);
+  for (const row of rows) if (row.content_hash) revisions[row.slug] = row.content_hash;
   return revisions;
 }
 
