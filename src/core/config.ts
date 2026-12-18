@@ -660,7 +660,7 @@ export async function loadConfigWithEngine(
   ] as const;
   type Key = typeof keys[number];
   const rows = engine.executeRaw && (engine.kind === 'pglite' || engine.kind === 'postgres')
-    ? await engine.executeRaw<{key: string; value: string}>('SELECT key,value FROM config WHERE key=ANY($1::text[])', [keys]).catch(() => [])
+    ? await engine.executeRaw<{key: string; value: string}>('SELECT key,value FROM config WHERE key=ANY($1::text[])', [keys]).catch(() => undefined)
     : undefined;
   const values = rows && new Map(rows.map(row => [row.key, row.value]));
   async function dbBool(key: Key): Promise<boolean | undefined> {
