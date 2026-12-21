@@ -1,17 +1,14 @@
 import type { CyclePhase } from '../../core/cycle.ts';
 import type { PhaseResult } from '../../core/cycle.ts';
-import type { SyncFileOptions } from '../../core/sync-file-runtime.ts';
+import type { SyncFileOptions, SyncFileStat } from '../../core/sync-file-runtime.ts';
 
 export const PRODUCT_TASK_QUEUE = 'pmbrain-product';
 export const PRODUCT_TASK_NAME = 'pmbrain-product-task';
 
-export interface SyncFileInput {
+export interface SyncFileInput extends SyncFileStat {
   path: string;
   relativePath: string;
   originalPath?: string;
-  originalSize?: number;
-  originalMtime?: number;
-  originalCtime?: number;
   hash: string;
   fingerprint: string;
   compatibleFingerprints?: string[];

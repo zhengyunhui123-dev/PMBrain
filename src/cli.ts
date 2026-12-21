@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bun
+#!/usr/bin/env bun
 
 import { installSigchldHandler } from './core/zombie-reap.ts';
 installSigchldHandler();
@@ -13,7 +13,7 @@ import { readFileSync } from 'fs';
 import { loadConfig, loadConfigWithEngine, toEngineConfig, isThinClient } from './core/config.ts';
 import type { GBrainConfig } from './core/config.ts';
 import type { BrainEngine } from './core/engine.ts';
-import { operations, OperationError } from './core/operations.ts';
+import { OperationError } from './core/operation-error.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
 import { awaitPendingLastRetrievedWrites, type DrainOutcome } from './core/last-retrieved.ts';
 import { shouldForceExitAfterMain } from './core/cli-force-exit.ts';
@@ -21,18 +21,7 @@ import { disconnectCliEngine } from './core/cli-disconnect.ts';
 import { serializeMarkdown } from './core/markdown.ts';
 import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-options.ts';
 import type { CliOptions } from './core/cli-options.ts';
-import { callRemoteTool, RemoteMcpError, unpackToolResult } from './core/mcp-client.ts';
-import { maybePromptForUpgrade } from './core/thin-client-upgrade-prompt.ts';
 import { VERSION } from './version.ts';
-
-// Build CLI name -> operation lookup
-const cliOps = new Map<string, Operation>();
-for (const op of operations) {
-  const name = op.cliHints?.name;
-  if (name && !op.cliHints?.hidden) {
-    cliOps.set(name, op);
-  }
-}
 
 // CLI-only commands that bypass the operation layer
 const CLI_ONLY = new Set(['init', 'reinit-pglite', 'pglite-backup', 'upgrade', 'post-upgrade', 'check-update', 'integrations', 'publish', 'check-backlinks', 'lint', 'report', 'import', 'export', 'files', 'embed', 'serve', 'call', 'config', 'doctor', 'hook', 'migrate', 'eval', 'sync', 'extract', 'extract-conversation-facts', 'enrich', 'features', 'autopilot', 'graph-query', 'jobs', 'advisor', 'agent', 'apply-migrations', 'skillpack-check', 'skillpack', 'resolvers', 'integrity', 'repair-jsonb', 'repair', 'orphans', 'quarantine', 'sources', 'mounts', 'dream', 'check-resolvable', 'routing-eval', 'skillify', 'smoke-test', 'providers', 'storage', 'repos', 'code-def', 'code-refs', 'reindex', 'reindex-code', 'reindex-frontmatter', 'code-callers', 'code-callees', 'frontmatter', 'auth', 'friction', 'claw-test', 'book-mirror', 'takes', 'think', 'salience', 'anomalies', 'transcripts', 'models', 'remote', 'recall', 'forget', 'edges-backfill', 'cache', 'ze-switch', 'founder', 'brainstorm', 'lsd', 'schema', 'capture', 'onboard', 'conversation-parser', 'status', 'probe-pglite', 'connectors', 'google', 'creds', 'waiting', 'loops']);
@@ -76,6 +65,40 @@ const CLI_ONLY_SELF_HELP = new Set([
   'waiting',
   'loops',
 ]);
+
+type EngineCommand = (engine: BrainEngine, args: string[]) => unknown;
+const engineCommands: Record<string, () => Promise<EngineCommand>> = {
+  'export': async () => (await import('./commands/export.ts')).runExport,
+  'files': async () => (await import('./commands/files.ts')).runFiles,
+  'embed': async () => (await import('./commands/embed.ts')).runEmbed,
+  'call': async () => (await import('./commands/call.ts')).runCall,
+  'config': async () => (await import('./commands/config.ts')).runConfig,
+  'jobs': async () => (await import('./commands/jobs.ts')).runJobs,
+  'agent': async () => (await import('./commands/agent.ts')).runAgent,
+  'book-mirror': async () => (await import('./commands/book-mirror.ts')).runBookMirrorCmd,
+  'sync': async () => (await import('./commands/sync.ts')).runSync,
+  'extract': async () => (await import('./commands/extract.ts')).runExtract,
+  'extract-conversation-facts': async () => (await import('./commands/extract-conversation-facts.ts')).runExtractConversationFacts,
+  'enrich': async () => (await import('./commands/enrich.ts')).runEnrich,
+  'features': async () => (await import('./commands/features.ts')).runFeatures,
+  'graph-query': async () => (await import('./commands/graph-query.ts')).runGraphQuery,
+  'orphans': async () => (await import('./commands/orphans.ts')).runOrphans,
+  'quarantine': async () => (await import('./commands/quarantine.ts')).runQuarantine,
+  'salience': async () => (await import('./commands/salience.ts')).runSalience,
+  'anomalies': async () => (await import('./commands/anomalies.ts')).runAnomalies,
+  'capture': async () => (await import('./commands/capture.ts')).runCapture,
+  'transcripts': async () => (await import('./commands/transcripts.ts')).runTranscripts,
+  'connectors': async () => (await import('./commands/connectors/index.ts')).runConnectors,
+  'waiting': async () => (await import('./commands/loops.ts')).runWaiting,
+  'loops': async () => (await import('./commands/loops.ts')).runLoops,
+  'models': async () => (await import('./commands/models.ts')).runModels,
+  'takes': async () => (await import('./commands/takes.ts')).runTakes,
+  'think': async () => (await import('./commands/think.ts')).runThinkCli,
+  'sources': async () => (await import('./commands/sources.ts')).runSources,
+  'storage': async () => (await import('./commands/storage.ts')).runStorage,
+  'code-def': async () => (await import('./commands/code-def.ts')).runCodeDef,
+  'code-refs': async () => (await import('./commands/code-refs.ts')).runCodeRefs,
+};
 
 async function main() {
   // Parse global flags (--quiet / --progress-json / --progress-interval)
@@ -142,10 +165,11 @@ async function main() {
     return;
   }
 
-  // Per-command --help
-  if (hasHelpFlag(subArgs)) {
+  const help = hasHelpFlag(subArgs);
+  const cliOps = help || !CLI_ONLY.has(command) ? (await import('./core/operations.ts')).operations : [];
+  const op = cliOps.findLast(item => item.cliHints?.name === command && !item.cliHints.hidden);
+  if (help) {
     const selfHelpSub = command === 'eval' && subArgs[0] === 'brainbench';
-    const op = cliOps.get(command);
     if (op && !selfHelpSub) {
       printOpHelp(op);
       return;
@@ -170,7 +194,6 @@ async function main() {
   }
 
   // Shared operations
-  const op = cliOps.get(command);
   if (!op) {
     console.error(`未知命令：${command}`);
     console.error('运行 pmbrain --help 查看可用命令。');
@@ -361,6 +384,7 @@ async function runThinClientRouted(
   cfg: GBrainConfig,
   cliOpts: CliOptions,
 ): Promise<void> {
+  const { callRemoteTool, RemoteMcpError, unpackToolResult } = await import('./core/mcp-client.ts');
   // ENG-4: per-op timeout default; user override wins.
   const defaultTimeoutMs = op.name === 'think' ? 180_000 : 30_000;
   const timeoutMs = cliOpts.timeoutMs ?? defaultTimeoutMs;
@@ -516,6 +540,7 @@ async function fetchIdentity(
   cfg: GBrainConfig,
   signal: AbortSignal,
 ): Promise<BrainIdentity> {
+  const { callRemoteTool, unpackToolResult } = await import('./core/mcp-client.ts');
   // 2s timeout for the banner fetch — must not delay the underlying command.
   const raw = await callRemoteTool(cfg, 'get_brain_identity', {}, {
     timeoutMs: 2000,
@@ -534,6 +559,7 @@ async function printIdentityBannerBestEffort(
   const mcpUrl = cfg.remote_mcp?.mcp_url;
   if (!mcpUrl) return;
 
+  const { maybePromptForUpgrade } = await import('./core/thin-client-upgrade-prompt.ts');
   // Cache lookup keyed by mcp_url so switching hosts via `gbrain init`
   // invalidates cleanly even within a long-lived process.
   const cached = identityCache.get(mcpUrl);
@@ -1439,6 +1465,11 @@ async function handleCliOnly(command: string, args: string[]) {
   });
   let commandFailed = false;
   try {
+    if (Object.hasOwn(engineCommands, command)) {
+      const run = await engineCommands[command]!();
+      await run(engine, args);
+      return;
+    }
     switch (command) {
       case 'import': {
         const { runImport } = await import('./commands/import.ts');
@@ -1448,21 +1479,6 @@ async function handleCliOnly(command: string, args: string[]) {
         if (importResult.errors > 0) {
           process.exitCode = 1;
         }
-        break;
-      }
-      case 'export': {
-        const { runExport } = await import('./commands/export.ts');
-        await runExport(engine, args);
-        break;
-      }
-      case 'files': {
-        const { runFiles } = await import('./commands/files.ts');
-        await runFiles(engine, args);
-        break;
-      }
-      case 'embed': {
-        const { runEmbed } = await import('./commands/embed.ts');
-        await runEmbed(engine, args);
         break;
       }
       case 'serve': {
@@ -1478,16 +1494,6 @@ async function handleCliOnly(command: string, args: string[]) {
           throw error;
         }
         return; // serve doesn't disconnect
-      }
-      case 'call': {
-        const { runCall } = await import('./commands/call.ts');
-        await runCall(engine, args);
-        break;
-      }
-      case 'config': {
-        const { runConfig } = await import('./commands/config.ts');
-        await runConfig(engine, args);
-        break;
       }
       // doctor is handled before connectEngine() above
       case 'migrate': {
@@ -1515,61 +1521,16 @@ async function handleCliOnly(command: string, args: string[]) {
         await runEvalCommand(engine, args);
         break;
       }
-      case 'jobs': {
-        const { runJobs } = await import('./commands/jobs.ts');
-        await runJobs(engine, args);
-        break;
-      }
       case 'advisor': {
         const { runAdvisorCli } = await import('./commands/advisor.ts');
         const result = await runAdvisorCli(engine, args);
         process.exit(result.exitCode);
         break;
       }
-      case 'agent': {
-        const { runAgent } = await import('./commands/agent.ts');
-        await runAgent(engine, args);
-        break;
-      }
-      case 'book-mirror': {
-        const { runBookMirrorCmd } = await import('./commands/book-mirror.ts');
-        await runBookMirrorCmd(engine, args);
-        break;
-      }
-      case 'sync': {
-        const { runSync } = await import('./commands/sync.ts');
-        await runSync(engine, args);
-        break;
-      }
-      case 'extract': {
-        const { runExtract } = await import('./commands/extract.ts');
-        await runExtract(engine, args);
-        break;
-      }
-      case 'extract-conversation-facts': {
-        const { runExtractConversationFacts } = await import('./commands/extract-conversation-facts.ts');
-        await runExtractConversationFacts(engine, args);
-        break;
-      }
-      case 'enrich': {
-        const { runEnrich } = await import('./commands/enrich.ts');
-        await runEnrich(engine, args);
-        break;
-      }
-      case 'features': {
-        const { runFeatures } = await import('./commands/features.ts');
-        await runFeatures(engine, args);
-        break;
-      }
       case 'autopilot': {
         const { runAutopilot } = await import('./commands/autopilot.ts');
         await runAutopilot(engine, args);
         return; // autopilot doesn't disconnect (long-running)
-      }
-      case 'graph-query': {
-        const { runGraphQuery } = await import('./commands/graph-query.ts');
-        await runGraphQuery(engine, args);
-        break;
       }
       case 'reconcile-links': {
         // v0.20.0 Cathedral II Layer 8 D3: batch-recompute doc↔impl edges
@@ -1578,16 +1539,6 @@ async function handleCliOnly(command: string, args: string[]) {
         // guides imported before their code never got their edges written.
         const { runReconcileLinksCli } = await import('./commands/reconcile-links.ts');
         await runReconcileLinksCli(engine, args);
-        break;
-      }
-      case 'orphans': {
-        const { runOrphans } = await import('./commands/orphans.ts');
-        await runOrphans(engine, args);
-        break;
-      }
-      case 'quarantine': {
-        const { runQuarantine } = await import('./commands/quarantine.ts');
-        await runQuarantine(engine, args);
         break;
       }
       // v0.32.7 CJK wave — post-upgrade markdown re-chunk sweep.
@@ -1636,16 +1587,6 @@ async function handleCliOnly(command: string, args: string[]) {
         break;
       }
       // v0.29 — Salience + Anomaly Detection
-      case 'salience': {
-        const { runSalience } = await import('./commands/salience.ts');
-        await runSalience(engine, args);
-        break;
-      }
-      case 'anomalies': {
-        const { runAnomalies } = await import('./commands/anomalies.ts');
-        await runAnomalies(engine, args);
-        break;
-      }
       // v0.41.19.0 — `gbrain status`: single-screen brain health dashboard.
       // CLI-only with own thin-client branch INSIDE runStatus (per D2 + codex
       // MAJOR-4 architecture). Composes existing exports: buildSyncStatusReport,
@@ -1658,11 +1599,6 @@ async function handleCliOnly(command: string, args: string[]) {
         break;
       }
       // v0.38 — Capture: single human-facing entrypoint for ingestion.
-      case 'capture': {
-        const { runCapture } = await import('./commands/capture.ts');
-        await runCapture(engine, args);
-        break;
-      }
       case 'conversation-parser': {
         // v0.41.13.0 — debug + introspection CLI for the new parser
         // cathedral. `scan <slug>` requires a connected brain; the
@@ -1713,40 +1649,10 @@ async function handleCliOnly(command: string, args: string[]) {
         await runCalibration(engine, args, calibrationConfig);
         break;
       }
-      case 'transcripts': {
-        const { runTranscripts } = await import('./commands/transcripts.ts');
-        await runTranscripts(engine, args);
-        break;
-      }
-      case 'connectors': {
-        const { runConnectors } = await import('./commands/connectors/index.ts');
-        await runConnectors(engine, args);
-        break;
-      }
-      case 'waiting': {
-        const { runWaiting } = await import('./commands/loops.ts');
-        await runWaiting(engine, args);
-        break;
-      }
-      case 'loops': {
-        const { runLoops } = await import('./commands/loops.ts');
-        await runLoops(engine, args);
-        break;
-      }
-      case 'models': {
-        const { runModels } = await import('./commands/models.ts');
-        await runModels(engine, args);
-        break;
-      }
       case 'search': {
         // v0.32.3 search-lite — `gbrain search modes/stats/tune`.
         const { runSearch } = await import('./commands/search.ts');
         await runSearch(engine, args);
-        break;
-      }
-      case 'takes': {
-        const { runTakes } = await import('./commands/takes.ts');
-        await runTakes(engine, args);
         break;
       }
       case 'onboard': {
@@ -1763,11 +1669,6 @@ async function handleCliOnly(command: string, args: string[]) {
         // Thin-client routing handled inside the command file.
         const { runFounder } = await import('./commands/founder-scorecard.ts');
         await runFounder(engine, args);
-        break;
-      }
-      case 'think': {
-        const { runThinkCli } = await import('./commands/think.ts');
-        await runThinkCli(engine, args);
         break;
       }
       case 'recall': {
@@ -1812,30 +1713,10 @@ async function handleCliOnly(command: string, args: string[]) {
         await runNotabilityEval({ cmd: subcmd, flags, engine, repoPath });
         break;
       }
-      case 'sources': {
-        const { runSources } = await import('./commands/sources.ts');
-        await runSources(engine, args);
-        break;
-      }
       case 'pages': {
         // v0.26.5: page-level operator commands (purge-deleted escape hatch).
         const { runPages } = await import('./commands/pages.ts');
         await runPages(engine, args);
-        break;
-      }
-      case 'storage': {
-        const { runStorage } = await import('./commands/storage.ts');
-        await runStorage(engine, args);
-        break;
-      }
-      case 'code-def': {
-        const { runCodeDef } = await import('./commands/code-def.ts');
-        await runCodeDef(engine, args);
-        break;
-      }
-      case 'code-refs': {
-        const { runCodeRefs } = await import('./commands/code-refs.ts');
-        await runCodeRefs(engine, args);
         break;
       }
       case 'reindex-code': {
@@ -2075,10 +1956,6 @@ function printOpHelp(op: Operation) {
 }
 
 function printHelp() {
-  // Gather shared operations grouped by category
-  const cliNames = Array.from(cliOps.entries())
-    .map(([name, op]) => ({ name, desc: op.description }));
-
   console.log(`pmbrain ${VERSION} -- 项目管理知识大脑
 
 用法

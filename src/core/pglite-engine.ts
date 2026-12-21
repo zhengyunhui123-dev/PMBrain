@@ -8,7 +8,7 @@ import { writePageAliases } from './mentions/pass.ts';
 import { composablePgliteTransaction } from './page-state/transactions.ts';
 import { pageReadFilter } from './search/read-policy-sql.ts';
 import { contentEventDateExpr } from './search/content-date-sql.ts';
-import { currentMemoryTakeSql, memoryPageIsCurrent, memoryPageFilterForSchema } from './pmbrain-adapters/memory-projections.ts';
+import { currentMemoryTakeSql, memoryPageIsCurrent } from './pmbrain-adapters/memory-projections.ts';
 import { readRelationalFanout, readTakes } from './search/read-enrichment.ts';
 import { CONSOLIDATABLE_FACT_SQL } from './facts/ambient-recall.ts';
 import { createPgliteDatabase } from './pglite-open.ts';
@@ -58,7 +58,7 @@ import {
 } from './pglite-repair.ts';
 import type {
   Page, PageInput, PageFilters, PageType,
-  Chunk, ChunkInput, StaleChunkRow, StalePageRow,
+  Chunk, ChunkInput, StaleChunkRow,
   SearchResult, SearchOpts,
   Link, GraphNode, GraphPath,
   TimelineEntry, TimelineInput, TimelineOpts,
@@ -77,10 +77,11 @@ import type {
   DomainBankSampleOpts, CorpusSampleOpts, DomainBankRow,
   EnrichCandidatesOpts, EnrichCandidate,
 } from './types.ts';
-import { validateSlug, contentHash, rowToPage, rowToStalePage, rowToChunk, rowToSearchResult, takeRowToTake, isUndefinedTableError, isUndefinedColumnError, warnOncePerProcess } from './utils.ts';
+import * as pageQueries from './page-queries.ts';
+import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult, takeRowToTake, isUndefinedTableError, warnOncePerProcess } from './utils.ts';
 import { deriveResolutionTuple, finalizeScorecard } from './takes-resolution.ts';
 import { normalizeWeightForStorage } from './takes-fence.ts';
-import { GBrainError, PAGE_SORT_SQL, ENRICH_ORDER_SQL } from './types.ts';
+import { GBrainError, ENRICH_ORDER_SQL } from './types.ts';
 import { computeAnomaliesFromBuckets } from './cycle/anomaly.ts';
 import { resolveBoostMap, resolveHardExcludes } from './search/source-boost.ts';
 import { buildSourceFactorCase, buildHardExcludeClause, buildVisibilityClause, buildRecencyComponentSql, buildBestPerPagePoolCte, buildOrFallbackWebsearchQuery } from './search/sql-ranking.ts';
@@ -1578,106 +1579,19 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   async listPages(filters?: PageFilters): Promise<Page[]> {
-    return (await this.readPageRows(filters)).map(rowToPage);
+    return (await pageQueries.readPageRows(this, filters)).map(rowToPage);
   }
 
   async listPageIds(filters?: PageFilters): Promise<number[]> {
-    return (await this.readPageRows(filters, true)).map(row => Number(row.id));
+    return (await pageQueries.readPageRows(this, filters, true)).map(row => Number(row.id));
   }
 
-  private async readPageRows(filters?: PageFilters, idsOnly = false): Promise<Record<string, unknown>[]> {
-    const limit = filters?.limit || 100;
-    const offset = filters?.offset || 0;
-
-    const where: string[] = [];
-    const params: unknown[] = [];
-    const tagJoin = filters?.tag ? 'JOIN tags t ON t.page_id = p.id' : '';
-    if (filters?.pageIds) {
-      params.push(filters.pageIds);
-      where.push(`p.id = ANY($${params.length}::int[])`);
-    }
-
-    if (filters?.type) {
-      params.push(filters.type);
-      where.push(`p.type = $${params.length}`);
-    }
-    if (filters?.tag) {
-      params.push(filters.tag);
-      where.push(`t.tag = $${params.length}`);
-    }
-    if (filters?.updated_after) {
-      params.push(filters.updated_after);
-      where.push(`p.updated_at > $${params.length}::timestamptz`);
-    }
-    // slugPrefix uses the (source_id, slug) UNIQUE btree for index range scans.
-    // Escape LIKE metacharacters so the user prefix is treated as a literal.
-    if (filters?.slugPrefix) {
-      const escaped = filters.slugPrefix.replace(/[\\%_]/g, (c) => '\\' + c) + '%';
-      params.push(escaped);
-      where.push(`p.slug LIKE $${params.length} ESCAPE '\\'`);
-    }
-    // v0.31.12 + v0.34.1 (#876, D9): scope to a single source OR an array
-    // of sources. Array form wins (federated subsumes scalar).
-    if (filters?.sourceIds && filters.sourceIds.length > 0) {
-      params.push(filters.sourceIds);
-      where.push(`p.source_id = ANY($${params.length}::text[])`);
-    } else if (filters?.sourceId) {
-      params.push(filters.sourceId);
-      where.push(`p.source_id = $${params.length}`);
-    }
-    // v0.26.5: hide soft-deleted by default; opt in via filters.includeDeleted.
-    if (filters?.includeDeleted !== true) {
-      where.push('p.deleted_at IS NULL');
-      where.push(await memoryPageFilterForSchema(this,'p'));
-    }
-    if (filters?.excludePrivate === true) {
-      where.push(privatePagesFilterFragment('p'));
-    }
-
-    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-    params.push(limit, offset);
-    const limitSql = `LIMIT $${params.length - 1} OFFSET $${params.length}`;
-
-    // v0.29: ORDER BY threading via PAGE_SORT_SQL whitelist (no SQL injection).
-    const sortKey = filters?.sort && PAGE_SORT_SQL[filters.sort] ? filters.sort : 'updated_desc';
-    const orderBy = PAGE_SORT_SQL[sortKey];
-
-    const { rows } = await this.db.query(
-      `SELECT ${idsOnly ? 'p.id' : 'p.*'} FROM pages p ${tagJoin} ${whereSql}
-       ORDER BY ${orderBy} ${limitSql}`,
-      params
-    );
-
-    return rows as Record<string, unknown>[];
+  getAllSlugs(opts?: { sourceId?: string }) {
+    return pageQueries.getAllSlugs(this, opts);
   }
 
-  async getAllSlugs(opts?: { sourceId?: string }): Promise<Set<string>> {
-    // v0.31.8 (D12): when opts.sourceId is set, return only that source's
-    // slugs (used by reconcileLinks so wikilink resolution doesn't span
-    // unrelated sources). Without opts, returns the union across sources
-    // (pre-v0.31.8 behavior — preserved for callers that still expect the
-    // brain-wide slug index, e.g. extract.ts's link resolver).
-    if (opts?.sourceId) {
-      const { rows } = await this.db.query(
-        'SELECT slug FROM pages WHERE source_id = $1',
-        [opts.sourceId]
-      );
-      return new Set((rows as { slug: string }[]).map(r => r.slug));
-    }
-    const { rows } = await this.db.query('SELECT slug FROM pages');
-    return new Set((rows as { slug: string }[]).map(r => r.slug));
-  }
-
-  async listAllPageRefs(): Promise<Array<{ slug: string; source_id: string }>> {
-    // v0.32.8: see postgres-engine.ts:listAllPageRefs for context. ORDER BY
-    // (source_id, slug) for determinism; WHERE deleted_at IS NULL matches
-    // default page visibility.
-    const { rows } = await this.db.query(
-      `SELECT slug, source_id FROM pages
-       WHERE deleted_at IS NULL
-       ORDER BY source_id, slug`
-    );
-    return (rows as { slug: string; source_id: string }[]).map(r => ({ slug: r.slug, source_id: r.source_id }));
+  listAllPageRefs() {
+    return pageQueries.listAllPageRefs(this);
   }
 
   async listAllSources(opts?: {
@@ -3013,89 +2927,16 @@ export class PGLiteEngine implements BrainEngine {
     return rows as unknown as StaleChunkRow[];
   }
 
-  private buildStalePagesWhere(opts?: { sourceId?: string; versionTs?: string; excludePathPattern?: string; slugs?: string[] }): { where: string; params: unknown[] } {
-    const conds: string[] = ['deleted_at IS NULL'];
-    const params: unknown[] = [];
-    if (opts?.versionTs) {
-      params.push(opts.versionTs);
-      conds.push(`(links_extracted_at IS NULL OR links_extracted_at < $${params.length}::timestamptz OR updated_at > links_extracted_at)`);
-    } else {
-      conds.push('(links_extracted_at IS NULL OR updated_at > links_extracted_at)');
-    }
-    const freshness=conds.pop()!;
-    conds.push(`(${freshness} OR id IN (SELECT w.origin_page_id FROM wanted_links w JOIN pages t ON (t.source_id=w.target_source_id OR (t.source_id='default' AND w.target_source_id=w.source_id))
-  AND t.deleted_at IS NULL AND (t.slug=w.target_ref OR (w.ref_kind='name' AND (regexp_replace(t.slug,'^.*/','')=w.target_ref OR lower(t.title)=w.target_ref OR EXISTS(SELECT 1 FROM page_aliases a WHERE a.slug=t.slug AND a.source_id=t.source_id AND a.alias_norm=w.target_ref)))) WHERE t.updated_at>w.checked_at))`);
-    if (opts?.sourceId) {
-      params.push(opts.sourceId);
-      conds.push(`source_id = $${params.length}`);
-    }
-    if (opts?.excludePathPattern) {
-      params.push(opts.excludePathPattern);
-      conds.push(`slug !~* $${params.length} AND replace(COALESCE(source_path, ''), chr(92), '/') !~* $${params.length}`);
-    }
-    if (opts?.slugs) {
-      params.push(opts.slugs);
-      conds.push(`slug = ANY($${params.length}::text[])`);
-    }
-    return { where: conds.join(' AND '), params };
+  countStalePagesForExtraction(...args: Parameters<BrainEngine['countStalePagesForExtraction']>) {
+    return pageQueries.countStalePagesForExtraction(this, ...args);
   }
 
-  async countStalePagesForExtraction(opts?: { sourceId?: string; versionTs?: string; excludePathPattern?: string; slugs?: string[] }): Promise<number> {
-    try {
-      const { where, params } = this.buildStalePagesWhere(opts);
-      const { rows } = await this.db.query<{ count: number }>(
-        `SELECT count(*)::int AS count FROM pages WHERE ${where}`,
-        params,
-      );
-      return rows[0]?.count ?? 0;
-    } catch (error) {
-      if (isUndefinedColumnError(error, 'links_extracted_at')) return 0;
-      throw error;
-    }
+  listStalePagesForExtraction(...args: Parameters<BrainEngine['listStalePagesForExtraction']>) {
+    return pageQueries.listStalePagesForExtraction(this, ...args);
   }
 
-  async listStalePagesForExtraction(opts: {
-    batchSize: number;
-    afterPageId?: number;
-    sourceId?: string;
-    versionTs?: string;
-    excludePathPattern?: string;
-    slugs?: string[];
-  }): Promise<StalePageRow[]> {
-    const { where, params } = this.buildStalePagesWhere(opts);
-    let afterClause = '';
-    if (opts.afterPageId != null) {
-      params.push(opts.afterPageId);
-      afterClause = ` AND id > $${params.length}`;
-    }
-    params.push(opts.batchSize);
-    const limitIdx = params.length;
-    const { rows } = await this.db.query(
-      `SELECT id, slug, source_id, type, title, compiled_truth, timeline, frontmatter, updated_at,
-              to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_iso
-         FROM pages
-         WHERE ${where}${afterClause}
-         ORDER BY id
-         LIMIT $${limitIdx}`,
-      params,
-    );
-    return (rows as Record<string, unknown>[]).map(rowToStalePage);
-  }
-
-  async markPagesExtractedBatch(
-    refs: Array<{ slug: string; source_id: string; extractedAt?: string }>,
-    defaultExtractedAt: string,
-  ): Promise<void> {
-    if (refs.length === 0) return;
-    const slugs = refs.map(r => r.slug);
-    const srcs = refs.map(r => r.source_id);
-    const tss = refs.map(r => r.extractedAt ?? defaultExtractedAt);
-    await this.db.query(
-      `UPDATE pages p SET links_extracted_at = v.ts::timestamptz
-         FROM unnest($1::text[], $2::text[], $3::text[]) AS v(slug, source_id, ts)
-         WHERE p.slug = v.slug AND p.source_id = v.source_id`,
-      [slugs, srcs, tss],
-    );
+  markPagesExtractedBatch(...args: Parameters<BrainEngine['markPagesExtractedBatch']>) {
+    return pageQueries.markPagesExtractedBatch(this, ...args);
   }
 
   async deleteChunks(slug: string, opts?: { sourceId?: string }): Promise<void> {

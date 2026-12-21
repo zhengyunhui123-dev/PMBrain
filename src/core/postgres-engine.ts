@@ -9,7 +9,7 @@ import {closePostgresPool} from './postgres-lifecycle.ts';
 import { readRelationalFanout, readTakes } from './search/read-enrichment.ts';
 import { CONSOLIDATABLE_FACT_SQL } from './facts/ambient-recall.ts';
 import { contentEventDateExpr } from './search/content-date-sql.ts';
-import { currentMemoryTakeSql, memoryPageIsCurrent, memoryPageFilterForSchema } from './pmbrain-adapters/memory-projections.ts';
+import { currentMemoryTakeSql, memoryPageIsCurrent } from './pmbrain-adapters/memory-projections.ts';
 import postgres from 'postgres';
 import type {
   BrainEngine,
@@ -53,7 +53,7 @@ import {
 } from './search/embedding-column.ts';
 import type {
   Page, PageInput, PageFilters, PageType,
-  Chunk, ChunkInput, StaleChunkRow, StalePageRow,
+  Chunk, ChunkInput, StaleChunkRow,
   SearchResult, SearchOpts,
   Link, GraphNode, GraphPath,
   TimelineEntry, TimelineInput, TimelineOpts,
@@ -71,12 +71,13 @@ import type {
   EmotionalWeightInputRow, EmotionalWeightWriteRow,
   EnrichCandidatesOpts, EnrichCandidate,
 } from './types.ts';
-import { GBrainError, PAGE_SORT_SQL, ENRICH_ORDER_SQL } from './types.ts';
+import { GBrainError, ENRICH_ORDER_SQL } from './types.ts';
 import { computeAnomaliesFromBuckets } from './cycle/anomaly.ts';
 import * as db from './db.ts';
 import { ConnectionManager } from './connection-manager.ts';
 import { logConnectionEvent } from './connection-audit.ts';
-import { validateSlug, contentHash, rowToPage, rowToStalePage, rowToChunk, rowToSearchResult, parseEmbedding, tryParseEmbedding, takeRowToTake, isUndefinedTableError, isUndefinedColumnError, warnOncePerProcess } from './utils.ts';
+import * as pageQueries from './page-queries.ts';
+import { validateSlug, contentHash, rowToPage, rowToChunk, rowToSearchResult, parseEmbedding, tryParseEmbedding, takeRowToTake, isUndefinedTableError, warnOncePerProcess } from './utils.ts';
 import { resolveBoostMap, resolveHardExcludes } from './search/source-boost.ts';
 import { buildSourceFactorCase, buildHardExcludeClause, buildVisibilityClause, buildRecencyComponentSql, buildBestPerPagePoolCte, buildOrFallbackWebsearchQuery } from './search/sql-ranking.ts';
 import { privatePagesFilterFragment, privateProvenanceFilterFragment, privateTimelineEventFilterFragment } from './search/private-visibility.ts';
@@ -1263,90 +1264,19 @@ export class PostgresEngine implements BrainEngine {
   }
 
   async listPages(filters?: PageFilters): Promise<Page[]> {
-    return (await this.readPageRows(filters)).map(rowToPage);
+    return (await pageQueries.readPageRows(this, filters)).map(rowToPage);
   }
 
   async listPageIds(filters?: PageFilters): Promise<number[]> {
-    return (await this.readPageRows(filters, true)).map(row => Number(row.id));
+    return (await pageQueries.readPageRows(this, filters, true)).map(row => Number(row.id));
   }
 
-  private async readPageRows(filters?: PageFilters, idsOnly = false): Promise<Record<string, unknown>[]> {
-    const sql = this.sql;
-    const limit = filters?.limit || 100;
-    const offset = filters?.offset || 0;
-    const updatedAfter = filters?.updated_after;
-
-    // postgres.js sql.unsafe is awkward for conditional WHERE; use raw query branching.
-    // The 4 dimensions (type, tag, updated_after, none) cross-product into 8 cases;
-    // we use postgres.js's tagged-template chaining via sql`` fragments instead.
-
-    // Build conditions with sql fragments. postgres.js supports fragment composition.
-    const typeCondition = filters?.type ? sql`AND p.type = ${filters.type}` : sql``;
-    const tagJoin = filters?.tag ? sql`JOIN tags t ON t.page_id = p.id` : sql``;
-    const tagCondition = filters?.tag ? sql`AND t.tag = ${filters.tag}` : sql``;
-    const updatedCondition = updatedAfter ? sql`AND p.updated_at > ${updatedAfter}::timestamptz` : sql``;
-    // slugPrefix uses the (source_id, slug) UNIQUE btree index for range scans.
-    // Escape LIKE metacharacters so the user prefix is treated as a literal.
-    const slugPrefix = filters?.slugPrefix;
-    const slugCondition = slugPrefix
-      ? sql`AND p.slug LIKE ${slugPrefix.replace(/[\\%_]/g, (c) => '\\' + c) + '%'} ESCAPE '\\'`
-      : sql``;
-    // v0.31.12 + v0.34.1 (#876, D9): scope to a single source OR an array
-    // of sources. When BOTH are set, the array wins (federated semantics
-    // subsume the scalar case). When neither is set, no filter applies.
-    const sourceCondition = filters?.sourceIds && filters.sourceIds.length > 0
-      ? sql`AND p.source_id = ANY(${filters.sourceIds}::text[])`
-      : filters?.sourceId
-        ? sql`AND p.source_id = ${filters.sourceId}`
-        : sql``;
-    // v0.26.5: hide soft-deleted by default; opt in via filters.includeDeleted.
-    const deletedCondition = filters?.includeDeleted === true
-      ? sql``
-      : sql`AND p.deleted_at IS NULL AND ${sql.unsafe(await memoryPageFilterForSchema(this,'p'))}`;
-    const privateCondition = filters?.excludePrivate === true
-      ? sql.unsafe(`AND ${privatePagesFilterFragment('p')}`)
-      : sql``;
-    const idCondition = filters?.pageIds ? sql`AND p.id = ANY(${filters.pageIds}::int[])` : sql``;
-    const projection = sql.unsafe(idsOnly ? 'p.id' : 'p.*');
-
-    // v0.29: ORDER BY threading via PAGE_SORT_SQL whitelist (no SQL injection).
-    // postgres.js sql.unsafe lets us splice the literal fragment safely.
-    const sortKey = filters?.sort && PAGE_SORT_SQL[filters.sort] ? filters.sort : 'updated_desc';
-    const orderBy = sql.unsafe(PAGE_SORT_SQL[sortKey]);
-
-    const rows = await sql`
-      SELECT ${projection} FROM pages p
-      ${tagJoin}
-      WHERE 1=1 ${typeCondition} ${tagCondition} ${updatedCondition} ${slugCondition} ${sourceCondition} ${deletedCondition} ${privateCondition} ${idCondition}
-      ORDER BY ${orderBy} LIMIT ${limit} OFFSET ${offset}
-    `;
-
-    return [...rows] as Record<string, unknown>[];
+  getAllSlugs(opts?: { sourceId?: string }) {
+    return pageQueries.getAllSlugs(this, opts);
   }
 
-  async getAllSlugs(opts?: { sourceId?: string }): Promise<Set<string>> {
-    const sql = this.sql;
-    // v0.31.8 (D12): two-branch. See pglite-engine.ts:getAllSlugs for context.
-    if (opts?.sourceId) {
-      const rows = await sql`SELECT slug FROM pages WHERE source_id = ${opts.sourceId}`;
-      return new Set(rows.map((r) => r.slug as string));
-    }
-    const rows = await sql`SELECT slug FROM pages`;
-    return new Set(rows.map((r) => r.slug as string));
-  }
-
-  async listAllPageRefs(): Promise<Array<{ slug: string; source_id: string }>> {
-    // v0.32.8: cross-source page enumeration. ORDER BY (source_id, slug) for
-    // deterministic iteration (F11) — same-slug-different-source pages stay
-    // grouped predictably. WHERE deleted_at IS NULL matches default getPage
-    // visibility semantics (v0.26.5).
-    const sql = this.sql;
-    const rows = await sql`
-      SELECT slug, source_id FROM pages
-      WHERE deleted_at IS NULL
-      ORDER BY source_id, slug
-    `;
-    return rows.map((r) => ({ slug: r.slug as string, source_id: r.source_id as string }));
+  listAllPageRefs() {
+    return pageQueries.listAllPageRefs(this);
   }
 
   async listAllSources(opts?: {
@@ -2668,89 +2598,16 @@ export class PostgresEngine implements BrainEngine {
     return rows as unknown as StaleChunkRow[];
   }
 
-  private buildStalePagesWhere(opts?: { sourceId?: string; versionTs?: string; excludePathPattern?: string; slugs?: string[] }): { where: string; params: unknown[] } {
-    const conds: string[] = ['deleted_at IS NULL'];
-    const params: unknown[] = [];
-    if (opts?.versionTs) {
-      params.push(opts.versionTs);
-      conds.push(`(links_extracted_at IS NULL OR links_extracted_at < $${params.length}::timestamptz OR updated_at > links_extracted_at)`);
-    } else {
-      conds.push('(links_extracted_at IS NULL OR updated_at > links_extracted_at)');
-    }
-    const freshness=conds.pop()!;
-    conds.push(`(${freshness} OR id IN (SELECT w.origin_page_id FROM wanted_links w JOIN pages t ON (t.source_id=w.target_source_id OR (t.source_id='default' AND w.target_source_id=w.source_id))
-  AND t.deleted_at IS NULL AND (t.slug=w.target_ref OR (w.ref_kind='name' AND (regexp_replace(t.slug,'^.*/','')=w.target_ref OR lower(t.title)=w.target_ref OR EXISTS(SELECT 1 FROM page_aliases a WHERE a.slug=t.slug AND a.source_id=t.source_id AND a.alias_norm=w.target_ref)))) WHERE t.updated_at>w.checked_at))`);
-    if (opts?.sourceId) {
-      params.push(opts.sourceId);
-      conds.push(`source_id = $${params.length}`);
-    }
-    if (opts?.excludePathPattern) {
-      params.push(opts.excludePathPattern);
-      conds.push(`slug !~* $${params.length} AND replace(COALESCE(source_path, ''), chr(92), '/') !~* $${params.length}`);
-    }
-    if (opts?.slugs) {
-      params.push(opts.slugs);
-      conds.push(`slug = ANY($${params.length}::text[])`);
-    }
-    return { where: conds.join(' AND '), params };
+  countStalePagesForExtraction(...args: Parameters<BrainEngine['countStalePagesForExtraction']>) {
+    return pageQueries.countStalePagesForExtraction(this, ...args);
   }
 
-  async countStalePagesForExtraction(opts?: { sourceId?: string; versionTs?: string; excludePathPattern?: string; slugs?: string[] }): Promise<number> {
-    try {
-      const { where, params } = this.buildStalePagesWhere(opts);
-      const rows = await this.executeRaw<{ count: number }>(
-        `SELECT count(*)::int AS count FROM pages WHERE ${where}`,
-        params,
-      );
-      return rows[0]?.count ?? 0;
-    } catch (error) {
-      if (isUndefinedColumnError(error, 'links_extracted_at')) return 0;
-      throw error;
-    }
+  listStalePagesForExtraction(...args: Parameters<BrainEngine['listStalePagesForExtraction']>) {
+    return pageQueries.listStalePagesForExtraction(this, ...args);
   }
 
-  async listStalePagesForExtraction(opts: {
-    batchSize: number;
-    afterPageId?: number;
-    sourceId?: string;
-    versionTs?: string;
-    excludePathPattern?: string;
-    slugs?: string[];
-  }): Promise<StalePageRow[]> {
-    const { where, params } = this.buildStalePagesWhere(opts);
-    let afterClause = '';
-    if (opts.afterPageId != null) {
-      params.push(opts.afterPageId);
-      afterClause = ` AND id > $${params.length}`;
-    }
-    params.push(opts.batchSize);
-    const limitIdx = params.length;
-    const rows = await this.executeRaw(
-      `SELECT id, slug, source_id, type, title, compiled_truth, timeline, frontmatter, updated_at,
-              to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS updated_at_iso
-         FROM pages
-         WHERE ${where}${afterClause}
-         ORDER BY id
-         LIMIT $${limitIdx}`,
-      params,
-    );
-    return (rows as Record<string, unknown>[]).map(rowToStalePage);
-  }
-
-  async markPagesExtractedBatch(
-    refs: Array<{ slug: string; source_id: string; extractedAt?: string }>,
-    defaultExtractedAt: string,
-  ): Promise<void> {
-    if (refs.length === 0) return;
-    const slugs = refs.map(r => r.slug);
-    const srcs = refs.map(r => r.source_id);
-    const tss = refs.map(r => r.extractedAt ?? defaultExtractedAt);
-    await this.executeRaw(
-      `UPDATE pages p SET links_extracted_at = v.ts::timestamptz
-         FROM unnest($1::text[], $2::text[], $3::text[]) AS v(slug, source_id, ts)
-         WHERE p.slug = v.slug AND p.source_id = v.source_id`,
-      [slugs, srcs, tss],
-    );
+  markPagesExtractedBatch(...args: Parameters<BrainEngine['markPagesExtractedBatch']>) {
+    return pageQueries.markPagesExtractedBatch(this, ...args);
   }
 
   async deleteChunks(slug: string, opts?: { sourceId?: string }): Promise<void> {

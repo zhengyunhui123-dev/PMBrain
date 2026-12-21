@@ -1,5 +1,5 @@
-import { dreamPhaseDetail, phaseHasPendingWork, type DreamPhaseState } from './dream-phase-state';
-import type { MaintenanceRoundProgress } from './maintenance-progress';
+import { dreamPhaseDetail, phaseHasPendingWork, type DreamPhaseState } from './dream-phase-state.ts';
+import type { MaintenanceRoundProgress } from './maintenance-progress.ts';
 
 export const DEEP_ORGANIZE_STAGES = [
   { id: 'check', title: '检查知识库', detail: '核对页面格式与反向链接', phases: ['lint', 'backlinks'] },

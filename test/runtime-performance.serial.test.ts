@@ -280,3 +280,25 @@ test('批量版本查询沿用单页可见性，排除失效记忆、已删除�
     expect(Object.keys(await searchOptimizeRevisions(engine, 'other', pages))).toEqual([]);
   });
 }, 60000);
+
+test('批量核对向量授权时保留暂停和来源隔离，拒绝缺项', async () => {
+  await fixture(async engine => {
+    const slugs = Array.from({length: 513}, (_, i) => 'receipt-' + i);
+    await enqueueSearchOptimize(engine, 'default', slugs);
+    await pauseSearchOptimize(engine, true);
+    const read = spyOn(engine, 'getConfig');
+    const raw = spyOn(engine, 'executeRaw');
+    try {
+      expect((await loadSearchOptimize(engine)).pending).toBe(513);
+      expect(read).not.toHaveBeenCalled();
+      expect(raw).toHaveBeenCalledTimes(1);
+      const accepted = await enqueueCapturedSearchOptimize(engine, 'default', ['new-page'], [...slugs, slugs[0]!]);
+      expect(accepted).toMatchObject({ pending: 514, paused: true });
+      const reads = read.mock.calls.filter(([key]) => key.startsWith('pmbrain.search_optimize.page.')).length;
+      const batches = raw.mock.calls.filter(([,args])=>Array.isArray(args?.[0]) && args[0].length>1).length;
+      expect(reads + batches).toBeLessThan(10);
+      expect((await enqueueCapturedSearchOptimize(engine, 'default', ['denied'], [...slugs, 'absent'])).pending).toBe(514);
+      expect((await enqueueCapturedSearchOptimize(engine, 'other', ['denied'], slugs)).pending).toBe(514);
+    } finally { read.mockRestore(); raw.mockRestore(); }
+  });
+}, 90000);

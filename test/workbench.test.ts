@@ -469,3 +469,15 @@ test('自定义系统提示词和温度会交给模型，留空时仍用知识�
   expect(seen[1]?.system).toContain('知识工作台助手');
   expect(seen[1]?.temperature).toBeUndefined();
 });
+
+test('同一来源首次引用优先，跨来源、空来源及工具回执保留各自编号',async()=>{
+  const {conversationCitations,referenceProjection}=await import('../src/product/workbench/context');
+  const refs=[null,'null','a','b'].map(sourceId=>({sourceId,slug:'same',title:String(sourceId),snippet:'正文'}));
+  const message={id:'1',role:'assistant' as const,status:'complete' as const,createdAt:'',text:'[1] [2] [3] [4] [9]',citations:refs};
+  const catalog=conversationCitations([{...message,status:'running',citations:[{...refs[0]!,slug:'skip'}]},message,{...message,citations:[{...refs[0]!,title:'later'}]}]);
+  expect(catalog).toEqual(refs);
+  const projected=referenceProjection({...message,citations:[...refs].reverse(),toolCalls:[{id:'t',name:'tool',input:'',startedAt:'',status:'complete',output:'{"citation":1,"results":[{"citation":2}]}'}]},catalog);
+  expect(projected.text).toBe('[4] [3] [2] [1] [9]');
+  expect(JSON.parse(projected.toolCalls![0]!.output!)).toEqual({citation:4,results:[{citation:3}]});
+  expect(message.text).toBe('[1] [2] [3] [4] [9]');
+});

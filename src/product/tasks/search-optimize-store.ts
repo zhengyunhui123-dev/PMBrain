@@ -114,12 +114,21 @@ async function ready(engine: BrainEngine): Promise<void> {
   await migration;
 }
 
-export async function loadSearchOptimize(engine: BrainEngine): Promise<SearchOptimizeView> {
-  await ready(engine);
+async function readQueueHead(engine: BrainEngine) {
   const [row] = await engine.executeRaw<{ meta: string; item: string | null }>(`SELECT value AS meta,
     (SELECT value FROM config WHERE key>=$2 AND key<=$3 AND left(key,length($4))=$4 ORDER BY key LIMIT 1) AS item FROM config WHERE key=$1`,
   [SEARCH_OPTIMIZE_CONFIG, `${pendingPrefix}0000000000000000`, `${pendingPrefix}9999999999999999`, pendingPrefix]);
-  const meta = decode<QueueMeta>(row.meta)!;
+  return row;
+}
+
+export async function loadSearchOptimize(engine: BrainEngine): Promise<SearchOptimizeView> {
+  let row = await readQueueHead(engine);
+  let meta = decode<QueueMeta>(row?.meta);
+  if (meta?.version !== 2 || meta.migration !== undefined) {
+    await ready(engine);
+    row = await readQueueHead(engine);
+    meta = decode<QueueMeta>(row.meta)!;
+  }
   const item = decode<SearchOptimizeItem>(row.item);
   return { paused: meta.paused, done: meta.done, pending: meta.pending, items: item ? [item] : [], skippedMissingPages: meta.skippedMissingPages };
 }
@@ -271,9 +280,12 @@ export async function enqueueCapturedSearchOptimize(engine: BrainEngine, sourceI
   await ready(engine);
   const sources = cleanSlugs(sourceSlugs);
   if (!sources.length) return loadSearchOptimize(engine);
-  for (const slug of sources) {
-    const page = decode<QueuePage>(await engine.getConfig(pageKey(sourceId, slug)));
-    if (!page?.authorized) return loadSearchOptimize(engine);
+  for (let start = 0; start < sources.length; start += 256) {
+    const keys = sources.slice(start, start + 256).map(slug => pageKey(sourceId, slug));
+    const rows = await engine.executeRaw<{ key: string; value: string }>(
+      'SELECT key,value FROM config WHERE key=ANY($1::text[])', [keys]);
+    const authorized = new Set(rows.filter(row => decode<QueuePage>(row.value)?.authorized).map(row => row.key));
+    if (!keys.every(key => authorized.has(key))) return loadSearchOptimize(engine);
   }
   return enqueueSearchOptimize(engine, sourceId, writtenSlugs);
 }

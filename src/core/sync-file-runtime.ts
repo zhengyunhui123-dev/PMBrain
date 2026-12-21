@@ -3,6 +3,12 @@ import type { ImportResult } from './import-file.ts';
 
 export const SYNC_FILE_FORMAT_VERSION = 1;
 
+export interface SyncFileStat {
+  originalSize?: number;
+  originalMtime?: number;
+  originalCtime?: number;
+}
+
 export type SyncFileOptions = {
   noEmbed: boolean;
   forceRechunk?: boolean;

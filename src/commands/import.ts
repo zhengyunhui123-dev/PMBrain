@@ -1,7 +1,6 @@
 import { readdirSync, lstatSync, existsSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { dirname, join, relative, resolve, isAbsolute } from 'path';
-import { cpus, totalmem } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
 import { isMissingSyncPath, type SyncFileRuntime, type SyncFileOptions } from '../core/sync-file-runtime.ts';
@@ -38,17 +37,6 @@ import {
   isGinCorruptionError,
   repairPgliteGinIndexes,
 } from '../core/pglite-gin-repair.ts';
-
-function defaultWorkers(): number {
-  const cpuCount = cpus().length;
-  const memGB = totalmem() / (1024 ** 3);
-  // Network-bound, so we can go higher than CPU count.
-  // Cap by: DB pool (leave 2 for other queries), CPU, memory.
-  const byPool = 8;
-  const byCpu = Math.max(2, cpuCount);
-  const byMem = Math.floor(memGB * 2);
-  return Math.min(byPool, byCpu, byMem);
-}
 
 /** Bug 9 — surface per-file failures so callers (performFullSync) can gate state advances. */
 export interface RunImportResult {

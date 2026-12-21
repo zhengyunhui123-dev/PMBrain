@@ -443,32 +443,6 @@ export function decodeCheckpointEntry(entry: string): DecodedEntry | null {
   };
 }
 
-/** Returns the newest endIso for a given (sourceId, slug), or null if absent. */
-function findCompletedEndIso(
-  entries: string[],
-  sourceId: string,
-  slug: string,
-): string | null {
-  let best: string | null = null;
-  for (const e of entries) {
-    const d = decodeCheckpointEntry(e);
-    if (!d) continue;
-    if (d.sourceId !== sourceId) continue;
-    if (d.slug !== slug) continue;
-    if (best === null || d.endIso > best) best = d.endIso;
-  }
-  return best;
-}
-
-/** Returns entries with all (sourceId, slug)-matching rows stripped. */
-function filterOutSlug(entries: string[], sourceId: string, slug: string): string[] {
-  return entries.filter((e) => {
-    const d = decodeCheckpointEntry(e);
-    if (!d) return true;
-    return !(d.sourceId === sourceId && d.slug === slug);
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Body cap (Eng A2).
 // ---------------------------------------------------------------------------

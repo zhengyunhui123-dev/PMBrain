@@ -123,3 +123,10 @@ test('编辑密钥带上已保存的值，复制编辑删除在悬停出现，�
   }
   expect(SERVICE_PRESETS.map(([id]) => id).slice(0, 9)).toEqual(['ollama', 'deepseek', 'service-siliconflow', 'zhipu', 'service-dmxapi', 'service-qiniu', 'service-lmstudio', 'service-moonshot', 'service-baichuan']);
 });
+
+test('交错分组按首次出现顺序展示，保留同名模型与独立项',()=>{
+  const models=['a/1','b/1','solo','b/2','a/2','end'].map(id=>newServiceModel(id));
+  expect(serviceModelSections(models).map(section=>[section.group,section.models.map(model=>model.id)])).toEqual([
+    ['a',['a/1','a/2']],['b',['b/1','b/2']],[null,['solo','end']],
+  ]);
+});

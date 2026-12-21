@@ -262,15 +262,15 @@ export async function selectEntityCaptureCandidates(
     page_id: number;
     body_bytes:number;
     revision:string;
+    source_incarnation:string;
   }>(
-    `SELECT slug, source_id, title, ${options.metadataOnly?"''::text AS compiled_truth":'compiled_truth'},pages.id AS page_id,octet_length(compiled_truth) AS body_bytes,knowledge_revision::text revision
-       FROM pages
+    `SELECT slug, source_id, title, ${options.metadataOnly?"''::text AS compiled_truth":'compiled_truth'},pages.id AS page_id,octet_length(compiled_truth) AS body_bytes,knowledge_revision::text revision, source_incarnation
+       FROM pages JOIN (SELECT id AS source_key, incarnation::text AS source_incarnation FROM sources WHERE NOT archived) active_sources ON source_key=pages.source_id
       WHERE deleted_at IS NULL
         AND COALESCE(pages.chunker_version,0)>=0
         AND ($1::text IS NULL OR source_id = $1)
         AND ($3::text[] IS NULL OR slug=ANY($3::text[]))
         AND ($4::int IS NULL OR pages.id>$4)
-        AND source_id IN (SELECT id FROM sources WHERE NOT archived)
         AND COALESCE(type, '') NOT IN ('person', 'company', 'organization', 'entity', 'concept', 'project')
         AND slug NOT LIKE 'people/%'
         AND slug NOT LIKE 'companies/%'
@@ -283,12 +283,8 @@ export async function selectEntityCaptureCandidates(
       ORDER BY ${options.limit ? 'pages.id' : 'pages.updated_at DESC, source_id, slug'} LIMIT $5`,
     [sourceId ?? null, MIN_BODY_CHARS,options.slugs??null,options.afterPageId??null,options.limit??null],
   );
-  let sourceRows:Array<{id:string;incarnation:string}>=[];
-  try{sourceRows=await engine.executeRaw('SELECT id,incarnation::text AS incarnation FROM sources');}
-  catch(error){if((error as {code?:string}).code!=='42P01')throw error;}
-  const incarnations=new Map(sourceRows.map(row=>[row.id,row.incarnation]));
   return rows.map(row => ({
-    pageId:row.page_id,sourceIncarnation:incarnations.get(row.source_id??'default'),
+    pageId:row.page_id,sourceIncarnation:row.source_incarnation,
     slug: row.slug,
     sourceId: row.source_id ?? 'default',
     title: row.title?.trim() || row.slug,
@@ -568,7 +564,8 @@ export async function runPhaseCaptureEntities(
 ): Promise<PhaseResult> {
   const captureStartedAt = Date.now();
   throwIfAborted(opts.signal, '[dream] capture entities');
-  const selected: EntityCaptureCandidate[] = [];
+  const candidates: EntityCaptureCandidate[] = [];
+  const requested = opts.slugs && new Set(opts.slugs);
   let afterPageId = 0;
   for (;;) {
     throwIfAborted(opts.signal, '[dream] capture candidate planning');
@@ -577,12 +574,11 @@ export async function runPhaseCaptureEntities(
     }
     if(opts.slugs?.length===0)break;
     const batch = await selectEntityCaptureCandidates(engine, opts.sourceId, { metadataOnly: true, slugs: opts.slugs, afterPageId, limit: 100 });
-    selected.push(...batch.filter(page=>!excludedEntityCapturePath(page.slug)));
+    for (const page of batch) if ((!requested || requested.has(page.slug)) && !excludedEntityCapturePath(page.slug)) candidates.push(page);
     if (batch.length < 100) break;
     afterPageId = Number(batch.at(-1)!.pageId);
     await opts.yieldDuringPhase?.();
   }
-  const candidates = opts.slugs ? selected.filter(page=>opts.slugs!.includes(page.slug)) : selected;
   if (candidates.length === 0) {
     opts.onProgress?.({done:0,total:0,remaining:0,active:0,unit:'分块',elapsed_ms:Date.now()-captureStartedAt});
     return phaseResult('ok', '没有需要识别实体的资料', {

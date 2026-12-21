@@ -14,7 +14,7 @@ import { taskRequiresEvidence } from './task-context';
 import { agentForTurn, buildTurnEnvironment, currentWorkspaceNotes, currentWorkspaceTask, turnEnvironmentPrompt, workspaceSelectionContext } from './agent-runtime';
 import { revisionListing, WorkbenchService, type WorkbenchAnswer, type WorkbenchSummarizer } from './service';
 import { WorkbenchStore } from './store';
-import { contextBudget, estimateTokens, knowledgeReserve, messageTokens, OUTPUT_RESERVE_TOKENS, SUMMARY_OUTPUT_TOKENS, summaryInputBudget,referenceProjection } from './context';
+import { contextBudget, estimateTokens, knowledgeReserve, messageTokens, OUTPUT_RESERVE_TOKENS, SUMMARY_OUTPUT_TOKENS, summaryInputBudget,projectReferences,exceedsTokenBudget } from './context';
 import { KNOWLEDGE_TOOLS, TOOL_INSTRUCTION, runWorkbenchTools } from './tools';
 import { ContextBudgetError, fitProviderRequest, RequestContext,requestOutputTokens } from './context-runtime';
 import {assistantRequestPolicy,requestStage} from './request';
@@ -219,7 +219,7 @@ export function knowledgeWorkbenchAnswer(engine: BrainEngine, dependencies: { se
         const offset=()=>window.fromEnd?window.end-excerpt.length:window.start;
         const nextOffset=()=>offset()+excerpt.length<String(content).length?offset()+excerpt.length:null;
         const excerptRange = () => `\n<excerpt_range>${JSON.stringify({ source_id: hit.source_id, slug: hit.slug, offset: offset(), nextOffset:nextOffset(), totalChars: String(content).length,...(window.eventDate?{eventDate:window.eventDate,eventOffset:window.eventOffset}:{} )})}</excerpt_range>\n`;
-        while (excerpt && estimateTokens(header + excerptRange() + excerpt + '\n（节选）\n') > allowance) {
+        while (excerpt && exceedsTokenBudget(header + excerptRange() + excerpt + '\n（节选）\n', allowance)) {
           const length=Math.floor(excerpt.length*.8);
           excerpt=length?(window.fromEnd?excerpt.slice(-length):excerpt.slice(0,length)):'';
         }
@@ -232,7 +232,7 @@ export function knowledgeWorkbenchAnswer(engine: BrainEngine, dependencies: { se
     }
     if (libraryMiss) onContext?.('这次没能检索知识库，已按当前对话继续回答；知识库、整理和维护不受影响');
     const summaryBlock = summary?.trim() ? (askEvidence ? `\n更早对话的摘要只说明以前说过什么，不是本期工作事实，不要据此写完成项。\n<summary>\n${summary.trim()}\n</summary>` : `\n更早对话的摘要如下，请延续其中的事实，不要向用户复述这份摘要。\n<summary>\n${summary.trim()}\n</summary>`) : '';
-    const projectedMessages=messages.map(item=>referenceProjection(item,citations));
+    const projectedMessages=projectReferences(messages, citations);
     const referenced=new Set([...`${summary??''}\n${evidence}\n${projectedMessages.map(item=>item.text).join('\n')}`.matchAll(/\[(\d+)\]/g)].map(match=>Number(match[1])));
     for (const item of projectedMessages) for (const match of toolContextHistory(item).matchAll(/"citation"\s*:\s*(\d+)/g)) referenced.add(Number(match[1]));
     const sourceCatalog=citations.flatMap((item,index)=>referenced.has(index+1)?[`[${index+1}] ${item.title} ${JSON.stringify({source_id:item.sourceId,slug:item.slug})}`]:[]).join('\n');

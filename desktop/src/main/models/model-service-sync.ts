@@ -1,5 +1,5 @@
 import { getRecipe } from '../../../../src/core/ai/recipes/index.js';
-import { newServiceModel, serviceConnection, serviceNeedsApiKey, type ModelService, type ModelSyncResult, type ServiceModel } from '../../../../shared/model-services.js';
+import { newServiceModel, validServiceEndpoint, serviceConnection, serviceNeedsApiKey, type ModelService, type ModelSyncResult, type ServiceModel } from '../../../../shared/model-services.js';
 import {isDirectMiMo,officialMiMoModel,parseMiMoPricing} from '../../../../shared/model-billing.js';
 import {canonicalLookup} from '../../../../src/core/model-pricing.js';
 
@@ -40,7 +40,7 @@ export async function syncServiceModels(service: ModelService, fetchImpl: typeof
   const connection = serviceConnection(service, kind);
   let url: URL;
   try { url = new URL(connection.baseUrl.trim()); } catch { throw new Error('请填写完整的 API 地址，例如 http://localhost:1234/v1'); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('API 地址只支持不含账号和查询参数的 HTTP(S) 地址');
+  if (!validServiceEndpoint(url)) throw new Error('API 地址只支持不含账号和查询参数的 HTTP(S) 地址');
   if (!getRecipe(service.provider)) throw new Error('不支持的模型平台');
   const key = connection.apiKey.trim();
   if (requiresServiceKey(service, url.href) && !key) throw new Error(`${service.name} 尚未配置 API 密钥。请填写密钥后再同步模型。`);

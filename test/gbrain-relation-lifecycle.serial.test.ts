@@ -214,3 +214,22 @@ test('derived replacement checks revision and keeps manual and typed NER edges',
   expect(rows.some(r => r.link_source === 'manual')).toBe(true);
   expect(rows.some(r => r.link_kind === 'typed_ner')).toBe(true);
 });
+
+test('页面清单与 ID 分页共用来源、标签、前缀、删除和可见性规则', async () => {
+  for (const slug of ['notes/a_1','notes/a_2','notes/a_3','notes/ax4']) {
+    await engine.putPage(slug,{type:'note',title:slug,compiled_truth:'正文',frontmatter:slug.endsWith('2')?{visibility:'private'}:{}});
+    await engine.addTag(slug,'test-filter');
+  }
+  await engine.softDeletePage('notes/a_3');
+  const scope={sourceIds:['default'],sourceId:'wrong',slugPrefix:'notes/a_',tag:'test-filter',type:'note' as const,sort:'slug' as const,updated_after:'2000-01-01'};
+  expect((await engine.getAllSlugs({sourceId:'default'})).has('notes/a_3')).toBe(true);
+  expect((await engine.getAllSlugs({sourceId:'other'})).size).toBe(0);
+  expect((await engine.listAllPageRefs()).map(row=>row.slug)).toEqual(['notes/a_1','notes/a_2','notes/ax4']);
+  const rows=await engine.listPages(scope);
+  expect(rows.map(row=>row.slug)).toEqual(['notes/a_1','notes/a_2']);
+  expect(await engine.listPageIds({...scope,offset:1,limit:1})).toEqual([rows[1]!.id]);
+  expect(await engine.listPageIds({...scope,pageIds:rows.map(row=>row.id),excludePrivate:true})).toEqual([rows[0]!.id]);
+  expect(await engine.listPageIds({...scope,pageIds:[]})).toEqual([]);
+  expect((await engine.listPages({...scope,includeDeleted:true})).map(row=>row.slug)).toEqual(['notes/a_1','notes/a_2','notes/a_3']);
+  expect(await engine.listPages({...scope,sourceIds:[]})).toEqual([]);
+},60000);
