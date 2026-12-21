@@ -16,6 +16,8 @@ import {DocumentRuntime,officeFileSizeLimit} from './document/resource-policy.ts
 import {documentFileHash,snapshotDocument} from './document/file-snapshot.ts';
 import {MAX_STREAMED_OFFICE_BYTES} from '../../shared/document-limits.ts';
 import {importLegacyOffice,type LegacyOfficeCandidate} from './document/legacy-office.ts';
+import {importLargeSpreadsheet} from './document/large-spreadsheet.ts';
+import {needsSpreadsheetBatches} from './document/parsers/spreadsheet-rows.ts';
 import {queueDocumentOcr} from './pmbrain-adapters/deferred-document-ocr.ts';
 
 type OfficeReuseOptions = {
@@ -230,6 +232,18 @@ export async function importOfficeFile(
   try{
   const snapshot=await snapshotDocument(filePath,snapshotPath,runtime);
   if(snapshot.hash!==rawHash)throw new Error(`资料在导入期间已修改，请重新导入：${relativePath}`);
+  if (/\.xls[xm]$/i.test(relativePath) && await needsSpreadsheetBatches(snapshotPath,runtime)) {
+    if(opts.checkOnly)return {slug:slugifyPath(relativePath),status:'skipped',chunks:0,error:'同步检查：需要处理'};
+    const sourceId=opts.sourceId??'default';
+    const result=await importLargeSpreadsheet(engine,snapshotPath,relativePath,{sourceId,hash:rawHash,runtime,validate:snapshot.validate});
+    if(!opts.noEmbed){
+      const {runEmbedCore}=await import('../commands/embed.ts');
+      const embedded=await runEmbedCore(engine,{slugs:[result.slug],sourceId,batchSize:runtime.plan.batchSize,writeBatchSize:4,signal:runtime.signal,quiet:true});
+      if(embedded.failedPages||embedded.incomplete)return {...result,status:'partial',error:embedded.error??'向量化尚未完成，已有正文保留'};
+      result.embeddingPending=false;
+    }
+    return result;
+  }
   const document = await parseOfficeDocument(snapshotPath, {
     structured: opts.structured !== false,
     runtime,

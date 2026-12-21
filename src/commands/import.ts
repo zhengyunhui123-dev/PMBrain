@@ -6,7 +6,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
 import { isMissingSyncPath, type SyncFileRuntime, type SyncFileOptions } from '../core/sync-file-runtime.ts';
 import { importOfficeFile, isOfficeFilePath } from '../core/office-import.ts';
-import type {DocumentRuntime} from '../core/document/resource-policy.ts';
+import {SheetWindowDeferred,type DocumentRuntime} from '../core/document/resource-policy.ts';
 import { importSessionExport, isSessionExportPath } from '../core/conversation-parser/session-import.ts';
 import { loadConfig, gbrainPath } from '../core/config.ts';
 import { createProgress } from '../core/progress.ts';
@@ -340,6 +340,16 @@ export async function runStructuredImport(
     }
   }
   const files = resumeFilter(allFiles, importRoot, completed);
+  if (includeOffice && opts.fileRuntime) {
+    const priority = new Map<string, number>();
+    for (const path of files) {
+      if (/\.xls[xm]$/i.test(path)) {
+        const size = lstatSync(path, { throwIfNoEntry: false })?.size ?? 0;
+        priority.set(path, size >= 8 * 1024 ** 2 ? 2 : 1);
+      }
+    }
+    files.sort((a, b) => (priority.get(a) ?? 0) - (priority.get(b) ?? 0));
+  }
 
   // Determine actual worker count
   const actualWorkers = workerCount > 1 ? workerCount : 1;
@@ -517,7 +527,7 @@ export async function runStructuredImport(
       }
     } catch (e: unknown) {
       opts.runtime?.signal.throwIfAborted();
-      if (opts.fileRuntime?.collectOnly) throw e;
+      if (e instanceof SheetWindowDeferred || opts.fileRuntime?.collectOnly) throw e;
       if (eng.kind === 'pglite' && isGinCorruptionError(e)) {
         if (ginRepaired) {
           throw e instanceof GinIndexUnusableError

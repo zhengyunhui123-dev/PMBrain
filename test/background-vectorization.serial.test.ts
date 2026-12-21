@@ -19,8 +19,8 @@ import { resetGateway } from '../src/core/ai/gateway';
 import type { BrainEngine } from '../src/core/engine';
 import { connectLibraryFolder, createLibraryFolderScheduler, trashLibraryMaterials } from '../src/commands/admin-library-folders';
 
-async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
-  const deadline = Date.now() + 25000;
+async function until<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string,timeout=25000): Promise<T> {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const value = await read();
     if (ready(value)) return value;
@@ -133,6 +133,79 @@ test('忙时导入先成功，空闲才向量化；慢模型请求不占用数�
     expect((await engine.getPage('first'))?.compiled_truth).toContain('原始资料内容');
   });
 }, 90000);
+
+test('同步重启后接管已退出进程的锁，其他活跃持有者保留并等待',async()=>{
+  await fixture(async({engine,runtime,directory,state})=>{
+    state.cpu=0.95;
+    const root=join(directory,'..','锁恢复');
+    mkdirSync(root);
+    const source=await connectLibraryFolder(engine,root);
+    const key='gbrain-sync:'+source;
+    const {hostname}=await import('node:os');
+    const child=Bun.spawn([process.execPath,'-e','process.exit(0)']);
+    await child.exited;
+    const insert=(pid:number)=>engine.executeRaw(`INSERT INTO gbrain_cycle_locks(id,holder_pid,holder_host,acquired_at,ttl_expires_at,last_refreshed_at)
+      VALUES ($1,$2,$3,now()-interval '23 minutes',now()+interval '20 minutes',now()-interval '10 minutes')`,[key,pid,hostname()]);
+    await insert(child.pid);
+    writeFileSync(join(root,'first.md'),'# 旧进程退出后继续同步');
+    const first=await runtime.submitSync(source);
+    const finished=await until(()=>runtime.getRun(first.id),r=>r?.status==='completed'||r?.status==='failed','旧锁仍在阻塞同步',45000);
+    expect(finished?.status).toBe('completed');
+    expect(await engine.getPage('first',{sourceId:source})).toBeTruthy();
+    await insert(process.pid);
+    writeFileSync(join(root,'later.md'),'# 等待原任务释放');
+    const next=await runtime.submitSync(source);
+    const held=await until(()=>engine.executeRaw<{status:string}>("SELECT status FROM minion_jobs WHERE id=$1",[Number(next.id.replace('task-',''))]),r=>['delayed','failed','dead','completed'].includes(r[0]?.status),'未进入等待',45000);
+    expect(held[0].status).toBe('delayed');
+    expect((await runtime.getRun(next.id))?.product?.stage).toContain('自动继续');
+    expect(await engine.getPage('later',{sourceId:source})).toBeNull();
+    expect(await engine.executeRaw('DELETE FROM gbrain_cycle_locks WHERE id=$1 AND holder_pid=$2 RETURNING id',[key,process.pid])).toHaveLength(1);
+    await until(()=>runtime.getRun(next.id),r=>r?.status==='completed','释放后未自动完成',45000);
+    expect(await engine.getPage('later',{sourceId:source})).toBeTruthy();
+  });
+},150000);
+
+test('大表保存断点后先处理其他目录，恢复后不重复入库',async()=>{
+  await fixture(async({engine,runtime,directory,state,calls})=>{
+    state.cpu=0.95;
+    const root=join(directory,'..','批量表格'),other=join(directory,'..','其他资料');
+    mkdirSync(root);mkdirSync(other);
+    const source=await connectLibraryFolder(engine,root),second=await connectLibraryFolder(engine,other);
+    const {default:JSZip}=await import('jszip');
+    const zip=new JSZip();
+    zip.file('xl/workbook.xml','<workbook><sheets><sheet name="数据" id="s"/></sheets></workbook>');
+    zip.file('xl/worksheets/sheet1.xml','<worksheet><sheetData>'+Array.from({length:16000},(_,i)=>
+      `<row r="${i+1}"><c r="A${i+1}" t="inlineStr"><is><t>测试行${i}-${'x'.repeat(160)}</t></is></c></row>`).join('')+'</sheetData></worksheet>');
+    zip.file('xl/printerSettings/printerSettings1.bin',Buffer.alloc(64*1024**2));
+    writeFileSync(join(root,'sheet.xlsx'),await zip.generateAsync({type:'nodebuffer',compression:'DEFLATE',compressionOptions:{level:1}}));
+    writeFileSync(join(root,'note.md'),'# 普通资料');
+    writeFileSync(join(other,'other.md'),'# 第二个目录');
+    const first=await runtime.submitSync(source);
+    const read=async(id:string)=>{
+      const run=await runtime.getRun(id);
+      if(run?.status==='failed')throw new Error(JSON.stringify(run.result)+' '+JSON.stringify((await import('../src/core/sync-failure-ledger.ts')).loadSyncFailures()));
+      return run;
+    };
+    const saved=await until(async()=>{
+      const active=await read(first.id);
+      if(active?.status==='completed')throw new Error('未观察到分批写入 '+JSON.stringify(active.result));
+      return engine.executeRaw<{id:number}>(`SELECT c.id FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.frontmatter ? 'sheet_stage' LIMIT 1`,[source]);
+    },rows=>rows.length===1,'未发现大表断点',90000);
+    const next=await runtime.submitSync(second);
+    await until(async()=>{await read(first.id);return read(next.id);},r=>r?.status==='completed','其他资料没有及时同步',90000);
+    expect((await read(first.id))?.status).not.toBe('completed');
+    expect(await engine.getPage('note',{sourceId:source})).toBeTruthy();
+    expect(await engine.getPage('other',{sourceId:second})).toBeTruthy();
+    await until(()=>read(first.id),r=>r?.status==='completed','大表未自动恢复',90000);
+    const done=await runtime.getRun(first.id);
+    expect(done?.status).toBe('completed');
+    const rows=await engine.executeRaw<{rows:number;kept:boolean}>(`SELECT (p.frontmatter->'document_sheets'->0->>'count')::int AS rows,
+      EXISTS(SELECT 1 FROM content_chunks c WHERE c.page_id=p.id AND c.id=$2) AS kept FROM pages p
+      WHERE p.source_id=$1 AND p.source_path='sheet.xlsx' AND p.deleted_at IS NULL`,[source,saved[0].id]);
+    expect(rows).toEqual([{rows:16000,kept:true}]);
+    expect(calls).toHaveLength(0);
+  });
+},240000);
 
 test('已连接目录自动同步在部分失败时交接已入库资料，原路径更新后补齐新向量', async () => {
   await fixture(async ({ engine, runtime, directory, calls, state }) => {

@@ -105,6 +105,19 @@ export class TaskProgressAdapter {
   event(event: { phase: string; file?: string; event?: string; done?: number; total?: number; ts?: string;
     elapsed_ms?: number; remaining?: number; active?: number; unit?: string; stage?: string; totalKnown?: boolean; failed?: number }): void {
     const raw = event.phase.replace(/^cycle\./, '').replace(/^import\./, '');
+    if (this.kind === 'sync_all' && event.phase.startsWith('import.')) {
+      const files = raw === 'files';
+      const unit = files ? '份资料' : event.unit;
+      if (unit !== this.view.phaseProgress?.unit || (event.file && this.view.file !== event.file.split(/[\\/]/).at(-1))) {
+        this.view.phaseProgress = undefined;
+        this.view.phasePercent = null;
+      }
+      if (files) this.view.file = null;
+      this.event({...event,phase:'sync',unit,totalKnown:files ? event.totalKnown : event.total !== undefined,
+        event:event.event === 'finish' ? 'tick' : event.event,
+        stage:files ? '正在同步目录文件' : event.stage ?? '正在处理资料'});
+      return;
+    }
     if (raw === 'files') {
       if(this.view.name==='快速维护' && this.currentPhase==='sync'){
         const scan=this.view.syncScan??{scanned:0,unchanged:0};
@@ -235,8 +248,16 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
     add('待提炼页',proposals?.details?.remaining);
   }
   add('新增资料', data.imported ?? data.totals?.pages_added);
-  add('跳过资料', data.skipped);
-  add('失败文件', data.errors);
+  if (next.name === '同步资料') {
+    next.metrics = [];
+    if (status === 'completed' || status === 'failed') {
+      if (data.skipped) add('跳过资料', data.skipped);
+      if (data.errors) add('失败文件', data.errors);
+    }
+  } else {
+    add('跳过资料', data.skipped);
+    add('失败文件', data.errors);
+  }
   add('知识分块', data.chunksCreated);
   add(next.relations?.available ? '新增关联' : '新建关联', next.relations?.available ? next.relations.total : data.totals?.links_created);
   add('向量化', data.embedded ?? data.totals?.pages_embedded);
@@ -343,6 +364,7 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
       next.stage = '预览完成，未写入知识库';
       next.metrics = next.metrics.map(metric => ({ ...metric, label: `预计${metric.label}` }));
     }
+    if (next.name === '同步资料' && data.skipped) next.stage = `部分完成，跳过 ${data.skipped} 个文件，请在知识库目录查看原因`;
     if(next.name==='AI 深度整理'&&Array.isArray(data.phases)){
       const ai=data.phases.filter((phase:any)=>['synthesize','extract_atoms','synthesize_concepts','patterns'].includes(phase.phase));
       if(ai.length&&ai.every((phase:any)=>phase.status==='skipped'))next.stage='维护完成，AI 提炼未执行';
@@ -362,7 +384,10 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
       next.stage = '已暂停，已完成的部分保留';
       next.errorReason = null;
     }
-  } else if (status === 'queued' && next.stage !== '等待前面的整理任务完成') next.stage = next.background?.reason ?? '等待执行';
+  } else if (status === 'queued' && next.stage !== '等待前面的整理任务完成') {
+    const waitingForSync = next.name === '同步资料' && /^(等待同一资料源|表格进度已保存)/.test(next.stage);
+    if (!waitingForSync) next.stage = next.background?.reason ?? '等待执行';
+  }
   next.completedSteps = next.steps.filter(step => step.status === 'completed').length;
   const imported = next.name === '导入资料' ? importOutcome(data) : null;
   if (imported && ['completed', 'failed'].includes(status)) {

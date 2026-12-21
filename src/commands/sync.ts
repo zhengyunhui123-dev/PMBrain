@@ -6,7 +6,7 @@ import { tmpdir } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
-import type { SyncFileRuntime } from '../core/sync-file-runtime.ts';
+import { maintenanceFileVersion, type SyncFileRuntime } from '../core/sync-file-runtime.ts';
 import { syncFileManifestKey } from '../core/sync-file-identity.ts';
 import { collectSyncableFiles } from './import.ts';
 import { createInterface } from 'readline';
@@ -23,6 +23,7 @@ import {
 import {
   DEFAULT_SOURCE_ID,
   applySyncFailureGate,
+  isDocumentCapacityLimit,
   loadSyncFailures,
   isSkippablePath,
   resolveAutoSkipThreshold,
@@ -88,6 +89,7 @@ export interface SyncResult {
   /** Pages re-embedded during this sync's auto-embed step. 0 if --no-embed or skipped. */
   embedded: number;
   pagesAffected: string[];
+  skippedFiles?: number;
   failedFiles?: number; // count of parse failures (Bug 9)
   /** Uncommitted working-tree changes intentionally excluded by default. */
   uncommitted?: { added: number; modified: number; deleted: number };
@@ -742,6 +744,28 @@ See also:
   console.log(`job_id=${job.id}`);
 }
 
+async function recoverExitedSyncOwner(engine: BrainEngine, key: string) {
+  if (engine.kind !== 'pglite' || !key.startsWith('gbrain-sync:')) return false;
+  const { inspectLock } = await import('../core/db-lock.ts');
+  const { hostname } = await import('node:os');
+  const lock = await inspectLock(engine, key);
+  if (!lock || lock.ttl_expired) return true;
+  if (lock.holder_host !== hostname() || lock.age_ms < 60_000 || !Number.isSafeInteger(lock.holder_pid)
+    || lock.holder_pid <= 0 || lock.holder_pid === process.pid) return false;
+  try {
+    process.kill(lock.holder_pid, 0);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
+  }
+  const removed = await engine.executeRaw(`DELETE FROM gbrain_cycle_locks
+    WHERE id=$1 AND holder_pid=$2 AND holder_host=$3
+      AND date_trunc('milliseconds',acquired_at)=$4::timestamptz
+      AND date_trunc('milliseconds',last_refreshed_at) IS NOT DISTINCT FROM $5::timestamptz
+    RETURNING id`, [key,lock.holder_pid,lock.holder_host,lock.acquired_at.toISOString(),lock.last_refreshed_at?.toISOString()??null]);
+  return removed.length === 1;
+}
+
 export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
   // v0.22.13 CODEX-2: cross-process writer lock prevents two concurrent
   // syncs from racing on the same last_commit anchor (last writer wins,
@@ -772,13 +796,21 @@ export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<
   const usePerSourcePath = opts.lockId !== undefined || opts.sourceId !== undefined;
 
   if (usePerSourcePath) {
-    try {
-      return await withRefreshingLock(engine, lockKey, () => performSyncInner(engine, opts));
-    } catch (err) {
-      if (err instanceof LockUnavailableError) {
+    let entered = false;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await withRefreshingLock(engine, lockKey, () => {
+          entered = true;
+          return performSyncInner(engine, opts);
+        });
+      } catch (err) {
+        if (entered || !(err instanceof LockUnavailableError) || err.lockId !== lockKey) throw err;
+        if (opts.fileRuntime?.deferWhenBusy) {
+          if (attempt === 0 && await recoverExitedSyncOwner(engine, lockKey)) continue;
+          throw err;
+        }
         throw new Error(await formatLockBusyMessage(engine, lockKey));
       }
-      throw err;
     }
   }
 
@@ -2571,6 +2603,21 @@ async function performFullSync(
       workingTree: workingTreeEnabled,
     }),
   };
+  const sourceId = opts.sourceId ?? DEFAULT_SOURCE_ID;
+  const isolateDocumentLimits = !gitBacked && opts.fileRuntime?.isolateDocumentLimits === true && resolveAutoSkipThreshold() > 0;
+  const versions = new Map<string,string>();
+  const limits = new Map(isolateDocumentLimits ? loadSyncFailures()
+    .filter(row => row.source_id === sourceId && isDocumentCapacityLimit(row.error))
+    .map(row => [row.path,row] as const) : []);
+  const beforeFile = async (path:string) => {
+    if (!/\.(docx|pptx|csv)$/i.test(path)) return;
+    const key = relative(importPath,path);
+    const version = maintenanceFileVersion(path,Infinity);
+    if (!version) return;
+    versions.set(key,version);
+    const prior = limits.get(key);
+    if (prior && prior.fileVersion === version) return prior.error;
+  };
   try {
     result = await runImport(engine, importArgs, {
       commit: headCommit,
@@ -2579,7 +2626,7 @@ async function performFullSync(
       checkpointKey: fullCheckpointKey,
       fileRuntime: opts.fileRuntime,
       preparedFiles: opts.fileRuntime?.importFiles?.(importPath) ?? (opts.localPathOnly ? authoritativeFiles : undefined),
-      runtime: opts.fileRuntime ? { signal: opts.fileRuntime.signal, onFile: async () => {} } : undefined,
+      runtime: opts.fileRuntime ? { signal: opts.fileRuntime.signal, beforeFile: isolateDocumentLimits ? beforeFile : undefined, onFile: async () => {} } : undefined,
       managedBookmark: true,
       exclude: opts.exclude,
       excludePathPattern: opts.excludePathPattern,
@@ -2593,14 +2640,15 @@ async function performFullSync(
     `imported=${result.imported} skipped=${result.skipped} errors=${result.errors}`,
   );
 
-  const sourceId = opts.sourceId ?? DEFAULT_SOURCE_ID;
   const failedPaths = new Set(result.failures.map((failure) => failure.path));
   const succeededPaths = loadSyncFailures()
     .filter((row) => row.source_id === sourceId && isSkippablePath(row.path) && !failedPaths.has(row.path))
     .map((row) => row.path);
   const gate = await applySyncFailureGate({
     sourceId,
-    failedFiles: result.failures,
+    isolateDocumentLimits,
+    failedFiles: result.failures.map(failure => isDocumentCapacityLimit(failure.error)
+      ? {...failure,fileVersion:versions.get(failure.path)} : failure),
     succeededPaths,
     commit: headCommit,
     skipFailed: opts.skipFailed === true,
@@ -2746,6 +2794,7 @@ async function performFullSync(
 
   return {
     status: 'first_sync',
+    ...(isolateDocumentLimits && gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length} : {}),
     fromCommit: null,
     toCommit: headCommit,
     added: result.imported,

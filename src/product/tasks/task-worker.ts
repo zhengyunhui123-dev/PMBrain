@@ -27,7 +27,7 @@ import { format } from 'node:util';
 import { stat } from 'node:fs/promises';
 import { setImmediate as yieldExecution, setTimeout as waitForBatch } from 'node:timers/promises';
 import type { VectorizationSchedule } from '../../../shared/background-vectorization';
-import {DocumentRuntime,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
+import {DocumentRuntime,SheetWindowDeferred,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
 import { streamFileHash, assertImportFileSize, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
 import { relative, isAbsolute, join } from 'node:path';
 import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
@@ -36,6 +36,8 @@ import {mergeCaptureWindow} from './capture-window.ts';
 import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizationDeferred,type MaintenanceVectorizationState} from './maintenance-vectorization.ts';
 import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { classifyErrorCode, isInfrastructureFailureCode } from '../../core/sync-failure-ledger.ts';
+import { summarizeSyncResults } from './sync-result.ts';
+import { LockUnavailableError } from '../../core/db-lock.ts';
 import { performSync } from '../../commands/sync.ts';
 import { taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
 import { DeepOutputReceipt } from './deep-output-receipt';
@@ -1073,6 +1075,12 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
     const gateway = await import('../../core/ai/gateway.ts');
     const { imageOcrSwitchOn, IMAGE_OCR_ENABLED_KEY } = await import('../../core/pmbrain-adapters/image-ocr-policy.ts');
     const imageOcr = imageOcrSwitchOn(await engine.getConfig(IMAGE_OCR_ENABLED_KEY)) && gateway.isOcrEnabled();
+    let nextQueueCheck=0;
+    const afterSheetBatch=async()=>{
+      if(Date.now()<nextQueueCheck)return;
+      nextQueueCheck=Date.now()+1000;
+      if(await rpc('task.sheetYield',[]))throw new SheetWindowDeferred();
+    };
     const requested = task.input.sourceId;
     for (const source of await loadAllSources(engine)) {
       const sourceConfig = parseSourceConfig(source.config);
@@ -1081,6 +1089,7 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
       if (libraryFolder && !(await readSyncPath(source.local_path))?.isDirectory()) throw new Error('资料文件夹已不可用。');
       const queueVectors = !libraryFolder || Boolean(gateway.getConfiguredEmbeddingModel());
       session.signal.throwIfAborted();
+      send({type:'progress',event:{phase:'sync',event:'start',stage:'正在检查资料目录',totalKnown:false}});
       results.push(await performSync(engine, {
         sourceId: source.id, repoPath: source.local_path!,
         concurrency: 1, signal: session.signal, noEmbed:true,
@@ -1091,11 +1100,13 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
         }),
         documentOcr: imageOcr,
         fileRuntime:{
+          isolateDocumentLimits: true,
+          deferWhenBusy: true,
           canReconcileMissing: libraryFolder ? async () => false : undefined,
           signal:session.signal,
           importFile:async(path,relativePath,options)=>{
             const local=relative(source.local_path!,path);
-            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({afterSheetBatch,signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
             if(queueVectors&&!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
               const [pending]=await engine.executeRaw('SELECT 1 FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL AND c.embedding IS NULL LIMIT 1',[source.id,imported.slug]);
               if(pending)await rpc('task.searchOptimize',[source.id,[imported.slug]]);
@@ -1106,7 +1117,7 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
         },
       }));
     }
-    result = { results, errors: results.filter(row => ['blocked_by_failures', 'partial'].includes(row.status)).length };
+    result = summarizeSyncResults(results);
   } else if (task.type === 'assistant') {
     throw new Error('助手任务由工作台执行器处理');
   } else if (task.input.quickVector === true) {
@@ -1163,6 +1174,10 @@ parentPort!.on('message', (message: TaskWorkerCommand) => {
     });
     const { send } = session;
     void activeSession.run(session, () => execute(session, message.task, message.kind, message.skipBudget)).catch(error => {
+      if(message.task.type==='sync'&&error instanceof LockUnavailableError&&error.lockId.startsWith('gbrain-sync:')){
+        send({type:'deferred',phase:'sync_lock'});return;
+      }
+      if(error instanceof SheetWindowDeferred){send({type:'deferred',phase:'sheet_window'});return;}
       if(error instanceof DocumentOcrDeferred){send({type:'deferred',phase:message.task.type==='dream'?'maintenance_ocr':'document_ocr'});return;}
       if(error instanceof MaintenanceVectorizationDeferred){send({type:'deferred',phase:'maintenance_embed'});return;}
       if(error instanceof EntityCaptureWindowDeferred){send({type:'deferred',phase:'capture_entities'});return;}

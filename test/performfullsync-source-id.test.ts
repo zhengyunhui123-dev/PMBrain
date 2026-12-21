@@ -168,6 +168,43 @@ describe('plain-folder source sync', () => {
     if (repoPath) rmSync(repoPath, { recursive: true, force: true });
   });
 
+  test('isolates oversized documents, reuses only unchanged limits and retries changed files', async () => {
+    const { performSync } = await import('../src/commands/sync.ts');
+    const { withEnv } = await import('./helpers/with-env.ts');
+    const { loadSyncFailures } = await import('../src/core/sync-failure-ledger.ts');
+    const { importSyncFile } = await import('../src/commands/import.ts');
+    const home = mkdtempSync(join(tmpdir(), 'pmbrain-limit-ledger-'));
+    try {
+      await withEnv({ PMBRAIN_HOME:home, GBRAIN_HOME:home, GBRAIN_SYNC_AUTOSKIP_AFTER:'3' }, async () => {
+        const file = join(repoPath,'big.docx');
+        writeFileSync(file,'large');
+        let calls = 0;
+        const run = () => performSync(engine, {
+          repoPath, sourceId:'plain-folder', noEmbed:true, localPathOnly:true, includeOffice:true,
+          fileRuntime:{
+            signal:new AbortController().signal, isolateDocumentLimits:true, finish:async()=>{},
+            importFile:async(path,rel,options)=>{
+              if(path !== file) return importSyncFile(engine,path,rel,options);
+              calls++;
+              if(calls === 1) throw new Error('资源保护：解析正文超过本机处理额度（67108868 bytes，上限 67108864 bytes），原文件未修改');
+              return {slug:'big',status:'skipped',chunks:0};
+            },
+          },
+        });
+        expect((await run()).skippedFiles).toBe(1);
+        expect(await engine.getPage('notes/foo',{sourceId:'plain-folder'})).not.toBeNull();
+        writeFileSync(join(repoPath,'next.md'),'# Next');
+        expect((await run()).skippedFiles).toBe(1);
+        expect(calls).toBe(1);
+        expect(await engine.getPage('next',{sourceId:'plain-folder'})).not.toBeNull();
+        writeFileSync(file,'smaller file');
+        expect((await run()).skippedFiles).toBeUndefined();
+        expect(calls).toBe(2);
+        expect(loadSyncFailures()).toHaveLength(0);
+      });
+    } finally { rmSync(home,{recursive:true,force:true}); }
+  }, 60000);
+
   test('syncs and reconciles an ordinary folder without requiring Git', async () => {
     const { performSync } = await import('../src/commands/sync.ts');
 

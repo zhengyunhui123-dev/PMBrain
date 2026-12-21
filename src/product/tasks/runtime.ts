@@ -1121,6 +1121,11 @@ export class ProductTaskRuntime {
             const slugs = Array.isArray(message.args[1]) ? message.args[1].filter((slug): slug is string => typeof slug === 'string') : [];
             return this.submitQuickVectors(context.id, String(message.args[0] ?? 'default'), slugs, Number(message.args[2]) || 1_800_000);
           }
+          if(message.method==='task.sheetYield'&&structuredTask.type==='sync'){
+            const waiting=await this.engine.executeRaw(`SELECT 1 FROM minion_jobs WHERE queue=$1 AND status='waiting'
+              AND id<>$2 AND data->'task'->>'type' IN ('sync','import') LIMIT 1`,[PRODUCT_TASK_QUEUE,context.id]);
+            return waiting.length>0;
+          }
           if(message.method==='task.documentResources')return this.background.resourceSample();
           if(message.method==='task.documentOcrSchedule')return this.vectorizationDecision(context.id,true);
           if(message.method==='task.waitingOcr'){
@@ -1392,6 +1397,14 @@ export class ProductTaskRuntime {
         return this.deferMaintenance(record);
       }
       if (outcome === MINION_DEFERRED && !this.stopIntents.has(context.id)) {
+        if(deferredPhase==='sync_lock'&&structuredTask.type==='sync'){
+          record.progress=progress;
+          return this.deferMaintenance(record,'等待同一资料源释放同步锁，稍后自动继续',10000);
+        }
+        if(deferredPhase==='sheet_window'&&structuredTask.type==='sync'){
+          record.progress=progress;
+          return this.deferMaintenance(record,'表格进度已保存，其他资料处理后自动继续',2000);
+        }
         if(deferredPhase==='maintenance_ocr'){
           record.progress = progress;
           return this.deferMaintenance(record,'资料已保存，等待后台识图后继续整理和向量化',1000);

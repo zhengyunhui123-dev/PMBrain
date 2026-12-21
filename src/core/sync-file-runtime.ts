@@ -24,6 +24,8 @@ export type SyncFileOptions = {
 export interface SyncFileRuntime {
   signal: AbortSignal;
   workingTree?: boolean;
+  isolateDocumentLimits?: boolean;
+  deferWhenBusy?: boolean;
   collectOnly?: boolean;
   listFiles?(root: string, discover: () => string[]): Promise<string[]>;
   importFiles?(root: string): string[] | undefined;

@@ -7,75 +7,75 @@
 // the request path the express handler sees to (resolved-path, mime).
 
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_0_assets_Agents_fe0KbEFn_js from '../admin/dist/assets/Agents-fe0KbEFn.js' with { type: 'file' };
+import A_0_assets_Agents_B_PXdDYz_js from '../admin/dist/assets/Agents-B-PXdDYz.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_1_assets_App_DY_s76Ep_js from '../admin/dist/assets/App-DY-s76Ep.js' with { type: 'file' };
+import A_1_assets_App_Dcbyk4Ka_js from '../admin/dist/assets/App-Dcbyk4Ka.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_2_assets_BrainData_D4v4kysd_css from '../admin/dist/assets/BrainData-D4v4kysd.css' with { type: 'file' };
+import A_2_assets_BrainData_BLFTvlyn_js from '../admin/dist/assets/BrainData-BLFTvlyn.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_3_assets_BrainData_DZN3s_M__js from '../admin/dist/assets/BrainData-DZN3s-M-.js' with { type: 'file' };
+import A_3_assets_BrainData_D4v4kysd_css from '../admin/dist/assets/BrainData-D4v4kysd.css' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_4_assets_Calibration_DGnWylRA_js from '../admin/dist/assets/Calibration-DGnWylRA.js' with { type: 'file' };
+import A_4_assets_Calibration_DzwVqexa_js from '../admin/dist/assets/Calibration-DzwVqexa.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_5_assets_Connection_Cv_jiG5d_js from '../admin/dist/assets/Connection-Cv_jiG5d.js' with { type: 'file' };
+import A_5_assets_Connection_BVZtYK8X_js from '../admin/dist/assets/Connection-BVZtYK8X.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_6_assets_CreateLibrary_COdW1cxG_js from '../admin/dist/assets/CreateLibrary-COdW1cxG.js' with { type: 'file' };
+import A_6_assets_CreateLibrary_BZKfnbI__js from '../admin/dist/assets/CreateLibrary-BZKfnbI-.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_7_assets_DesktopSettings_BCPiK_jh_js from '../admin/dist/assets/DesktopSettings-BCPiK-jh.js' with { type: 'file' };
+import A_7_assets_DesktopSettings_DBohxOpT_js from '../admin/dist/assets/DesktopSettings-DBohxOpT.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_8_assets_Diagnostics_CsUXSY1g_js from '../admin/dist/assets/Diagnostics-CsUXSY1g.js' with { type: 'file' };
+import A_8_assets_Diagnostics_CTFw6jeo_js from '../admin/dist/assets/Diagnostics-CTFw6jeo.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_9_assets_Documentation_C_NBrMyd_js from '../admin/dist/assets/Documentation-C-NBrMyd.js' with { type: 'file' };
+import A_9_assets_Documentation_DK5A2OMC_js from '../admin/dist/assets/Documentation-DK5A2OMC.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_10_assets_Dream_D7tzcCBw_js from '../admin/dist/assets/Dream-D7tzcCBw.js' with { type: 'file' };
+import A_10_assets_Dream_x1mnwk2F_js from '../admin/dist/assets/Dream-x1mnwk2F.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_11_assets_HelpPage_CiWPXgr9_js from '../admin/dist/assets/HelpPage-CiWPXgr9.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_12_assets_Import_3EmvpY58_js from '../admin/dist/assets/Import-3EmvpY58.js' with { type: 'file' };
+import A_12_assets_Import_D5EyaHUt_js from '../admin/dist/assets/Import-D5EyaHUt.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_13_assets_ImportMaterials_NmuOvaKT_js from '../admin/dist/assets/ImportMaterials-NmuOvaKT.js' with { type: 'file' };
+import A_13_assets_ImportMaterials_Db75pe2S_js from '../admin/dist/assets/ImportMaterials-Db75pe2S.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_14_assets_Knowledge_Bo_pDniP_js from '../admin/dist/assets/Knowledge-Bo-pDniP.js' with { type: 'file' };
+import A_14_assets_Knowledge_CeYr_X4p_js from '../admin/dist/assets/Knowledge-CeYr_X4p.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_15_assets_KnowledgeGraph_BRZSPxUh_js from '../admin/dist/assets/KnowledgeGraph-BRZSPxUh.js' with { type: 'file' };
+import A_15_assets_KnowledgeGraph_BFlRdE2w_js from '../admin/dist/assets/KnowledgeGraph-BFlRdE2w.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_16_assets_Login_CZHbicgU_js from '../admin/dist/assets/Login-CZHbicgU.js' with { type: 'file' };
+import A_16_assets_Login_DFK_uldc_js from '../admin/dist/assets/Login-DFK-uldc.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_17_assets_MaintenanceTasks_CKP1BGVk_css from '../admin/dist/assets/MaintenanceTasks-CKP1BGVk.css' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_18_assets_MaintenanceTasks_x0xqbom0_js from '../admin/dist/assets/MaintenanceTasks-x0xqbom0.js' with { type: 'file' };
+import A_18_assets_MaintenanceTasks_DaSygw4W_js from '../admin/dist/assets/MaintenanceTasks-DaSygw4W.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_19_assets_ModelServices_CHaQWMyp_js from '../admin/dist/assets/ModelServices-CHaQWMyp.js' with { type: 'file' };
+import A_19_assets_ModelServices_B9EeyG0b_js from '../admin/dist/assets/ModelServices-B9EeyG0b.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_20_assets_RequestLog_384BJI16_js from '../admin/dist/assets/RequestLog-384BJI16.js' with { type: 'file' };
+import A_20_assets_RequestLog_qb_GRmiY_js from '../admin/dist/assets/RequestLog-qb-GRmiY.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_21_assets_Settings_Ds7X_825_js from '../admin/dist/assets/Settings-Ds7X-825.js' with { type: 'file' };
+import A_21_assets_Settings_v4irmdv__js from '../admin/dist/assets/Settings-v4irmdv_.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_22_assets_SkillCenter_CDAqbwMf_js from '../admin/dist/assets/SkillCenter-CDAqbwMf.js' with { type: 'file' };
+import A_22_assets_SkillCenter_D5yZK_JH_js from '../admin/dist/assets/SkillCenter-D5yZK_JH.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_23_assets_TaskCenter_CyhM8gKC_js from '../admin/dist/assets/TaskCenter-CyhM8gKC.js' with { type: 'file' };
+import A_23_assets_TaskCenter_71z83ZwB_js from '../admin/dist/assets/TaskCenter-71z83ZwB.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_24_assets_TaskTechnicalLogs_D6f5k2mM_js from '../admin/dist/assets/TaskTechnicalLogs-D6f5k2mM.js' with { type: 'file' };
+import A_24_assets_TaskTechnicalLogs_CXmYFS1O_js from '../admin/dist/assets/TaskTechnicalLogs-CXmYFS1O.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_25_assets_Workbench_CHA723es_js from '../admin/dist/assets/Workbench-CHA723es.js' with { type: 'file' };
+import A_25_assets_Workbench_DQsDVL7s_js from '../admin/dist/assets/Workbench-DQsDVL7s.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_26_assets_charts_DVozmnPF_js from '../admin/dist/assets/charts-DVozmnPF.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_27_assets_clipboard_DBsuhhdg_js from '../admin/dist/assets/clipboard-DBsuhhdg.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_28_assets_console_shared_C0nOhBEr_js from '../admin/dist/assets/console-shared-C0nOhBEr.js' with { type: 'file' };
+import A_28_assets_console_shared_BJN0GqDk_js from '../admin/dist/assets/console-shared-BJN0GqDk.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_29_assets_customer_service_qr_BASWujnf_png from '../admin/dist/assets/customer-service-qr-BASWujnf.png' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_30_assets_dialog_backdrop_DnzOaU1Q_js from '../admin/dist/assets/dialog-backdrop-DnzOaU1Q.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_31_assets_import_materials_XJCrJ3wD_js from '../admin/dist/assets/import-materials-XJCrJ3wD.js' with { type: 'file' };
+import A_31_assets_import_materials_DQ_wv_Nt_js from '../admin/dist/assets/import-materials-DQ_wv-Nt.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_32_assets_import_support_rKpyfac__js from '../admin/dist/assets/import-support-rKpyfac_.js' with { type: 'file' };
+import A_32_assets_import_support_CrKIJ9y7_js from '../admin/dist/assets/import-support-CrKIJ9y7.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_33_assets_index_Bqg2tgFw_css from '../admin/dist/assets/index-Bqg2tgFw.css' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_34_assets_index_DwmHtPkG_js from '../admin/dist/assets/index-DwmHtPkG.js' with { type: 'file' };
+import A_34_assets_index_ClRWDkOd_js from '../admin/dist/assets/index-ClRWDkOd.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_35_assets_knowledge_graph_LvcWT1vl_js from '../admin/dist/assets/knowledge-graph-LvcWT1vl.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
@@ -87,7 +87,7 @@ import A_38_assets_react_CTwocyy__js from '../admin/dist/assets/react-CTwocyy_.j
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_39_assets_run_recovery_C2wKIofr_js from '../admin/dist/assets/run-recovery-C2wKIofr.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
-import A_40_assets_search_index_repair_D1_tiY6H_js from '../admin/dist/assets/search-index-repair-D1_tiY6H.js' with { type: 'file' };
+import A_40_assets_search_index_repair_CuD6wdX8_js from '../admin/dist/assets/search-index-repair-CuD6wdX8.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
 import A_41_assets_shared_CSY46RAt_js from '../admin/dist/assets/shared-CSY46RAt.js' with { type: 'file' };
 // @ts-ignore — type: 'file' is Bun ESM, not in lib.d.ts
@@ -115,47 +115,47 @@ export interface AdminAsset {
 }
 
 export const ADMIN_ASSETS: Record<string, AdminAsset> = {
-  "/admin/assets/Agents-fe0KbEFn.js": { path: A_0_assets_Agents_fe0KbEFn_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/App-DY-s76Ep.js": { path: A_1_assets_App_DY_s76Ep_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/BrainData-D4v4kysd.css": { path: A_2_assets_BrainData_D4v4kysd_css as unknown as string, mime: "text/css; charset=utf-8" },
-  "/admin/assets/BrainData-DZN3s-M-.js": { path: A_3_assets_BrainData_DZN3s_M__js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Calibration-DGnWylRA.js": { path: A_4_assets_Calibration_DGnWylRA_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Connection-Cv_jiG5d.js": { path: A_5_assets_Connection_Cv_jiG5d_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/CreateLibrary-COdW1cxG.js": { path: A_6_assets_CreateLibrary_COdW1cxG_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/DesktopSettings-BCPiK-jh.js": { path: A_7_assets_DesktopSettings_BCPiK_jh_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Diagnostics-CsUXSY1g.js": { path: A_8_assets_Diagnostics_CsUXSY1g_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Documentation-C-NBrMyd.js": { path: A_9_assets_Documentation_C_NBrMyd_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Dream-D7tzcCBw.js": { path: A_10_assets_Dream_D7tzcCBw_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Agents-B-PXdDYz.js": { path: A_0_assets_Agents_B_PXdDYz_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/App-Dcbyk4Ka.js": { path: A_1_assets_App_Dcbyk4Ka_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/BrainData-BLFTvlyn.js": { path: A_2_assets_BrainData_BLFTvlyn_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/BrainData-D4v4kysd.css": { path: A_3_assets_BrainData_D4v4kysd_css as unknown as string, mime: "text/css; charset=utf-8" },
+  "/admin/assets/Calibration-DzwVqexa.js": { path: A_4_assets_Calibration_DzwVqexa_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Connection-BVZtYK8X.js": { path: A_5_assets_Connection_BVZtYK8X_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/CreateLibrary-BZKfnbI-.js": { path: A_6_assets_CreateLibrary_BZKfnbI__js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/DesktopSettings-DBohxOpT.js": { path: A_7_assets_DesktopSettings_DBohxOpT_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Diagnostics-CTFw6jeo.js": { path: A_8_assets_Diagnostics_CTFw6jeo_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Documentation-DK5A2OMC.js": { path: A_9_assets_Documentation_DK5A2OMC_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Dream-x1mnwk2F.js": { path: A_10_assets_Dream_x1mnwk2F_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/HelpPage-CiWPXgr9.js": { path: A_11_assets_HelpPage_CiWPXgr9_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Import-3EmvpY58.js": { path: A_12_assets_Import_3EmvpY58_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/ImportMaterials-NmuOvaKT.js": { path: A_13_assets_ImportMaterials_NmuOvaKT_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Knowledge-Bo-pDniP.js": { path: A_14_assets_Knowledge_Bo_pDniP_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/KnowledgeGraph-BRZSPxUh.js": { path: A_15_assets_KnowledgeGraph_BRZSPxUh_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Login-CZHbicgU.js": { path: A_16_assets_Login_CZHbicgU_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Import-D5EyaHUt.js": { path: A_12_assets_Import_D5EyaHUt_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/ImportMaterials-Db75pe2S.js": { path: A_13_assets_ImportMaterials_Db75pe2S_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Knowledge-CeYr_X4p.js": { path: A_14_assets_Knowledge_CeYr_X4p_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/KnowledgeGraph-BFlRdE2w.js": { path: A_15_assets_KnowledgeGraph_BFlRdE2w_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Login-DFK-uldc.js": { path: A_16_assets_Login_DFK_uldc_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/MaintenanceTasks-CKP1BGVk.css": { path: A_17_assets_MaintenanceTasks_CKP1BGVk_css as unknown as string, mime: "text/css; charset=utf-8" },
-  "/admin/assets/MaintenanceTasks-x0xqbom0.js": { path: A_18_assets_MaintenanceTasks_x0xqbom0_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/ModelServices-CHaQWMyp.js": { path: A_19_assets_ModelServices_CHaQWMyp_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/RequestLog-384BJI16.js": { path: A_20_assets_RequestLog_384BJI16_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Settings-Ds7X-825.js": { path: A_21_assets_Settings_Ds7X_825_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/SkillCenter-CDAqbwMf.js": { path: A_22_assets_SkillCenter_CDAqbwMf_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/TaskCenter-CyhM8gKC.js": { path: A_23_assets_TaskCenter_CyhM8gKC_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/TaskTechnicalLogs-D6f5k2mM.js": { path: A_24_assets_TaskTechnicalLogs_D6f5k2mM_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/Workbench-CHA723es.js": { path: A_25_assets_Workbench_CHA723es_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/MaintenanceTasks-DaSygw4W.js": { path: A_18_assets_MaintenanceTasks_DaSygw4W_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/ModelServices-B9EeyG0b.js": { path: A_19_assets_ModelServices_B9EeyG0b_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/RequestLog-qb-GRmiY.js": { path: A_20_assets_RequestLog_qb_GRmiY_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Settings-v4irmdv_.js": { path: A_21_assets_Settings_v4irmdv__js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/SkillCenter-D5yZK_JH.js": { path: A_22_assets_SkillCenter_D5yZK_JH_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/TaskCenter-71z83ZwB.js": { path: A_23_assets_TaskCenter_71z83ZwB_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/TaskTechnicalLogs-CXmYFS1O.js": { path: A_24_assets_TaskTechnicalLogs_CXmYFS1O_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/Workbench-DQsDVL7s.js": { path: A_25_assets_Workbench_DQsDVL7s_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/charts-DVozmnPF.js": { path: A_26_assets_charts_DVozmnPF_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/clipboard-DBsuhhdg.js": { path: A_27_assets_clipboard_DBsuhhdg_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/console-shared-C0nOhBEr.js": { path: A_28_assets_console_shared_C0nOhBEr_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/console-shared-BJN0GqDk.js": { path: A_28_assets_console_shared_BJN0GqDk_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/customer-service-qr-BASWujnf.png": { path: A_29_assets_customer_service_qr_BASWujnf_png as unknown as string, mime: "image/png" },
   "/admin/assets/dialog-backdrop-DnzOaU1Q.js": { path: A_30_assets_dialog_backdrop_DnzOaU1Q_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/import-materials-XJCrJ3wD.js": { path: A_31_assets_import_materials_XJCrJ3wD_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/import-support-rKpyfac_.js": { path: A_32_assets_import_support_rKpyfac__js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/import-materials-DQ_wv-Nt.js": { path: A_31_assets_import_materials_DQ_wv_Nt_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/import-support-CrKIJ9y7.js": { path: A_32_assets_import_support_CrKIJ9y7_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/index-Bqg2tgFw.css": { path: A_33_assets_index_Bqg2tgFw_css as unknown as string, mime: "text/css; charset=utf-8" },
-  "/admin/assets/index-DwmHtPkG.js": { path: A_34_assets_index_DwmHtPkG_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/index-ClRWDkOd.js": { path: A_34_assets_index_ClRWDkOd_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/knowledge-graph-LvcWT1vl.js": { path: A_35_assets_knowledge_graph_LvcWT1vl_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/model-billing-wFKrwKEr.js": { path: A_36_assets_model_billing_wFKrwKEr_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/model-services-CbpcBtnp.js": { path: A_37_assets_model_services_CbpcBtnp_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/react-CTwocyy_.js": { path: A_38_assets_react_CTwocyy__js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/run-recovery-C2wKIofr.js": { path: A_39_assets_run_recovery_C2wKIofr_js as unknown as string, mime: "application/javascript; charset=utf-8" },
-  "/admin/assets/search-index-repair-D1_tiY6H.js": { path: A_40_assets_search_index_repair_D1_tiY6H_js as unknown as string, mime: "application/javascript; charset=utf-8" },
+  "/admin/assets/search-index-repair-CuD6wdX8.js": { path: A_40_assets_search_index_repair_CuD6wdX8_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/shared-CSY46RAt.js": { path: A_41_assets_shared_CSY46RAt_js as unknown as string, mime: "application/javascript; charset=utf-8" },
   "/admin/assets/src-Bi7L9_9h.css": { path: A_42_assets_src_Bi7L9_9h_css as unknown as string, mime: "text/css; charset=utf-8" },
   "/admin/assets/src-C09LDvI1.js": { path: A_43_assets_src_C09LDvI1_js as unknown as string, mime: "application/javascript; charset=utf-8" },
