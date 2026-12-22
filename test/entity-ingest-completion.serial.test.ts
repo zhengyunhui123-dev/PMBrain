@@ -157,10 +157,49 @@ test('一次 JSON 提取由程序保存实体并验收，模型不接收工具�
  expect((await execution.resume()).ingest_verified).toBe(true);expect(execution.calls).toHaveLength(1);
 });
 
+test('深度整理格式不完整只纠正一次，验证写入后续跑不再调用模型',async()=>{
+ const capture={...context,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true} as EntityIngestContext;
+ const invalid=JSON.stringify({entities:[{slug:'concepts/invalid',content}]});
+ const execution=await run([response(invalid),response(JSON.stringify({entities:[{slug,content}],relations:[]}))],false,6,undefined,undefined,capture);
+ expect((await execution.result).ingest_verified).toBe(true);
+ expect(await engine.getPage('concepts/invalid')).toBeNull();
+ expect((await execution.resume()).ingest_verified).toBe(true);
+ expect(execution.calls).toHaveLength(2);
+});
+
+test('深度整理格式纠正仍然失败时不写入、不继续请求',async()=>{
+ const execution=await run([response('bad'),response('{}')],false,6,undefined,undefined,{...context,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true} as EntityIngestContext);
+ expect((await expectRejection(execution.result)).message).toContain('ingest_provider_parse');
+ expect(execution.calls).toHaveLength(2);
+ expect(await engine.getPage(slug)).toBeNull();
+});
+
 test('一次 JSON 提取格式错误时保留失败，不反复请求模型',async()=>{
  const execution=await run([response('这不是有效的实体 JSON')],false,6,undefined,undefined,{...context,compact_contract:true,batch_capture:true,single_pass:true} as EntityIngestContext);
  await expectRejection(execution.result);expect(execution.calls).toHaveLength(1);
 });
+
+test('模拟 MiMo 先漏字段后纠正，按正常实体识别入口验收并复用回执',async()=>{
+ await engine.setConfig('version','140');
+ const requests:any[]=[];
+ const server=Bun.serve({port:0,async fetch(request){
+   requests.push(await request.json());
+   const text=requests.length===1?'{"entities":[]}':'{"entities":[],"relations":[],"no_entities":true}';
+   return Response.json({id:'capture',object:'chat.completion',model:'mimo-v2.6-flash',choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:text}}],usage:{prompt_tokens:42,completion_tokens:12,total_tokens:54}});
+ }});
+ try {
+   configureGateway({generative_enabled:true,chat_model:'mimo:mimo-v2.6-flash',base_urls:{mimo:server.url.origin+'/v1'},env:{MIMO_API_KEY:'isolated-test-only'}});
+   const capture=()=>runPhaseCaptureEntities(engine,{sourceId:'default',model:'mimo:mimo-v2.6-flash',quickEntitiesOnly:true,roundWork:{prioritySlugs:[]},budget:{costCapCny:null},signal:AbortSignal.timeout(20000)});
+   const phase=await capture();
+   expect(requests).toHaveLength(2);
+   expect(requests[0].response_format?.json_schema?.schema?.required).toEqual(['entities','relations']);
+   expect(phase.details.pages_processed).toBe(1);
+   expect(phase.details.pages_failed).toBe(0);
+   expect(phase.details.input_tokens).toBe(84);
+   await capture();
+   expect(requests).toHaveLength(2);
+ } finally {server.stop(true);}
+},30000);
 
 test('实体网络重试只在请求层执行一次，队列不能再把整次请求重复三遍', async () => {
   await engine.setConfig('version', '140');
@@ -211,7 +250,7 @@ test('一次 JSON 提取遇到不支持的事实时保留具体错误和已保�
  expect(JSON.stringify(typeof stored?.output==='string'?JSON.parse(stored.output):stored?.output)).toContain('ingest provenance missing');
 });
 
-test('一次 JSON 提取遇到相近名称时先保存其他人，再用原文原句确认新对象',async()=>{
+for(const compact of [false,true,"repair"])test(`身份决策只提交待确认项目并保留先前保存的人物 ${compact}`,async()=>{
  const body='李四整理了个人知识库 Wiki 索引。Wiki 索引只汇总目录链接，不替代原来的项目页。';
  await engine.putPage(context.slug,{type:'note',title:'原始记录',compiled_truth:body,frontmatter:{}});
  await engine.putPage('projects/wiki-index',{type:'project',title:'个人知识库 Wiki 索引',compiled_truth:'已有索引页。',frontmatter:{}});
@@ -220,11 +259,20 @@ test('一次 JSON 提取遇到相近名称时先保存其他人，再用原文�
  const variantContent='---\ntitle: Wiki 索引\ntype: project\n---\nWiki 索引只汇总目录链接。[Source: notes/meeting]';
  const personContent='---\ntitle: 李四\ntype: person\n---\n李四整理了个人知识库 Wiki 索引。[Source: notes/meeting]';
  const first=JSON.stringify({entities:[{slug:variant,content:variantContent},{slug:person,content:personContent}],relations:[{from:person,to:variant,link_type:'mentions',evidence:'李四整理了个人知识库 Wiki 索引'}]});
- const second=JSON.stringify({entities:[{slug:variant,content:variantContent,identity_confirmed:true,distinguishing_evidence:'只汇总目录链接'}],relations:[]});
- const execution=await run([response(first),response(second)],false,6,undefined,undefined,{...context,body,chunkBody:body,pageId:source!.id,sourceIncarnation:source!.incarnation,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true,quickEntitiesOnly:true} as EntityIngestContext);
+ const second=compact?JSON.stringify({decisions:[{id:0,action:'new',...(compact==='repair'?{evidence_id:1}:{evidence:'只汇总目录链接'})}]}):JSON.stringify({entities:[{slug:variant,content:variantContent,identity_confirmed:true,distinguishing_evidence:'只汇总目录链接'}],relations:[]});
+ const execution=await run([response(first),...(compact==="repair"?[response('{"decisions":[]}')]:[]),response(second)],false,6,undefined,undefined,{...context,body,chunkBody:body,pageId:source!.id,sourceIncarnation:source!.incarnation,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true,quickEntitiesOnly:true} as EntityIngestContext);
  const result=await execution.result;
- expect(execution.calls).toHaveLength(2);
+ expect(execution.calls).toHaveLength(compact==='repair'?3:2);
+ if(compact==='repair'){
+   expect(execution.calls[2].messages).toEqual(execution.calls[1].messages);
+   expect(execution.calls[2].system).toContain('上次输出未保存');
+ }
  expect(JSON.stringify(execution.calls[0])).toContain('不要读取页面');
+ const repair=JSON.stringify(execution.calls[1].messages);
+ expect(repair).not.toContain('payload_hash');
+ expect(repair).not.toContain('tool-result');
+ expect(repair).not.toContain('people/lisi');
+ expect(repair).toContain('projects/wiki-index');
  expect(result.ingest_verified).toBe(true);
  expect(result.ingest_pending_review).toBe(0);
  expect(await engine.getPage(person)).toMatchObject({title:'李四'});
@@ -462,4 +510,17 @@ test('已保存的有效回执恢复时只核验一次关系',async()=>{
   const attempt=await run([],false,6,receipt);
   expect((await attempt.result).ingest_verified).toBe(true);expect(attempt.calls).toHaveLength(0);expect(writes).toBe(1);
  }finally{if(descriptor)Object.defineProperty(engine,'addLinksBatch',descriptor);else delete (engine as any).addLinksBatch;}
+});
+
+test('结构化事实由程序生成实体正文和来源，模型不接触落库工具格式',async()=>{
+ const body='李四负责项目验收。';
+ await engine.putPage(context.slug,{type:'note',title:'原始记录',compiled_truth:body,frontmatter:{}});
+ const result=JSON.stringify({entities:[{slug:'people/lisi',type:'person',title:'李四',facts:[body]}],relations:[]});
+ const execution=await run([response(result)],false,6,undefined,undefined,{...context,body,chunkBody:body,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true,quickEntitiesOnly:true});
+ expect((await execution.result).ingest_verified).toBe(true);
+ const page=await engine.getPage('people/lisi');
+ expect(page?.title).toBe('李四');
+ expect(page?.compiled_truth).toContain('[Source: notes/meeting]');
+ expect(JSON.stringify(execution.calls[0].system)).not.toContain('YAML');
+ expect(execution.calls).toHaveLength(1);
 });

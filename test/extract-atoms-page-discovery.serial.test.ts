@@ -559,3 +559,19 @@ describe('v0.41.2.1: runPhaseExtractAtoms — dual-source merge + idempotency', 
     expect(discovered.details?.atoms_extracted).toBe(1);
   });
 });
+
+for(const id of [0,9999])test('深度整理证据编号由程序还原原句，越界编号不写入 '+id,async()=>{
+ const quote='验收前需完成原始资料的逐项核对。';
+ await seedPage({slug:'notes/evidence-index',type:'note',content_hash:'evidence-index-123456789',compiled_truth:quote+'其余内容需要另行复核。'.repeat(60)});
+ let calls=0;
+ const chat:typeof import('../src/core/ai/gateway.ts').chat=async opts=>{
+   calls++;
+   if(calls===2) expect(JSON.stringify(opts.messages)).toContain('quote_id');
+   const text=JSON.stringify([{title:'资料复核',atom_type:'insight',body:quote,...(calls===1?{source_quote:'伪造的原句'}:{quote_id:id})}]);
+   return {text,blocks:[{type:'text',text}],stopReason:'end',usage:{input_tokens:100,output_tokens:50,cache_read_tokens:0,cache_creation_tokens:0},model:'anthropic:claude-haiku-4-5',providerId:'anthropic'};
+ };
+ await runPhaseExtractAtoms(engine,{sourceId:'default',_transcripts:[],_chat:chat,requireSourceQuotes:true,roundWork:{prioritySlugs:['notes/evidence-index']}});
+ expect(calls).toBe(2);
+ const rows=await engine.executeRaw("SELECT frontmatter->>'source_quote' AS quote FROM pages WHERE type='atom'");
+ expect(rows).toEqual(id===0?[{quote}]:[]);
+});

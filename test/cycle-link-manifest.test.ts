@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 /**
  * #4216 — LINK CANDIDATES manifest (pre-retrieval for dream synthesis).
  *
@@ -17,12 +18,18 @@ import {
   MANIFEST_MAX_CHARS,
 } from '../src/core/cycle/link-manifest.ts';
 
-let engine: PGLiteEngine;
+import type { BrainEngine } from '../src/core/engine.ts';
+import { PostgresEngine } from '../src/core/postgres-engine.ts';
+import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+
+let engine: BrainEngine;
 let schemaVersion: string;
 
 beforeAll(async () => {
-  engine = new PGLiteEngine();
-  await engine.connect({ database_url: '' });
+  const url=process.env.PMBRAIN_RELATION_TEST_DATABASE_URL;
+  if(url)assertSafeE2eDatabaseUrl(url);
+  engine=url?new PostgresEngine():new PGLiteEngine();
+  await engine.connect(url?{database_url:url}:{});
   await engine.initSchema();
   schemaVersion = (await engine.getConfig('version')) ?? '7';
 }, 60_000);
@@ -32,7 +39,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  await resetPgliteState(engine);
+  await resetPgliteState(engine as PGLiteEngine);
   await engine.setConfig('version', schemaVersion);
 });
 
@@ -162,3 +169,18 @@ describe('one-liner privacy strip (untrusted-reader boundary)', () => {
 });
 
 
+
+test('同一份资料的实体、片段、文件名合批检索，顺序、来源和候选去重保持一致',async()=>{
+  const terms=['甲方','乙方','资料','验收','Project'];
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...terms),{minLength:3,maxLength:12}),async names=>{
+    const calls:string[][]=[];
+    const fake={kind:'pglite',getPage:async()=>null,searchKeywordBatch:async(queries:string[],opts:any)=>{
+      expect(opts.sourceId).toBe('work');calls.push(queries);
+      return queries.map(q=>[{slug:'notes/'+q}]);
+    }};
+    const result=await buildLinkManifest(fake as any,{slugs:new Set([...terms,'example'].map(q=>'notes/'+q)),basenameIndex:new Map()},VERDICT(names),'example.md',{outputRoot:'wiki',sourceId:'work'});
+    const unique=[...new Set([...names,'example'])];
+    expect(calls).toEqual([unique]);
+    expect(result.slugs).toEqual(unique.map(q=>'notes/'+q));
+  }),{seed:648,numRuns:30});
+});

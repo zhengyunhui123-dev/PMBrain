@@ -18,10 +18,19 @@ export function deepRunTiming(job: MinionJob, endedAt: Date | null): DeepRunTimi
 export function toRun(job: MinionJob, stopping = false): ConsoleRun {
   const progress = (job.progress ?? {}) as Progress;
   const settled = !['waiting', 'active', 'delayed', 'waiting-children'].includes(job.status);
-  const savedResult = settled ? job.result ?? progress.result : undefined;
+  const activeDeepRun = !settled && job.data.kind === 'dream_full';
+  const visibleResult = activeDeepRun ? undefined : job.result ?? progress.result;
+  const savedResult = settled ? visibleResult : undefined;
   const failure = settled && String(job.data.kind).startsWith('dream_') ? maintenanceFailure(savedResult) : null;
   const heldPartial = failure === null && !!savedResult && typeof savedResult === 'object' && (savedResult as { status?: string }).status === 'partial';
+  const previousParseError = heldPartial && job.data.kind === 'dream_full'
+    && job.error_text?.startsWith('实体摄入失败：ingest_provider_parse:');
+  const error = activeDeepRun || previousParseError ? null : failure ?? job.error_text;
   const adapter = new TaskProgressAdapter(String(job.data.kind), progress.product);
+  if (previousParseError) {
+    adapter.view.errorReason = null;
+    delete adapter.view.errorCode;
+  }
   if (!progress.product) adapter.write(progress.output ?? '');
   const task = job.data.task as ProductTask;
   if(task?.type==='embed'&&task.input.quickVector&&!adapter.view.vectorTotals&&job.data.initialVectorTotals)adapter.view.vectorTotals=job.data.initialVectorTotals as TaskProductProgress['vectorTotals'];
@@ -43,17 +52,17 @@ export function toRun(job: MinionJob, stopping = false): ConsoleRun {
     sourceId: task.input.sourceId ?? 'default', directory: task.input.directory === true,
   };
   return {
-    product: finishTaskProgress(adapter.view, status, job.result ?? progress.result, failure ?? job.error_text, (job.finished_at ?? job.updated_at).getTime()),
+    product: finishTaskProgress(adapter.view, status, visibleResult, error, (job.finished_at ?? job.updated_at).getTime()),
     id: `task-${job.id}`, kind: String(job.data.kind), command: [], status,
     ...(searchOptimize ? { searchOptimize: true } : {}),
     trigger: job.data.trigger === 'scheduled' ? 'scheduled' : 'manual',
-    stdout: progress.output ?? '', stderr: '', error: stopping ? '正在停止任务…' : failure ?? job.error_text,
+    stdout: progress.output ?? '', stderr: '', error: stopping ? '正在停止任务…' : error,
     exitCode: status === 'completed' ? 0 : ['failed', 'cancelled'].includes(status) ? 1 : null,
     startedAt: (job.started_at ?? job.created_at).toISOString(),
     completedAt: job.finished_at?.toISOString() ?? null,
     durationMs: deepTiming && endedAt ? deepTiming.elapsedMs : job.finished_at ? job.finished_at.getTime() - (job.started_at ?? job.created_at).getTime() : null,
     ...(deepTiming ? { deepTiming } : {}),
-    result: task?.type === 'assistant' ? { assistantId: task.input.assistantId, conversationId: task.input.conversationId, ...((job.result ?? progress.result) as Record<string, unknown> ?? {}) } : job.result ?? progress.result,
+    result: task?.type === 'assistant' ? { assistantId: task.input.assistantId, conversationId: task.input.conversationId, ...((job.result ?? progress.result) as Record<string, unknown> ?? {}) } : visibleResult,
   };
 }
 

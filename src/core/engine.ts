@@ -969,6 +969,7 @@ export interface BrainEngine {
 
   // Search
   searchKeyword(query: string, opts?: SearchOpts): Promise<SearchResult[]>;
+  searchKeywordBatch?(queries: string[], opts?: SearchOpts): Promise<SearchResult[][]>;
   /**
    * fix/title-retrieval-arm (D1): page-grain title candidate arm.
    *

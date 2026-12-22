@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
 import { DeepOrganizeProgress } from '../admin/src/product/DeepOrganizeProgress';
@@ -129,4 +130,16 @@ test('本轮结束后分开显示成功、待核对、失败和尚未处理，�
   expect(html).not.toContain('等待开始');
   expect(html).toContain('已完成阶段 · 6 / 7');
   expect(html).toContain('86%');
+});
+
+test('内容综合显示本阶段检索活动，不把请求次数当作已完成资料',()=>{
+  fc.assert(fc.property(fc.nat(100000),fc.boolean(),fc.constantFrom('searchKeyword','searchKeywordBatch'),(requests,running,operation)=>{
+    const html=renderToStaticMarkup(createElement(DeepOrganizeProgress,{link:false,run:{
+      id:'task-1',kind:'dream_full',status:running?'running':'cancelled',startedAt:new Date().toISOString(),
+      product:{deep:{stage:'relations',current:{result:DEEP_ORGANIZE_STAGES[2].detail},stages:[],scan:{complete:true,scanned:33,unchanged:20}},
+        activity:{kind:'database',operation},phaseProgress:{id:'synthesize'},database:{stages:{synthesize:{requests}}}}
+    }}));
+    expect(html.includes('正在检索相关资料')).toBe(running);
+    if(running)expect(html).toContain('本阶段已执行 '+requests+' 次数据库请求');
+  }),{numRuns:18,seed:148});
 });

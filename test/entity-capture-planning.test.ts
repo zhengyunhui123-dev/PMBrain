@@ -1,3 +1,4 @@
+import { entityCaptureRequest } from '../src/core/pmbrain-adapters/entity-capture-model.ts';
 import { expect,test } from 'bun:test';
 import { captureScopeKey,captureChunkKey,planCaptureBodies,compileCaptureContract,sourceTimelineDates } from '../src/core/pmbrain-adapters/entity-capture-plan.ts';
 import { readIngestContract,locateIngestSkillsDir } from '../src/core/pmbrain-adapters/entity-ingest-workflow.ts';
@@ -69,4 +70,17 @@ test('实体契约区分共同功能与实体身份，资料元数据不成为�
   expect(contract).toContain('Do not use a document-format title');
   expect(contract).toContain('Source-document back-links are provenance');
   expect(contract).toContain('Document creation, export, import, and modification dates are not event dates');
+});
+
+test('恢复身份确认时不能选择不存在的候选、重复编号或虚构原文证据',()=>{
+  const request=entityCaptureRequest({slug:'notes/a',sourceId:'default',body:'李四有独立项目',chunkBody:'李四有独立项目'},[
+    {role:'user',content:'原始资料'},
+    {role:'assistant',content:[{type:'tool-call',toolName:'brain_capture_entities',toolCallId:'a',input:{entities:[{slug:'people/lisi',content:'---\ntitle: 李四\ntype: person\n---\n李四有独立项目 [Source: notes/a]'}],relations:[]}}]},
+    {role:'user',content:[{type:'tool-result',toolCallId:'a',toolName:'brain_capture_entities',output:{pending:{0:{slug:'default:people/lisi',reason:'确认身份'}}}}]},
+  ]);
+  expect(request.name).toBe('entity_identity');
+  for(const decisions of [[],[{id:0,action:'reuse',candidate:0}],[{id:0,action:'new',evidence:'没有此证据'}],[{id:0,action:'defer'},{id:0,action:'defer'}]]) {
+    expect(request.decode({decisions})).toHaveProperty('error');
+  }
+  expect(request.decode({decisions:[{id:0,action:'new',evidence:'李四有独立项目'}]})).toHaveProperty('input');
 });

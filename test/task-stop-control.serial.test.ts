@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -152,6 +153,12 @@ test('深度整理跨批检索让出连接，重启后按停止回执固定失�
       expect((await queue.getJob(job.id))?.finished_at?.toISOString()).toBe(requestedAt);
       expect((await runtime.getRun(`task-${job.id}`))?.durationMs).toBe(4_078_786);
     }
+    await fc.assert(fc.asyncProperty(fc.integer({min:1,max:86_000_000}),async ms=>{
+      const iso=new Date(start+ms).toISOString();
+      await runtime.applyStop(job.id,'模拟超时',iso);
+      await runtime.applyStop(job.id,'模拟超时','invalid');
+      expect((await queue.getJob(job.id))?.finished_at?.toISOString()).toBe(iso);
+    }),{numRuns:8,seed:444});
     await engine.executeRaw(`INSERT INTO pages(slug,type,title,compiled_truth)
       SELECT 'batch/'||i,'note',CASE WHEN i%3=0 THEN '会议' ELSE '其他' END,CASE WHEN i%4=0 THEN '会议' ELSE '其他' END FROM generate_series(1,620) i`);
     await engine.executeRaw(`INSERT INTO content_chunks(page_id,chunk_index,chunk_text)
@@ -190,6 +197,35 @@ test('深度整理跨批检索让出连接，重启后按停止回执固定失�
       expect(baseline.length).toBeGreaterThan(0);
       expect(await withDatabaseRequest(context,()=>engine.searchKeyword(query,search))).toEqual(baseline);
     }
+    await fc.assert(fc.asyncProperty(fc.integer({min:1,max:20}),fc.nat(10),fc.constantFrom('default','other'),fc.integer({min:1,max:3}),async(limit,offset,sourceId,stop)=>{
+      const search={sourceId,limit,offset};
+      const baseline=await engine.searchKeyword('会议',search);
+      expect(await withDatabaseRequest(context,()=>engine.searchKeyword('会议',search))).toEqual(baseline);
+      const cancel=new AbortController();
+      let count=0;
+      const aborted=withDatabaseRequest({...context,signal:cancel.signal,onComplete:()=>{
+        if(++count===stop)cancel.abort(new Error('停止检索'));
+      }},()=>engine.searchKeyword('会议',opts));
+      expect(await aborted.catch(error=>error.message)).toBe('停止检索');
+      expect(count).toBe(stop);
+    }),{numRuns:6,seed:445});
+    await engine.executeRaw("INSERT INTO content_chunks(page_id,chunk_index,chunk_text) SELECT id,i,CASE WHEN i=8499 THEN '跨批尾部' ELSE '重复正文' END FROM pages CROSS JOIN generate_series(701,8500)i WHERE slug='batch/1' AND source_id='default'");
+    await fc.assert(fc.asyncProperty(fc.constantFrom('跨批尾部','重复正文','会议','Meeting会议','没有匹配'),fc.integer({min:1,max:8}),async(query,limit)=>{
+      const options={sourceId:'default',limit};
+      const reference=await engine.searchKeyword(query,options);
+      let reads=0;
+      const results=await withDatabaseRequest({...context,onComplete:()=>{reads++;}},()=>engine.searchKeyword(query,options));
+      expect(results).toEqual(reference);
+      expect(reads).toBeLessThan(16);
+    }),{numRuns:5,seed:448});
+    const terms=['跨批尾部','重复正文','会议','Meeting会议','没有匹配','quartz','absent'];
+    const reference=await Promise.all(terms.map(q=>engine.searchKeyword(q,opts)));
+    await fc.assert(fc.asyncProperty(fc.shuffledSubarray(terms,{minLength:6}),async queries=>{
+      let reads=0;
+      const results=await withDatabaseRequest({...context,onComplete:()=>{reads++;}},()=>engine.searchKeywordBatch!([...queries,queries[0]],opts));
+      expect(results).toEqual([...queries,queries[0]].map(q=>reference[terms.indexOf(q)]));
+      expect(reads).toBeLessThan(36);
+    }),{numRuns:3,seed:548});
     batches=0;
     const cancelled = await withDatabaseRequest({...context,onComplete:()=>{if (++batches===2) controller.abort(new Error('批间取消'));}},()=>engine.searchKeyword('会议',opts)).catch(error=>error.message);
     expect(cancelled).toBe('批间取消');

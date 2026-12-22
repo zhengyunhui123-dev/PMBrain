@@ -172,8 +172,8 @@ ${acknowledged.length?acknowledged.map(entity=>`${entity.sourceId}:${entity.slug
 
 已有实体列表只用于查重。只有名称或已知别名确实出现在下面的原文中，才可提交该实体。title 使用原文名称，slug 只用于标识。只提交必要的新事实。no_entities 仅在实体、复用、关系和时间线全部为空时为 true。
 
-格式：{"entities":[{"slug":"projects/准确标识","content":"---\\ntitle: 原文名称\\ntype: project\\n---\\n新增事实 [Source: ${page.slug}]"}],"reused_entities":["people/已有标识"],"relations":[{"from":"已有或新实体标识","to":"已有或新实体标识","link_type":"mentions","evidence":"原文中同时包含两端名称的逐字证据"}],"timeline_entries":[{"slug":"实体标识","date":"YYYY-MM-DD","summary":"原文有据的事件"}],"no_entities":false}。
-entities 只填写有新增事实的实体，已有实体使用准确标识，程序合并旧事实与人工内容；无新增事实的已有实体放入 reused_entities。只允许 person、company、organization、project，人物使用 people/，公司和组织都使用 companies/，项目使用 projects/；不得使用 organizations/。无法确认身份时不要猜测合并。每条事实保留本资料出处，关系不能凭共现编造。时间线只用本段原文明确出现的完整日期；没有则返回空数组。没有实体时返回空数组并设置 no_entities:true。不能遗漏本段符合条件的实体和关系；无法完整输出时设置 has_more:true，程序会保留未完成状态。
+格式：{"entities":[{"slug":"projects/准确标识","title":"原文名称","type":"project","facts":["新增事实"]}],"reused_entities":["people/已有标识"],"relations":[{"from":"已有或新实体标识","to":"已有或新实体标识","link_type":"mentions","evidence":"原文中同时包含两端名称的逐字证据"}],"timeline_entries":[{"slug":"实体标识","date":"YYYY-MM-DD","summary":"原文有据的事件"}],"no_entities":false}。
+entities 只填写有新增事实的实体，已有实体使用准确标识，程序合并旧事实与人工内容；无新增事实的已有实体放入 reused_entities。只允许 person、company、organization、project，人物使用 people/，公司和组织都使用 companies/，项目使用 projects/；不得使用 organizations/。无法确认身份时不要猜测合并。出处由程序添加，关系不能凭共现编造。时间线只用本段原文明确出现的完整日期；没有则返回空数组。没有实体时返回空数组并设置 no_entities:true。不能遗漏本段符合条件的实体和关系；无法完整输出时设置 has_more:true，程序会保留未完成状态。
 
 资料正文
 ---

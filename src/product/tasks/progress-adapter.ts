@@ -310,9 +310,15 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
   }
   add('孤立知识', data.totals?.orphans_found);
   if (metrics.length) next.metrics = metrics;
+  delete next.retryableEntityPages;
   const capturePhase = Array.isArray(data.phases)
     ? data.phases.find((phase: any) => phase.phase === 'capture_entities')
     : undefined;
+  const captureDetails = capturePhase?.details;
+  if (status === 'completed' && data.status === 'partial' && captureDetails?.isolated_output_failures === true
+    && captureDetails.pages_failed > 0 && captureDetails.pages_remaining > 0) {
+    next.retryableEntityPages = captureDetails.pages_failed;
+  }
   if (Array.isArray(data.phases)) {
     for (const step of next.steps) {
       const matches = data.phases.filter((phase: any) => step.phases.includes(phase.phase));
@@ -324,7 +330,11 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
     const captureStop = capturePhase?.details?.stop_reason;
     if (captureStop === 'failure' || captureStop === 'model_unavailable' || (capturePhase?.details?.pages_remaining>0)) {
       const captureStep = next.steps.find(step => step.phases.includes('capture_entities'));
-      if (captureStep && captureStep.status !== 'skipped') captureStep.status = ['tokens','cost'].includes(captureStop)?'pending':'failed';
+      if (captureStep && captureStep.status !== 'skipped') {
+        const isolated = !!next.retryableEntityPages;
+        captureStep.status = isolated || ['tokens','cost'].includes(captureStop) ? 'pending' : 'failed';
+        if (isolated && typeof capturePhase.details.pages_failed === 'number') captureStep.detail = `已处理 ${capturePhase.details.pages_processed} 页，失败 ${capturePhase.details.pages_failed} 页，剩余 ${capturePhase.details.pages_remaining} 页可继续`;
+      }
     }
   }
   if (status === 'completed') {
@@ -360,7 +370,7 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
           ? `提炼事实失败：${failure.error.message}`
           : taskErrorReason(failure?.error?.message) ?? `${failed.label}未完成，请查看技术日志。`;
     }
-    if (Array.isArray(data.phases) && data.phases.some((phase: any) => phase.details?.dryRun === true)) {
+    if (!next.deep && !next.retryableEntityPages && Array.isArray(data.phases) && data.phases.some((phase: any) => phase.details?.dryRun === true)) {
       next.stage = '预览完成，未写入知识库';
       next.metrics = next.metrics.map(metric => ({ ...metric, label: `预计${metric.label}` }));
     }

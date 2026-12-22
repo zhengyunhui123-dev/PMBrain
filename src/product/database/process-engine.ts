@@ -1,4 +1,4 @@
-import { taskKeywordSearch } from '../../core/search/pglite-keyword.ts';
+import { taskKeywordSearch, taskKeywordBatch } from '../../core/search/pglite-keyword.ts';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { BrainEngine, ReservedConnection } from '../../core/engine.ts';
@@ -43,6 +43,11 @@ export class WorkerPgliteEngine {
         return typeof value === 'function' ? value.bind(target) : value;
       }
       if (['then', '_db', '_sql'].includes(String(property))) return undefined;
+      if (property === 'searchKeywordBatch' && scope === undefined) return (queries:string[],opts?:Parameters<BrainEngine['searchKeyword']>[1])=>{
+        const ownerGeneration=target.generation;
+        return taskKeywordBatch(<T>(sql:string,params:unknown[])=>
+          target.rpc('executeRaw',[sql,params],undefined,ownerGeneration) as Promise<T[]>,queries,opts);
+      };
       if (property === 'searchKeyword' && scope === undefined) return (query: string, opts?: Parameters<BrainEngine['searchKeyword']>[1]) => {
         if (!databaseRequestContext()) return target.rpc('searchKeyword', [query, opts]);
         const ownerGeneration = target.generation;
