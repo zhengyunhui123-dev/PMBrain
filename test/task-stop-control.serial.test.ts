@@ -63,6 +63,7 @@ for (const [index, kind] of ['dream_full', 'dream_capture_entities', 'import_pat
       release();
       await runtime.stoppingSessions.get(id);
     }
+    expect(runtime.sessionViews.get(id)?.completedAt).toBe(JSON.parse(readFileSync(taskArtifactPath(id, 'stop.json'), 'utf8')).requestedAt);
   });
 }
 
@@ -123,8 +124,79 @@ test('独立实体任务的同步 SQL 卡死后可停止恢复，提交保留并
     }
     expect((await queue.getJobs({ queue: 'pmbrain-product', limit: 100 })).filter(row => row.data.kind === 'dream_capture_entities')).toHaveLength(1);
   } finally {
+    await runtime.close();
     await owner.disconnect();
     await sql?.catch(() => {});
     resetGateway();
   }
 }, 60000);
+
+test('深度整理跨批检索让出连接，重启后按停止回执固定失败时间', async () => {
+  const { withDatabaseRequest } = await import('../src/product/database/request-context');
+  configureGateway({ env: {} });
+  const engine = new WorkerPgliteEngine() as unknown as BrainEngine;
+  try {
+    await engine.connect({ database_path: join(home, 'keyword-recovery.pglite') });
+    await engine.initSchema();
+    const runtime = new ProductTaskRuntime(engine) as any;
+    const queue = new MinionQueue(engine);
+    const job = await queue.add('pmbrain-product-task', {kind:'dream_full', task:{type:'dream',input:{preset:'full'}}}, {queue:'pmbrain-product'});
+    const start = Date.now() - 24 * 60 * 60_000;
+    const requestedAt = new Date(start + 4_078_786).toISOString();
+    await engine.executeRaw("UPDATE minion_jobs SET status='failed',started_at=$2,created_at=$2,finished_at=now() WHERE id=$1",[job.id,new Date(start).toISOString()]);
+    const path = taskArtifactPath(job.id,'stop.json');
+    mkdirSync(dirname(path), { recursive:true });
+    writeFileSync(path,JSON.stringify({id:job.id, requestedAt,reason:'数据库请求超时：searchKeyword'}));
+    for (let i=0;i<2;i++) {
+      await runtime.loadStopIntents();
+      expect((await queue.getJob(job.id))?.finished_at?.toISOString()).toBe(requestedAt);
+      expect((await runtime.getRun(`task-${job.id}`))?.durationMs).toBe(4_078_786);
+    }
+    await engine.executeRaw(`INSERT INTO pages(slug,type,title,compiled_truth)
+      SELECT 'batch/'||i,'note',CASE WHEN i%3=0 THEN '会议' ELSE '其他' END,CASE WHEN i%4=0 THEN '会议' ELSE '其他' END FROM generate_series(1,620) i`);
+    await engine.executeRaw(`INSERT INTO content_chunks(page_id,chunk_index,chunk_text)
+      SELECT p.id,i,CASE WHEN i=700 THEN repeat('会议',20) WHEN i=0 THEN '会议' ELSE '其他' END FROM pages p
+      CROSS JOIN LATERAL generate_series(0,CASE WHEN p.slug='batch/1' THEN 700 ELSE 1 END) i WHERE slug LIKE 'batch/%'`);
+    await engine.executeRaw("INSERT INTO sources (id,name) VALUES ('other','隔离资料')");
+    await engine.executeRaw("INSERT INTO pages(source_id,slug,type,title) VALUES ('other','batch/1','note','会议')");
+    await engine.executeRaw("INSERT INTO content_chunks(page_id,chunk_index,chunk_text) SELECT id,0,repeat('会议',100) FROM pages WHERE source_id='other'");
+    await engine.executeRaw("UPDATE content_chunks SET chunk_text='quartz meeting' WHERE page_id=(SELECT id FROM pages WHERE slug='batch/620') AND chunk_index=1");
+    await engine.executeRaw("UPDATE minion_jobs SET status='active',lock_token='test',lock_until=now()+interval '1 minute' WHERE id=$1",[job.id]);
+    const opts = {sourceId:'default',limit:6,offset:1};
+    const expected = await engine.searchKeyword('会议',opts);
+    let batches=0;
+    const controller = new AbortController();
+    const context = {taskId:job.id,token:'test',signal:controller.signal,onTimeout:(error:Error)=>controller.abort(error),onComplete:()=>{batches++;}};
+    let started!: () => void;
+    const scanning = new Promise<void>(resolve => { started = resolve; });
+    const pending = withDatabaseRequest({...context,onComplete:()=>{ if (++batches === 1) started(); }},()=>engine.searchKeyword('会议',opts));
+    await scanning;
+    expect(await queue.renewLock(job.id,'test',60000)).toBe(true);
+    const atRenewal = batches;
+    const actual = await pending;
+    expect(atRenewal).toBeGreaterThan(0);
+    expect(atRenewal).toBeLessThan(batches);
+    expect(actual).toEqual(expected);
+    expect(batches).toBeGreaterThan(2);
+    for (const [query,options] of [
+      ['会议',{sourceId:'default',limit:6}],
+      ['会议',{sourceIds:['other'],limit:1}],
+      ['会议',{sourceId:'default',exclude_slugs:['batch/1'],types:['note'],detail:'low',limit:10}],
+      ['quartz',{sourceId:'default'}],
+      ['quartz absent',{sourceId:'default',orFallback:true}],
+    ] as const) {
+      const search = {...options} as Parameters<BrainEngine['searchKeyword']>[1];
+      const baseline = await engine.searchKeyword(query,search);
+      expect(baseline.length).toBeGreaterThan(0);
+      expect(await withDatabaseRequest(context,()=>engine.searchKeyword(query,search))).toEqual(baseline);
+    }
+    batches=0;
+    const cancelled = await withDatabaseRequest({...context,onComplete:()=>{if (++batches===2) controller.abort(new Error('批间取消'));}},()=>engine.searchKeyword('会议',opts)).catch(error=>error.message);
+    expect(cancelled).toBe('批间取消');
+    expect(batches).toBe(2);
+    expect(await engine.executeRaw('SELECT 1 AS ok')).toEqual([{ok:1}]);
+  } finally {
+    await engine.disconnect();
+    resetGateway();
+  }
+},60000);

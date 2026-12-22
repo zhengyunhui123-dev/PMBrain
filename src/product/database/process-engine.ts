@@ -1,3 +1,4 @@
+import { taskKeywordSearch } from '../../core/search/pglite-keyword.ts';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { BrainEngine, ReservedConnection } from '../../core/engine.ts';
@@ -42,6 +43,12 @@ export class WorkerPgliteEngine {
         return typeof value === 'function' ? value.bind(target) : value;
       }
       if (['then', '_db', '_sql'].includes(String(property))) return undefined;
+      if (property === 'searchKeyword' && scope === undefined) return (query: string, opts?: Parameters<BrainEngine['searchKeyword']>[1]) => {
+        if (!databaseRequestContext()) return target.rpc('searchKeyword', [query, opts]);
+        const ownerGeneration = target.generation;
+        return taskKeywordSearch(<T>(sql: string, params: unknown[]) =>
+          target.rpc('executeRaw', [sql, params], undefined, ownerGeneration) as Promise<T[]>, query, opts);
+      };
       if (property === 'db') return {
         query: (sql: string, params?: unknown[]) => target.rpc('@db.query', [sql, params], scope, generation),
         transaction: async (fn: (db: unknown) => Promise<unknown>) => target.scoped('transaction', async child => fn((child as any).db), scope, generation),

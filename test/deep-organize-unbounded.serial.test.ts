@@ -59,6 +59,10 @@ test('深度整理跨多次续跑只累加执行时间，排队和失败后的�
     const id = Number(run.id.slice(5));
     await engine.executeRaw(`UPDATE minion_jobs SET status='failed', data=data-'deepTiming',
       started_at=now()-interval '6 hours', finished_at=now()-interval '6 hours'+interval '32 minutes' WHERE id=$1`, [id]);
+    const stopped = (await queue.getJob(id))!.finished_at!.toISOString();
+    await engine.executeRaw("UPDATE minion_jobs SET finished_at=now() WHERE id=$1",[id]);
+    await (runtime as any).applyStop(id,'数据库请求超时：searchKeyword',stopped);
+    await (runtime as any).applyStop(id,'数据库请求超时：searchKeyword','invalid');
     const first = (await runtime.getRun(run.id))!;
     expect(first.durationMs).toBe(32 * 60_000);
 

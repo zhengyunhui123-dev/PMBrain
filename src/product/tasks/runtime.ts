@@ -704,9 +704,10 @@ export class ProductTaskRuntime {
     this.cancelTracked(jobId, reason);
     for (const [child, owner] of this.fileSessions) if (owner === jobId) this.cancelTracked(child, reason);
     this.sessionViews.set(jobId, { ...view, status: 'running', error: '正在停止任务…' });
-    const acknowledgement = this.persistStopIntent(jobId, reason);
+    const requestedAt = new Date().toISOString();
+    const acknowledgement = this.persistStopIntent(jobId, requestedAt, reason);
     this.stopAcknowledgements.set(jobId, acknowledgement);
-    const pending = this.stopSession(jobId, view, acknowledgement, reason).catch(error => {
+    const pending = this.stopSession(jobId, view, acknowledgement, requestedAt, reason).catch(error => {
       const message = error instanceof Error ? error.message : String(error);
       this.sessionViews.set(jobId, { ...view, status: 'failed', error: message,
         product: view.product ? { ...view.product, activeFiles: [], errorReason: message, stage: '停止未完成' } : undefined });
@@ -1830,13 +1831,13 @@ export class ProductTaskRuntime {
     this.sessionRefresh.set(id, refresh);
   }
 
-  private async persistStopIntent(id: number, reason?: string): Promise<void> {
+  private async persistStopIntent(id: number, requestedAt: string, reason?: string): Promise<void> {
     const path = taskArtifactPath(id, 'stop.json');
     await mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.${randomUUID()}.tmp`;
     try {
       const file = await open(temporary, 'wx', 0o600);
-      try { await file.writeFile(JSON.stringify({ id, requestedAt: new Date().toISOString(), reason })); await file.sync(); }
+      try { await file.writeFile(JSON.stringify({ id, requestedAt, reason })); await file.sync(); }
       finally { await file.close(); }
       await rename(temporary, path);
     } catch (error) { await unlink(temporary).catch(() => {}); throw error; }
@@ -1849,7 +1850,7 @@ export class ProductTaskRuntime {
     this.stopAcknowledgements.delete(id);
   }
 
-  private async stopSession(id: number, original: ConsoleRun, acknowledgement: Promise<void>, reason?: string) {
+  private async stopSession(id: number, original: ConsoleRun, acknowledgement: Promise<void>, requestedAt: string, reason?: string) {
     await acknowledgement;
     const files = [...this.fileSessions].filter(([, owner]) => owner === id).map(([child]) => this.executions.get(child)).filter(Boolean);
     let failure: unknown;
@@ -1857,7 +1858,7 @@ export class ProductTaskRuntime {
     const stopping = withDatabasePriority(0, async () => {
       await this.cancelDependentOcr(id, reason);
       saved=await this.queue.cancelJob(id);
-      await this.applyStop(id, reason);
+      await this.applyStop(id, reason, requestedAt);
       await Promise.allSettled([this.executions.get(id)?.done, ...files.map(execution => execution!.done)]);
       await this.reconcileMaintenanceChildren(id);
     });
@@ -1874,7 +1875,7 @@ export class ProductTaskRuntime {
       await stopping.catch(() => {});
       await this.cancelDependentOcr(id, reason);
       saved=await this.queue.cancelJob(id);
-      await this.applyStop(id, reason);
+      await this.applyStop(id, reason, requestedAt);
       await this.reconcileMaintenanceChildren(id);
       if (!this.stopped && !this.paused && this.loop === null) await this.start();
     } else if (failure) throw failure;
@@ -1885,8 +1886,8 @@ export class ProductTaskRuntime {
     }
     const status = reason ? 'failed' as const : 'cancelled' as const;
     const persisted=saved as MinionJob|null;
-    const stoppedAt = new Date();
-    const timing = persisted && original.deepTiming ? deepRunTiming(persisted, persisted.finished_at ?? stoppedAt) : original.deepTiming
+    const stoppedAt = new Date(requestedAt);
+    const timing = persisted && original.deepTiming ? deepRunTiming(persisted, stoppedAt) : original.deepTiming
       ? { elapsedMs: deepOrganizeElapsed(original.deepTiming, stoppedAt.getTime()), activeSince: null } : undefined;
     const finished = persisted?.status==='completed'?toRun(persisted):{ ...original, status, error: reason ?? null, completedAt: stoppedAt.toISOString(),
       ...(timing ? { deepTiming: timing, durationMs: timing.elapsedMs } : {}),
@@ -1936,11 +1937,14 @@ export class ProductTaskRuntime {
     }
   }
 
-  private async applyStop(id:number, reason?:string){
+  private async applyStop(id:number, reason?:string, requestedAt?:unknown){
+    const time = typeof requestedAt === 'string' ? Date.parse(requestedAt) : NaN;
     this.assistantAsides.delete(id);
     await this.engine.executeRaw(`UPDATE minion_jobs SET status=$3,lock_token=NULL,lock_until=NULL,error_text=$4,
-      data=jsonb_set(data,'{resumeOnRestart}','false'::jsonb),finished_at=now(),updated_at=now()
-      WHERE id=$1 AND queue=$2 AND status<>'completed'`,[id,PRODUCT_TASK_QUEUE,reason?'failed':'cancelled',reason??null]);
+      data=jsonb_set(data,'{resumeOnRestart}','false'::jsonb),
+      finished_at=CASE WHEN $5::timestamptz BETWEEN COALESCE(started_at,created_at) AND now()
+        THEN $5::timestamptz ELSE COALESCE(finished_at,now()) END,updated_at=now()
+      WHERE id=$1 AND queue=$2 AND status<>'completed'`,[id,PRODUCT_TASK_QUEUE,reason?'failed':'cancelled',reason??null,Number.isFinite(time)?new Date(time).toISOString():null]);
     await this.fileQueue.pause(id);
   }
 
@@ -1954,7 +1958,7 @@ export class ProductTaskRuntime {
       if(Number.isSafeInteger(id)&&id>0){
         const command=JSON.parse(await readFile(taskArtifactPath(id,'stop.json'),'utf8'));
         if(command.id!==id)throw new Error('停止命令与任务身份不一致');
-        this.stopIntents.add(id);await this.applyStop(id,typeof command.reason==='string'?command.reason:undefined);
+        this.stopIntents.add(id);await this.applyStop(id,typeof command.reason==='string'?command.reason:undefined,command.requestedAt);
       }
     }
   }
