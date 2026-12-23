@@ -2,7 +2,7 @@ import { defineConfig } from 'electron-vite';
 import { resolve } from 'node:path';
 
 export default defineConfig({
-  main: {},
+  main: { resolve: { alias: { '@napi-rs/canvas': resolve('src/main/runtime/shared-canvas.ts') } } },
   preload: {
     build: {
       rollupOptions: {

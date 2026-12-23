@@ -1484,6 +1484,20 @@ async function handleCliOnly(command: string, args: string[]) {
       case 'serve': {
         const { runServe } = await import('./commands/serve.ts');
         try {
+          if (process.env.PMBRAIN_DESKTOP_EMBEDDING_PREFLIGHT === '1' && args.includes('--http') && engine.kind === 'pglite') {
+            const { getConfiguredEmbeddingModel, getEmbeddingDimensions } = await import('./core/ai/gateway.ts');
+            const { readEmbeddingDimensionStatus } = await import('./core/embedding-dim-check.ts');
+            const model = getConfiguredEmbeddingModel();
+            const report = await readEmbeddingDimensionStatus(engine, {
+              embeddingModel: model, configuredDimensions: model ? getEmbeddingDimensions() : null,
+            });
+            console.error(`[serve] embedding preflight status=${report.status} configured=${report.configured_dimensions} column=${report.column_dimensions} existing=${report.existing_embeddings}`);
+            if (report.status === 'mismatch' && report.existing_embeddings === 0) {
+              const { EMBEDDING_PREFLIGHT_EXIT } = await import('../shared/desktop-preflight.ts');
+              await engine.disconnect();
+              process.exit(EMBEDDING_PREFLIGHT_EXIT);
+            }
+          }
           await runServe(engine, args);
         } catch (error) {
           // HTTP startup can fail after connectEngine() but before the

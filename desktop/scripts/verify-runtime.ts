@@ -1,3 +1,4 @@
+import { verifyRuntimeChunks } from './runtime-chunks.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -7,6 +8,7 @@ import { getDesktopRuntimeContract, type DesktopRuntimeContract } from '../src/m
 const desktopRoot = resolve(import.meta.dir, '..');
 const projectRoot = resolve(desktopRoot, '..');
 const runtimeRoot = join(desktopRoot, 'build', 'extraResources', 'pmbrain-runtime');
+verifyRuntimeChunks(runtimeRoot);
 const contract = getDesktopRuntimeContract();
 for (const asset of ['cmaps/GBK-EUC-H.bcmap', 'standard_fonts/LiberationSans-Regular.ttf', 'wasm/openjpeg.wasm', 'LICENSE']) {
   const path = join(runtimeRoot, 'pdfjs', asset);
@@ -61,6 +63,57 @@ if (!run([join(runtimeRoot, 'pmbrain-sidecar.js'), '--version'], 30_000).match(n
   throw new Error('Sidecar version smoke check failed');
 }
 
+const workerSmoke = run(['--eval', `
+  const { Worker } = require('node:worker_threads');
+  const { join } = require('node:path');
+  process.env.PMBRAIN_HOME = join(require('node:os').tmpdir(), 'pmbrain-worker-' + crypto.randomUUID());
+  const worker = new Worker(join(process.cwd(), 'task-worker.js'));
+  try {
+    await new Promise((resolve, reject) => {
+      let requested = false;
+      worker.once('error', reject);
+      worker.on('message', message => {
+        if (message.type === 'rpc') {
+          requested = true;
+          worker.postMessage({type:'reply', id:message.id, value:[]});
+        } else if (message.type === 'error' && requested && message.error.includes('Source 路径已改变或已归档')) {
+          resolve();
+        } else {
+          reject(new Error('Unexpected worker response: ' + JSON.stringify(message)));
+        }
+      });
+      worker.postMessage({type:'start',kind:'pglite',skipBudget:true,ownerJobId:1,ownerToken:'smoke',
+        task:{type:'sync-file',input:{options:{noEmbed:true,sourceId:'isolated-smoke'}}}});
+    });
+    console.log('task-worker-ok');
+  } finally {
+    await worker.terminate();
+  }
+`], 30_000);
+if (!workerSmoke.includes('task-worker-ok')) throw new Error('Task worker runtime smoke check failed');
+
+const encoderSmoke = run(['--eval', `
+  const { deepStrictEqual } = require('node:assert');
+  const { Tiktoken } = require('@dqbd/tiktoken/lite');
+  const { get_encoding } = require('@dqbd/tiktoken');
+  const text = 'PMBrain 成都市 3.14 🚀';
+  for (const name of ['cl100k_base','gpt2','o200k_base','p50k_base','p50k_edit','r50k_base']) {
+    const path = './node_modules/@dqbd/tiktoken/encoders/' + name;
+    const json = JSON.parse(await Bun.file(path + '.json').text());
+    const esm = (await import(path + '.js')).default;
+    const cjs = require(path + '.cjs');
+    deepStrictEqual(esm, json);
+    deepStrictEqual(cjs, json);
+    const encoder = new Tiktoken(esm.bpe_ranks, esm.special_tokens, esm.pat_str);
+    const original = get_encoding(name);
+    deepStrictEqual(encoder.encode(text), original.encode(text));
+    encoder.free();
+    original.free();
+  }
+  console.log('encoders-ok');
+`], 60_000);
+if (!encoderSmoke.includes('encoders-ok')) throw new Error('Tokenizer runtime smoke check failed');
+
 const smoke = run(['--eval', [
   "const { createCanvas } = await import('@napi-rs/canvas');",
   "if (createCanvas(1, 1).width !== 1) throw new Error('canvas');",
@@ -72,4 +125,4 @@ const smoke = run(['--eval', [
 ].join(' ')], 60_000);
 if (!smoke.includes('runtime-smoke-ok')) throw new Error('Canvas/PGLite runtime smoke check failed');
 
-console.log(`Desktop runtime verified for ${contract.platform}-${contract.arch}: Bun, sidecar, Canvas, and PGLite passed.`);
+console.log(`Desktop runtime verified for ${contract.platform}-${contract.arch}: Bun, sidecar, task worker, tokenizers, Canvas, and PGLite passed.`);

@@ -8,27 +8,37 @@ export class RuntimePreflightController {
   constructor(
     private readonly runtime: () => CliRuntime,
     private readonly getLogger: () => DesktopLogger | null,
+    private readonly verify = preflightCliRuntime,
   ) {}
 
+  warmup(): void {
+    if (this.pending || !this.runtime().packaged) return;
+    this.pending = this.verifyRuntime();
+    void this.pending.catch(() => {});
+  }
+
   async ensureReady(): Promise<void> {
-    if (!this.runtime().packaged) return;
-    if (this.pending) return this.pending;
-    const pending = preflightCliRuntime(this.runtime()).then(result => {
+    this.warmup();
+    const pending = this.pending;
+    try {
+      await pending;
+    } catch (error) {
+      if (this.pending === pending) this.pending = null;
+      throw error;
+    }
+  }
+
+  private async verifyRuntime(): Promise<void> {
+    try {
+      const result = await this.verify(this.runtime());
       if (!result) return;
       this.getLogger()?.write(
         'runtime',
         `Verified ${result.arch}-${result.flavor} Bun ${result.bunRevision} on Windows ${result.windowsRelease}`,
       );
-    }).catch(error => {
+    } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.getLogger()?.write('runtime', `Runtime preflight failed: ${message}`);
-      throw error;
-    });
-    this.pending = pending;
-    try {
-      await pending;
-    } catch (error) {
-      if (this.pending === pending) this.pending = null;
       throw error;
     }
   }

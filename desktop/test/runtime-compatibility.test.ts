@@ -134,3 +134,19 @@ describe('desktop Windows runtime compatibility', () => {
     expect(builderConfig).toContain('canvas-linux-x64-gnu');
   });
 });
+
+test('Canvas 复用随安装包提供的原生模块', () => {
+  expect(buildSource).toContain("'--external', '@napi-rs/canvas'");
+  expect(buildSource).toContain("['@napi-rs', runtimeContract.nativeCanvasPackage]");
+  expect(builderConfig).toContain('canvas-win32-x64-msvc');
+});
+
+test('主进程与本地服务共享 Canvas，保留图片读取和生成', async () => {
+  const {createCanvas, loadImage} = await import('../src/main/runtime/shared-canvas.ts');
+  for (const width of [1, 17, 257]) {
+    const canvas = createCanvas(width, 3);
+    canvas.getContext('2d').fillRect(0, 0, width, 3);
+    const image = await loadImage(canvas.toBuffer('image/png'));
+    expect([image.width, image.height]).toEqual([width, 3]);
+  }
+});

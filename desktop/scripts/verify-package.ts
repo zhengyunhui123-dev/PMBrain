@@ -1,3 +1,4 @@
+import { verifyRuntimeChunks } from './runtime-chunks.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -68,6 +69,7 @@ if (!bundledSchemaPacks.includes('gbrain-base-v2.yaml')) {
   throw new Error(`Source schema pack directory is missing gbrain-base-v2.yaml: ${schemaPackSource}`);
 }
 
+verifyRuntimeChunks(shape.runtimeRoot);
 const bunPath = join(shape.runtimeRoot, runtimeContract.runtimeExecutableName);
 const nativeCanvasRoot = join(shape.runtimeRoot, 'node_modules', '@napi-rs', runtimeContract.nativeCanvasPackage);
 const nativeCanvasBinary = join(nativeCanvasRoot, runtimeContract.nativeCanvasBinary);

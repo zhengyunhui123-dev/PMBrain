@@ -11,6 +11,7 @@ export interface WindowControllerDependencies {
   getQuitting: () => boolean;
   getLogger: () => DesktopLogger | null;
   sidecar: SidecarController;
+  warmupRuntime: () => void;
   hideStartupProgress: () => void;
   showNotification: (title: string, body: string) => void;
 }
@@ -109,6 +110,7 @@ export class WindowController {
     window.on('closed', () => {
       if (this.window === window) this.window = null;
     });
+    if (!getSetupInfo().needsSetup) this.dependencies.warmupRuntime();
     await this.showShell();
     if (!this.shouldStartHidden() && !window.isVisible()) window.show();
     if (!getSetupInfo().needsSetup) {
