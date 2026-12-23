@@ -20,6 +20,8 @@ extraResources:
   - from: ../release-manifest.json
     to: release-manifest.json
   # Broad file sets omit nested node_modules, so PGLite must be copied explicitly.
+  - from: build/extraResources/pmbrain-runtime/node_modules/@dqbd/tiktoken
+    to: pmbrain-runtime/node_modules/@dqbd/tiktoken
   - from: ../node_modules/@electric-sql/pglite
     to: pmbrain-runtime/node_modules/@electric-sql/pglite
   - from: ../node_modules/@napi-rs/canvas

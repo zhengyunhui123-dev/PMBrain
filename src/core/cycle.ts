@@ -875,6 +875,7 @@ export async function runPhaseLint(
   engine?: BrainEngine,
   signal?: AbortSignal,
   syncCutoffAt?: number,
+  deepAudit?: import('../commands/deep-lint-audit.ts').DeepAuditOptions,
 ): Promise<PhaseResult> {
   try {
     const { runLintCore, resolveLintContentSanity } = await import('../commands/lint.ts');
@@ -884,10 +885,19 @@ export async function runPhaseLint(
       syncCutoffAt,
       fix: true,
       dryRun,
-      contentSanity: await resolveLintContentSanity(engine),
+      deepAudit,
+      contentSanity: deepAudit?.contentSanity ?? await resolveLintContentSanity(engine),
     });
     const issues = result.total_issues ?? 0;
     const fixed = result.total_fixed ?? 0;
+    if (result.audit) {
+      const audit = result.audit;
+      return {
+        phase:'lint', status:audit.blocking_pages ? 'warn' : 'ok', duration_ms:0,
+        summary:`已检查 ${result.pages_scanned} 页，需处理 ${audit.blocking_pages} 页，建议 ${audit.suggestions} 条`,
+        details:{issues, fixed:0, pages_scanned:result.pages_scanned, dryRun:true, ...audit},
+      };
+    }
     const remaining = Math.max(0, issues - fixed);
     // 'ok' when nothing noteworthy remains:
     //   - no issues at all, or
@@ -916,7 +926,7 @@ export async function runPhaseLint(
   }
 }
 
-export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signal?:AbortSignal, syncCutoffAt?: number): Promise<PhaseResult> {
+export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signal?:AbortSignal, syncCutoffAt?: number, deepCheck = false): Promise<PhaseResult> {
   try {
     // Maintenance cycles must not rewrite tracked brain pages with generated
     // "Referenced in" timeline bullets. The graph extractor/auto-link path is
@@ -926,6 +936,7 @@ export async function runPhaseBacklinks(brainDir: string, dryRun: boolean, signa
     const { runBacklinksCore } = await import('../commands/backlinks.ts');
     const result = await runBacklinksCore({
       action: 'check',
+      deepCheck,
       signal,
       dir: brainDir,
       dryRun,
@@ -1106,7 +1117,7 @@ async function runPhaseSync(
       : 0;
     return {
       phase: 'sync',
-      status: result.status === 'blocked_by_failures' || uncommittedCount > 0 ? 'warn' : 'ok',
+      status: result.status === 'blocked_by_failures' || result.status === 'partial' || result.skippedFiles || result.failedFiles || uncommittedCount > 0 ? 'warn' : 'ok',
       duration_ms: 0,
       summary: dryRun
         ? `${syncedCount} page(s) would sync, ${result.deleted} would delete`
@@ -1118,7 +1129,8 @@ async function runPhaseSync(
         deleted: result.deleted,
         renamed: result.renamed,
         chunksCreated: result.chunksCreated,
-        failedFiles: result.failedFiles ?? 0,
+        failedFiles: (result.failedFiles ?? 0) + (result.skippedFiles ?? 0),
+        ...(result.syncFailureExamples?.length ? {syncFailureExamples:result.syncFailureExamples} : {}),
         syncStatus: result.status,
         dryRun,
         ...(git ? { git } : {}),
@@ -1848,7 +1860,7 @@ export async function runCycle(
         phaseResults.push(skipNoBrainDir('lint'));
       } else {
         progress.start('cycle.lint');
-        const { result, duration_ms } = await timePhase(() => runPhaseLint(brainDir, dryRun || opts.lintReadOnly === true, engine ?? undefined, opts.signal, opts.syncCutoffAt));
+        const { result, duration_ms } = await timePhase(() => runPhaseLint(brainDir, dryRun || opts.lintReadOnly === true, engine ?? undefined, opts.signal, opts.syncCutoffAt, opts.lintReadOnly ? {sourceId:opts.sourceId ?? 'default'} : undefined));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();
@@ -1863,7 +1875,7 @@ export async function runCycle(
         phaseResults.push(skipNoBrainDir('backlinks'));
       } else {
         progress.start('cycle.backlinks');
-        const { result, duration_ms } = await timePhase(() => runPhaseBacklinks(brainDir, dryRun, opts.signal, opts.syncCutoffAt));
+        const { result, duration_ms } = await timePhase(() => runPhaseBacklinks(brainDir, dryRun, opts.signal, opts.syncCutoffAt, opts.lintReadOnly));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();

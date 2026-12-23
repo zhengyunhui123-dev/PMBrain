@@ -62,3 +62,26 @@ test('三个进程的静态和动态依赖都必须随包提供，循环引用�
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('安装包显式携带去重后的分词组件，缺任一入口都必须拒绝通过', async () => {
+  const config = Bun.YAML.parse(await readFile(resolve(import.meta.dir,'../electron-builder.yml'),'utf8')) as {extraResources: {from:string;to:string}[]};
+  const target = 'pmbrain-runtime/node_modules/@dqbd/tiktoken';
+  expect(config.extraResources.filter(item => item.to === target)).toEqual([{from:'build/extraResources/'+target,to:target}]);
+  const { verifyTokenizers } = await import('../scripts/verify-tokenizers.ts');
+  const dir = await mkdtemp(join(tmpdir(),'pmbrain-token-package-'));
+  const root = join(dir,'node_modules/@dqbd/tiktoken');
+  try {
+    await cp(resolve(import.meta.dir,'../../node_modules/@dqbd/tiktoken'),root,{recursive:true});
+    await compactEncoders(join(root,'encoders'));
+    verifyTokenizers(process.execPath,dir);
+    for (const file of ['tiktoken.cjs','lite/tiktoken.cjs','encoders/cl100k_base.json','encoders/gpt2.js','encoders/o200k_base.cjs']) {
+      const path = join(root,file);
+      const saved = await readFile(path);
+      await rm(path);
+      expect(()=>verifyTokenizers(process.execPath,dir)).toThrow(/Tokenizer/);
+      await writeFile(path,saved);
+    }
+  } finally {
+    await rm(dir,{recursive:true,force:true});
+  }
+}, 60000);

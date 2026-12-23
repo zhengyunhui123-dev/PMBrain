@@ -540,3 +540,33 @@ test('深度整理停止及服务重启后仍保持停止，确认继续时复�
     expect(files?.rows).toHaveLength(12); expect(files?.rows.every(file => file.status === 'completed')).toBe(true);
   } finally { await runtime.close(); await pauseSearchOptimize(engine, false); }
 }, 600000);
+
+test('恢复空字节文件后深度整理只补缺件，第三轮不重复入库', async () => {
+  const repo = join(home,'deep-repaired');
+  mkdirSync(repo);
+  const sourceId='deep-repaired';
+  writeFileSync(join(repo,'good.md'),'# 正常页\n\n正常文件不需重新导入。');
+  const broken=join(repo,'broken.md');
+  writeFileSync(broken,'# 损坏页\n\n含有\x00空字节。');
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES ($1,$2,$3,'{}'::jsonb)",[sourceId,'单文件补导',repo]);
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground});
+  await runtime.start();
+  const next=async()=>{
+    const run=await ended(runtime,(await runtime.submitDream({preset:'full',sourceId})).id);
+    return {sync:run.product?.deep?.stages.find(stage=>stage.id==='sync'),files:(await runtime.files(run.id))?.rows};
+  };
+  try {
+    const first=await next();
+    expect(first.sync).toMatchObject({status:'partial',imported:1,failed:1});
+    expect(first.sync?.detail).toContain('broken.md');
+    expect(first.sync?.detail).toContain('空字节');
+    writeFileSync(broken,'# 恢复页\n\n空字节已修复。');
+    const second=await next();
+    expect(second.sync).toMatchObject({status:'completed',imported:1,failed:0});
+    expect(second.files).toHaveLength(1);
+    expect((await engine.getPage('broken',{sourceId}))?.compiled_truth).toContain('空字节已修复');
+    const third=await next();
+    expect(third.sync).toMatchObject({status:'completed',imported:0,failed:0});
+    expect(third.files).toHaveLength(0);
+  } finally { await runtime.close(); }
+},300000);

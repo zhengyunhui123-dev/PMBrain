@@ -40,6 +40,7 @@ import {
 
 /** Bug 9 — surface per-file failures so callers (performFullSync) can gate state advances. */
 export interface RunImportResult {
+  completedPaths?: ReadonlySet<string>;
   ocrPending?:number;
   ocrTaskIds?:number[];
   imported: number;
@@ -320,7 +321,7 @@ export async function runStructuredImport(
   // (parallel-import silent-skip and failed-file no-retry).
   const checkpointPath = gbrainPath('import-checkpoint.json');
   const completed = new Set<string>();
-  if (!fresh && !opts.checkpointKey) {
+  if (!fresh && !opts.checkpointKey && sourceType === 'directory') {
     const cp = loadCheckpoint(checkpointPath, importRoot);
     if (cp?.completedPaths.length) {
       for (const path of cp.completedPaths) completed.add(path);
@@ -497,12 +498,13 @@ export async function runStructuredImport(
         );
       } else {
         skipped++;
-        if (result.error && result.error !== 'unchanged') {
+        if (result.status === 'error' || (result.error && result.error !== 'unchanged')) {
+          const reason = result.error || '文件导入失败，未收到成功回执';
           errors++;
-          console.error(`  Skipped ${relativePath}: ${result.error}`);
-          reportFile({ status: 'failed', path: relativePath, reason: result.error, document: result.documentSummary });
+          console.error(`  Skipped ${relativePath}: ${reason}`);
+          reportFile({ status: 'failed', path: relativePath, reason, document: result.documentSummary });
           // Bug 9 — non-"unchanged" skips carry a real error reason.
-          failures.push({ path: relativePath, error: result.error });
+          failures.push({ path: relativePath, error: reason });
         } else {
           unchanged++;
           reused = true;
@@ -641,7 +643,7 @@ export async function runStructuredImport(
   // failed files automatically (they never entered `completed`).
   if (!opts.runtime && errors === 0) {
     if (opts.checkpointKey) await clearOpCheckpoint(engine, opts.checkpointKey);
-    else clearCheckpoint(checkpointPath);
+    else if (sourceType === 'directory') clearCheckpoint(checkpointPath);
   } else if (!opts.runtime && (opts.checkpointKey || existsSync(checkpointPath))) {
     if (opts.checkpointKey && completed.size > 0) {
       await recordOpCompleted(engine, opts.checkpointKey, Array.from(completed));
@@ -716,7 +718,17 @@ export async function runStructuredImport(
     // Not a git repo or git not available
   }
 
-  if (gitHead && !opts.managedBookmark) {
+  if (sourceType === 'file' && !opts.managedBookmark && sourceId && allFiles.length === 1) {
+    const [source] = await engine.executeRaw<{local_path:string | null}>('SELECT local_path FROM sources WHERE id=$1',[sourceId]);
+    if (source?.local_path && pathContains(source.local_path, dirArg)) {
+      const { clearFailures, recordFailures, loadSyncFailures } = await import('../core/sync-failure-ledger.ts');
+      const path = relative(source.local_path, dirArg);
+      if (failures.length) recordFailures(sourceId, failures, gitHead ?? 'single-file');
+      else if (completed.has(path) && loadSyncFailures().some(row => row.source_id === sourceId && row.path === path)) {
+        clearFailures(sourceId, [path]);
+      }
+    }
+  } else if (sourceType === 'directory' && gitHead && !opts.managedBookmark) {
     // Record failures into the central JSONL so doctor can surface them.
     // Use gitHead as the commit so a later sync can tell "same broken
     // state as last time" from "new broken state."
@@ -737,7 +749,7 @@ export async function runStructuredImport(
     await engine.setConfig('sync.repo_path', importRoot);
   }
 
-  return { imported, skipped, errors, unchanged, partialFiles, processed, total: files.length, chunksCreated, failures, importedSlugs,...(ocrPending?{ocrPending,ocrTaskIds:[...ocrTaskIds]}:{}) };
+  return { ...(opts.managedBookmark ? {completedPaths: completed} : {}), imported, skipped, errors, unchanged, partialFiles, processed, total: files.length, chunksCreated, failures, importedSlugs,...(ocrPending?{ocrPending,ocrTaskIds:[...ocrTaskIds]}:{}) };
 }
 
 /**

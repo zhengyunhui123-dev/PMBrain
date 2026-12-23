@@ -90,6 +90,7 @@ export interface SyncResult {
   embedded: number;
   pagesAffected: string[];
   skippedFiles?: number;
+  syncFailureExamples?: string[];
   failedFiles?: number; // count of parse failures (Bug 9)
   /** Uncommitted working-tree changes intentionally excluded by default. */
   uncommitted?: { added: number; modified: number; deleted: number };
@@ -2017,7 +2018,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
           }
         };
         const result = await importWithIndexRepair();
-        if ('deferred' in result && result.deferred) { progressAt.last = Date.now(); return; }
+        if (('deferred' in result && result.deferred) || ('nextRound' in result && result.nextRound)) { progressAt.last = Date.now(); return; }
         if (result.status === 'imported') {
           chunksCreated += result.chunks;
           pagesAffected.push(result.slug);
@@ -2034,8 +2035,8 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
             path,
             error: result.error ?? 'large document embedding partially completed; retry will resume',
           });
-        } else if ((opts.excludePathPattern && result.status === 'error') || (result.status === 'skipped' && result.error)) {
-          failedFiles.push({ path, error: String(result.error) });
+        } else if (result.status === 'error' || (result.status === 'skipped' && result.error && result.error !== 'unchanged')) {
+          failedFiles.push({ path, error: result.error || '文件导入失败，未收到成功回执' });
         } else {
           await checkpointImportedPath(path);
         }
@@ -2182,7 +2183,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
   }
 
   const failedPathSet = new Set(failedFiles.map((failure) => failure.path));
-  const succeededPaths = allAddsAndMods.filter((path) => !failedPathSet.has(path));
+  const succeededPaths = allAddsAndMods.filter((path) => completedImportPaths.has(path) && !failedPathSet.has(path));
   const gate = await applySyncFailureGate({
     sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID,
     failedFiles,
@@ -2323,6 +2324,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
 
   return {
     status: 'synced',
+    ...(gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length} : {}),
     fromCommit: lastCommit,
     toCommit: headCommit,
     added: filtered.added.length,
@@ -2641,8 +2643,13 @@ async function performFullSync(
   );
 
   const failedPaths = new Set(result.failures.map((failure) => failure.path));
+  const syncFailureExamples = result.failures.slice(0, 6).map(({path,error}) => {
+    const code = classifyErrorCode(error);
+    const reason = code === 'NULL_BYTES' ? '文件含空字节，请恢复原文后重新同步' : code === 'UNKNOWN' ? '导入失败，请查看文件任务记录' : code;
+    return sourceId + '/' + path.replaceAll('\\','/') + '，' + reason;
+  });
   const succeededPaths = loadSyncFailures()
-    .filter((row) => row.source_id === sourceId && isSkippablePath(row.path) && !failedPaths.has(row.path))
+    .filter((row) => row.source_id === sourceId && isSkippablePath(row.path) && result.completedPaths?.has(row.path) && !failedPaths.has(row.path))
     .map((row) => row.path);
   const gate = await applySyncFailureGate({
     sourceId,
@@ -2677,7 +2684,7 @@ async function performFullSync(
       status: 'blocked_by_failures', fromCommit: null, toCommit: headCommit,
       added: result.imported, modified: 0, deleted: 0, renamed: 0,
       chunksCreated: result.chunksCreated, embedded: 0,
-      pagesAffected: [...new Set([...movedSlugs, ...(result.importedSlugs ?? [])])], failedFiles: result.failures.length,
+      pagesAffected: [...new Set([...movedSlugs, ...(result.importedSlugs ?? [])])], failedFiles: result.failures.length, syncFailureExamples,
       ...(uncommittedDrift ? { uncommitted: uncommittedDrift } : {}),
     };
   }
@@ -2794,7 +2801,7 @@ async function performFullSync(
 
   return {
     status: 'first_sync',
-    ...(isolateDocumentLimits && gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length} : {}),
+    ...(gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length, syncFailureExamples} : {}),
     fromCommit: null,
     toCommit: headCommit,
     added: result.imported,

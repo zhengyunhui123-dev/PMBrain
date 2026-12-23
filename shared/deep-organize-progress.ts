@@ -34,6 +34,7 @@ export interface DeepStageResult {
   added?: number;
   modified?: number;
   failed?: number;
+  syncFailureExamples?: string[];
   knowledge?: number;
   newKnowledge?: number;
   maintainedKnowledge?: number;
@@ -156,6 +157,27 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   const checked = count(relevant, 'pages_scanned');
   let result = explained ?? spec.detail;
   if (id === 'check') result = advisory ? `检查未完成：${advisory}` : `检查 ${checked} 个页面，修正 ${count(relevant, 'fixed')} 处，发现 ${count(relevant, 'gaps')} 条反向链接缺口`;
+  const audit = id === 'check' && relevant.some(p=>typeof p.details?.blocking_pages === 'number');
+  const checkDetail: string[] = [];
+  if (audit) {
+    const blocked = count(relevant,'blocking_pages');
+    const examples = refs('examples').slice(0,6);
+    const deferred = count(relevant,'deferred');
+    if (!advisory) result = `检查 ${checked} 页，需处理 ${blocked} 页，维护建议 ${count(relevant,'suggestions')} 条，反向链接缺口 ${count(relevant,'gaps')} 条`;
+    checkDetail.push(...examples);
+    if (blocked > examples.length) checkDetail.push(`另有 ${blocked-examples.length} 页需处理`);
+    const labels:Record<string,string> = {'missing-created':'缺创建日期','missing-title':'缺标题','missing-type':'缺类型','huge-page':'大页面','empty-section':'空章节','placeholder-date':'日期占位符','broken-citation':'引用未闭合','code-fence-wrap':'代码围栏','llm-preamble':'模型前言','scraper-junk':'疑似抓取杂项','frontmatter-empty':'空文件头'};
+    const suggestions = Object.entries(labels).flatMap(([key,label])=>{
+      const n = relevant.reduce((sum,p)=>sum+Number(p.details?.rules?.[key] ?? 0),0);
+      return n ? [label+' '+n] : [];
+    });
+    if (suggestions.length) checkDetail.push('维护建议包括'+suggestions.join('、'));
+    if (deferred) checkDetail.push(`${deferred} 页在本轮范围外或扫描时已变动`);
+    checkDetail.push(`只读检查，复用 ${count(relevant,'reused')} 页检查结果`);
+  } else if (id === 'check' && count(relevant,'issues') && !advisory) {
+    checkDetail.push(`旧版检查记录了 ${count(relevant,'issues')} 条格式提示，未保存逐项分类`);
+  }
+  const syncFailureExamples = id === 'sync' ? refs('syncFailureExamples').slice(0,6) : [];
   if (id === 'sync') result = `同步 ${added + modified}，新增 ${added}，更新 ${modified}`;
   if (id === 'relations' && !explained) {
     const synthesized = relevant.find(phase => phase.phase === 'synthesize');
@@ -183,7 +205,8 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   const detail = id === 'sync' && scan?.complete ? `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，失败 ${failedFiles}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` : explained && tracked ? `${spec.detail}；${explained}` : spec.detail;
   return {
     id, status, durationMs, result,
-    detail: [detail, ...roundDetail].join('。'),
+    ...(syncFailureExamples.length ? {syncFailureExamples} : {}),
+    detail: [...(checkDetail.length ? checkDetail : [detail]), ...syncFailureExamples, ...roundDetail].join('。'),
     ...(id === 'sync' ? { imported: added + modified, added, modified, failed: failedFiles } : {}),
     ...(id === 'knowledge' ? { knowledge } : {}),
     ...(tracked ? { newKnowledge, maintainedKnowledge,
@@ -200,5 +223,5 @@ export function applyDeepSyncFileCounts(summary: DeepStageResult, scan: DeepRoun
   const unlisted = Math.max(0, (summary.failed ?? 0) - files.failed);
   const failed = files.failed + unlisted;
   const status = summary.status === 'failed' ? 'failed' : failed || files.remaining ? 'partial' : summary.status;
-  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` };
+  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` + (summary.syncFailureExamples?.length ? '。'+summary.syncFailureExamples.join('。') : '') };
 }

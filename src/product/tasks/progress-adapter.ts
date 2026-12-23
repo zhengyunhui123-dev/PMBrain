@@ -290,7 +290,10 @@ export function finishTaskProgress(view: TaskProductProgress, status: string, re
       ? Math.max(relations?.relationScopeRemaining ?? 0, relations?.mentionScopeRemaining ?? 0)
       : Math.max(relations?.relationHistoricalRemaining ?? 0, relations?.mentionHistoricalRemaining ?? 0) || (relations?.historical_relation_backfill ? 0 : undefined));
     const lint = data.phases.find((phase: any) => phase.phase === 'lint');
-    add('待检查项', lint?.details?.issues);
+    if (typeof lint?.details?.blocking_pages === 'number') {
+      add('需处理页面', lint.details.blocking_pages);
+      add('维护建议', lint.details.suggestions);
+    } else add('待检查项', lint?.details?.issues);
     const capture = data.phases.find((phase: any) => phase.phase === 'capture_entities')?.details;
     if (capture) {
       add('已处理页面', capture.pages_processed);

@@ -1,3 +1,4 @@
+import { verifyTokenizers } from './verify-tokenizers.ts';
 import { verifyRuntimeChunks } from './runtime-chunks.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -92,27 +93,7 @@ const workerSmoke = run(['--eval', `
 `], 30_000);
 if (!workerSmoke.includes('task-worker-ok')) throw new Error('Task worker runtime smoke check failed');
 
-const encoderSmoke = run(['--eval', `
-  const { deepStrictEqual } = require('node:assert');
-  const { Tiktoken } = require('@dqbd/tiktoken/lite');
-  const { get_encoding } = require('@dqbd/tiktoken');
-  const text = 'PMBrain 成都市 3.14 🚀';
-  for (const name of ['cl100k_base','gpt2','o200k_base','p50k_base','p50k_edit','r50k_base']) {
-    const path = './node_modules/@dqbd/tiktoken/encoders/' + name;
-    const json = JSON.parse(await Bun.file(path + '.json').text());
-    const esm = (await import(path + '.js')).default;
-    const cjs = require(path + '.cjs');
-    deepStrictEqual(esm, json);
-    deepStrictEqual(cjs, json);
-    const encoder = new Tiktoken(esm.bpe_ranks, esm.special_tokens, esm.pat_str);
-    const original = get_encoding(name);
-    deepStrictEqual(encoder.encode(text), original.encode(text));
-    encoder.free();
-    original.free();
-  }
-  console.log('encoders-ok');
-`], 60_000);
-if (!encoderSmoke.includes('encoders-ok')) throw new Error('Tokenizer runtime smoke check failed');
+verifyTokenizers(bunPath, runtimeRoot);
 
 const smoke = run(['--eval', [
   "const { createCanvas } = await import('@napi-rs/canvas');",

@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
+import { loadSyncFailures } from '../../core/sync-failure-ledger.ts';
 import { isAfterSyncCutoff } from '../../core/sync-file-runtime.ts';
 import type { SyncFileInput, MaintenanceCheckpoint } from './types';
 import type { MaintenanceRoundProgress } from '../../../shared/maintenance-progress';
@@ -61,7 +62,13 @@ export class QuickSyncPlan {
   }
   async loadFingerprints(engine: BrainEngine, sourceRoot: string, root: string, paths: readonly string[]) {
     if (this.fingerprints.has(this.sourceId)) return;
-    this.fingerprints.set(this.sourceId, await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths));
+    const fingerprints = await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths);
+    for (const row of loadSyncFailures()) {
+      if (row.source_id === this.sourceId && row.state !== 'acknowledged') {
+        fingerprints.delete(quickScanManifestKey(this.sourceId, sourceRoot, row.path));
+      }
+    }
+    this.fingerprints.set(this.sourceId, fingerprints);
   }
   noteRefresh(sourceRoot: string, relativePath: string, size: number, mtimeMs: number, ctimeMs?: number) {
     const key = quickScanManifestKey(this.sourceId, sourceRoot, relativePath);
