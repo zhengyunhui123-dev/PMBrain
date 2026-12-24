@@ -340,3 +340,32 @@ test('识图汇总统计超过一百个文件，分页仍能找到早期失败�
   do{const page=await runtime.documentOcrRuns({before:cursor,limit:50});for(const run of page.rows){const name=run.product?.material?.name;if(name?.startsWith('group-'))found.set(name,run.status);}cursor=page.next;}while(cursor!==null&&found.size<125);
   expect(found.size).toBe(125);expect(found.get('group-1.docx')).toBe('failed');expect(found.get('group-2.docx')).toBe('failed');
 },60000);
+
+test('图片证据闭环：识图后提及可落库，回执过期只建立一个刷新任务',async()=>{
+  const {runMentionPass}=await import('../src/core/mentions/pass');
+  const {planDeepRelations}=await import('../src/product/tasks/deep-relation-work');
+  await engine.setConfig('dream.image_ocr.enabled','true');
+  const slug='verified-history.png',path=join(dir,slug);
+  writeFileSync(path,createCanvas(40,40).toBuffer('image/png'));
+  await engine.putPage('people/deferred-evidence',{type:'person',title:'DeferredEvidence',compiled_truth:'测试人员',frontmatter:{}},{sourceId:'default'});
+  const run=()=>importImageFile(engine,path,slug,{sourceId:'default',noEmbed:true,forceOcr:true,deferDocumentOcr:true});
+  cpu=0.1;
+  const first=await run();
+  expect((await finish(first.ocrTaskId!)).status).toBe('completed');
+  const page=(await engine.getPage(slug))!;
+  expect(page.compiled_truth).toContain('DeferredEvidence');
+  expect((await planDeepRelations(engine,'default',[],'all')).slugs).toContain(slug);
+  await runMentionPass(engine,{sourceId:'default',slugs:[slug]});
+  const edges=()=>engine.executeRaw("SELECT l.id FROM links l JOIN pages t ON t.id=l.to_page_id WHERE l.from_page_id=$1 AND t.slug='people/deferred-evidence' AND t.source_id='default'",[page.id]);
+  expect(await edges()).toHaveLength(1);
+  await engine.executeRaw("UPDATE pages SET frontmatter=jsonb_set(frontmatter,'{ocr_receipt,promptVersion}','0'::jsonb) WHERE id=$1",[page.id]);
+  cpu=0.95;
+  const next=await run();
+  expect(next.ocrTaskId).toBeGreaterThan(first.ocrTaskId!);
+  expect((await run()).ocrTaskId).toBe(next.ocrTaskId);
+  cpu=0.1;
+  expect((await finish(next.ocrTaskId!)).status).toBe('completed');
+  expect((await engine.getPage(slug))!.compiled_truth).toContain(page.compiled_truth);
+  await runMentionPass(engine,{sourceId:'default',slugs:[slug]});
+  expect(await edges()).toHaveLength(1);
+},180000);

@@ -3355,7 +3355,7 @@ export class PostgresEngine implements BrainEngine {
   async findOrphanPages(opts?: {
     sourceId?: string;
     sourceIds?: string[];
-  }): Promise<Array<{ slug: string; title: string; domain: string | null }>> {
+  }): Promise<Array<{ slug: string; title: string; domain: string | null; has_outgoing: boolean }>> {
     const sql = this.sql;
     const sourceFilter =
       opts?.sourceIds && opts.sourceIds.length > 0
@@ -3369,23 +3369,23 @@ export class PostgresEngine implements BrainEngine {
     // Without the link-source filter, a live page can hide from orphan results purely
     // because a soft-deleted page links to it. v0.26.5 invariant; codex C11.
     const rows = await sql`
-      SELECT
-        p.slug,
-        COALESCE(p.title, p.slug) AS title,
-        p.frontmatter->>'domain' AS domain
+      WITH inactive AS MATERIALIZED (
+        SELECT id FROM pages WHERE deleted_at IS NOT NULL
+          OR source_id NOT IN (SELECT id FROM sources WHERE NOT archived)
+      ), edges AS MATERIALIZED (
+        SELECT from_page_id, to_page_id FROM links
+        WHERE from_page_id<>to_page_id
+          AND from_page_id NOT IN (SELECT id FROM inactive)
+          AND to_page_id NOT IN (SELECT id FROM inactive)
+      )
+      SELECT p.slug, COALESCE(p.title,p.slug) AS title, p.frontmatter->>'domain' AS domain,
+             p.id IN (SELECT from_page_id FROM edges) AS has_outgoing
       FROM pages p
-      WHERE p.deleted_at IS NULL
-        ${sourceFilter}
-        AND NOT EXISTS (
-          SELECT 1
-          FROM links l
-          JOIN pages src ON src.id = l.from_page_id
-          WHERE l.to_page_id = p.id
-            AND src.deleted_at IS NULL
-        )
+      WHERE p.deleted_at IS NULL ${sourceFilter}
+        AND p.id NOT IN (SELECT to_page_id FROM edges)
       ORDER BY p.slug
     `;
-    return rows as unknown as Array<{ slug: string; title: string; domain: string | null }>;
+    return rows as unknown as Array<{ slug: string; title: string; domain: string | null; has_outgoing: boolean }>;
   }
 
   // Tags

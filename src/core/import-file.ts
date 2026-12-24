@@ -1926,10 +1926,12 @@ export async function importImageFile(
   opts.onRawFileHash?.(hash);
 
   const existing = await engine.getPage(imageSlug, { sourceId: opts.sourceId });
-  if (opts.sourcePath && existing?.content_hash === hash) {
-    await engine.executeRaw('UPDATE pages SET source_path = $2 WHERE id = $1 AND source_path IS NULL AND content_hash = $3', [existing.id, opts.sourcePath, hash]);
+  if (existing?.content_hash === hash && !existing.source_path) {
+    await engine.executeRaw('UPDATE pages SET source_path = $2 WHERE id = $1 AND source_path IS NULL AND content_hash = $3', [existing.id, opts.sourcePath ?? relativePath.replace(/\\/g,'/'), hash]);
   }
-  const preserveExisting=!!opts.validate&&existing?.content_hash===hash;
+  const sameImage = !!existing && existing.content_hash === hash;
+  const sourcePath = opts.sourcePath ?? (sameImage ? null : relativePath.replace(/\\/g,'/'));
+  const preserveExisting=sameImage && (!!opts.validate || !!existing.compiled_truth || !!existing.timeline);
   const chunkManifest=preserveExisting?await (await import('./document/chunk-manifest.ts')).readDocumentChunkManifest(engine,existing!.id):null;
   const gateway = await import('./ai/gateway.ts');
   const ocrRequested = opts.forceOcr ?? gateway.isOcrEnabled();
@@ -1937,7 +1939,7 @@ export async function importImageFile(
   const finishDeferred=async(result:ImportResult)=>{
     if(!deferOcr)return result;
     const {queueDocumentOcr}=await import('./pmbrain-adapters/deferred-document-ocr.ts');
-    return queueDocumentOcr(engine,filePath,relativePath,hash,result,{...opts,image:true,runtime:opts.runtime??new DocumentRuntime()});
+    return queueDocumentOcr(engine,filePath,relativePath,hash,result,{...opts,image:true,ocrModel,runtime:opts.runtime??new DocumentRuntime()});
   };
   let ocrModel: string | null = null;
   if (ocrRequested) {
@@ -1945,7 +1947,7 @@ export async function importImageFile(
   }
   const existingReceipt = existing?.frontmatter?.ocr_receipt as OcrReceipt | undefined;
   if(deferOcr&&existing?.content_hash===hash&&!opts.forceOcrRefresh){
-    if(existingReceipt?.status==='complete')return {slug:imageSlug,status:'skipped',chunks:0};
+    if(!shouldRefreshOcrReceipt(existingReceipt,hash,ocrModel))return {slug:imageSlug,status:'skipped',chunks:0};
     await engine.executeRaw("UPDATE pages SET frontmatter=frontmatter||jsonb_build_object('raw_sha256',$2::text,'document_ocr_deferred',true,'document_ocr_skipped',1,'document_ocr_failed',0) WHERE id=$1",[existing.id,hash]);
     return finishDeferred({slug:imageSlug,status:'skipped',chunks:0});
   }
@@ -1974,7 +1976,8 @@ export async function importImageFile(
   // OCR opt-in (cherry-1). Runs through the per-process limiter so 100
   // images first-import doesn't serialize into 200s of OCR latency.
   const ocrResult = await _ocrLimiter(() => extractImageOcrResult(engine, decoded.buf, decoded.mime, { enabled: deferOcr?false:opts.forceOcr }));
-  const ocrText = ocrResult.text;
+  const ocrText = preserveExisting && ocrResult.text && ('\n\n'+existing!.compiled_truth+'\n\n').includes('\n\n'+ocrResult.text+'\n\n')
+    ? '' : ocrResult.text;
   const receipt: OcrReceipt = {
     version: OCR_RECEIPT_VERSION,
     promptVersion: OCR_PROMPT_VERSION,
@@ -2010,7 +2013,7 @@ export async function importImageFile(
 
   const filename = basename(relativePath);
   const frontmatter: Record<string, unknown> = {
-    ...(preserveExisting?existing!.frontmatter:{}),
+    ...(sameImage?existing!.frontmatter:{}),
     type: 'image',
     title: preserveExisting?existing!.frontmatter.title??existing!.title:filename,
     mime_type: decoded.mime,
@@ -2018,7 +2021,7 @@ export async function importImageFile(
     ...exif,
     ocr_receipt: receipt,
     raw_sha256:hash,
-    ...(preserveExisting&&ocrResult.status==='success'?{document_ocr_deferred:false,document_ocr_failed:0,document_ocr_skipped:0}:{}),
+    ...(sameImage&&ocrResult.status==='success'?{document_ocr_deferred:false,document_ocr_failed:0,document_ocr_skipped:0}:{}),
     ...(deferOcr||opts.validate&&ocrResult.status!=='success'?{document_ocr_deferred:true,document_ocr_skipped:ocrResult.status==='skipped'?1:0,document_ocr_failed:ocrResult.status==='failed'?1:0}:{}),
   };
 
@@ -2059,7 +2062,7 @@ export async function importImageFile(
     page: {
       type: 'image',
       page_kind: 'image',
-      source_path: opts.sourcePath ?? null,
+      source_path: sourcePath,
       title: preserveExisting?existing!.title:filename,
       compiled_truth: preserveExisting?[existing!.compiled_truth,ocrText].filter(Boolean).join('\n\n'):ocrText || '',
       timeline: preserveExisting?existing!.timeline:'',
@@ -2080,7 +2083,7 @@ export async function importImageFile(
       await opts.validate?.(tx);
       if(preserveExisting&&ocrText){
         const [last]=await tx.executeRaw<{index:number}>('SELECT COALESCE(max(chunk_index),-1)::int AS index FROM content_chunks WHERE page_id=$1',[existing!.id]);
-        await tx.upsertChunks(imageSlug,[{chunk_index:last.index+1,chunk_text:ocrText,chunk_source:'compiled_truth',modality:'text'}],{sourceId:opts.sourceId,replaceExisting:false});
+        await tx.upsertChunks(imageSlug,[{...chunks[0]!,chunk_index:last.index+1}],{sourceId:opts.sourceId,replaceExisting:false});
       }
       // Cherry-3: path-proximity auto-link to a sibling text page. The first
       // matching candidate gets an image_of edge. Best-effort — addLink

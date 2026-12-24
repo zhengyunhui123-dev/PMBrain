@@ -125,3 +125,48 @@ test('重新排队和运行中不展示上一轮失败或跳过的结论',()=>{
     expect(taskCanRetry({...run})).toBe(false);
   }),options);
 });
+
+test('编号引文精确定位重复片段，自由引文仍拒绝歧义和伪造位置',()=>{
+  fc.assert(fc.property(fc.integer({min:2,max:25}),fc.nat(),(size,n)=>{
+    const quote='核验😀资料。', id=n%size, body=('  '+quote+'\r\n').repeat(size);
+    const atom={title:'标题',atom_type:'insight',body:'摘要',source_quote:quote,source_quote_offset:[0,1]};
+    expect(()=>verifiedAtomRows(JSON.stringify([atom]),body,true)).toThrow('atom_evidence_unverified');
+    const [verified]=verifiedAtomRows(JSON.stringify([{...atom,quote_id:id}]),body,true,Array(size).fill(quote));
+    const start=id*(quote.length+4)+2;
+    expect(verified?.verifiedOffset).toEqual([start,start+quote.length]);
+  }),{seed:1657,numRuns:50});
+});
+
+test('同一资料同一实体多条事实按来源合并，名称或类型冲突不能自动合并',()=>{
+  fc.assert(fc.property(fc.integer({min:2,max:12}),fc.boolean(),(n,qualified)=>{
+    const source={sourceId:'vault',slug:'notes/t',chunkBody:'甲项目',body:'甲项目',quickEntitiesOnly:true};
+    const request=entityCaptureRequest(source,[{role:'user',content:source.body}]);
+    const entities=Array.from({length:n},(_,i)=>({slug:(qualified&&i?'vault:':'')+'projects/a',type:'project',title:'甲项目',aliases:['甲'+i],facts:['工作'+i,'相同事实']}));
+    const decoded=request.decode({entities,relations:[]});
+    if(!('input' in decoded))throw Error('unexpected conflict');
+    const proposals=(decoded.input as any).entities;
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].content.match(/相同事实/g)).toHaveLength(1);
+    for(let i=0;i<n;i++){
+      expect(proposals[0].content).toContain('工作'+i+' [Source: notes/t]');
+      expect(proposals[0].content).toContain('甲'+i);
+    }
+    for(const change of [{title:'乙项目'},{type:'person'},{slug:'concepts/a'}]){
+      expect(request.decode({entities:[entities[0],{...entities[1],...change}],relations:[]})).toHaveProperty('error');
+    }
+  }),{seed:1658,numRuns:32});
+});
+
+test('实体矛盾回执只返回固定纠正原因，不回传未受信的报错内容',()=>{
+  fc.assert(fc.property(fragments,fc.boolean(),(text,structured)=>{
+    const message='ingest no_entities conflicts with proposed entities: private-marker'+text;
+    const source={slug:'notes/a',sourceId:'default',body:'原文',chunkBody:'原文'};
+    const request=entityCaptureRequest(source,[
+      {role:'user',content:'原文'},
+      {role:'user',content:[{type:'tool-result',toolCallId:'a',toolName:'brain_capture_entities',isError:true,output:structured?{message}:message}]},
+    ]);
+    const payload=JSON.stringify(request.messages);
+    expect(payload).toContain('ingest no_entities conflicts');
+    expect(payload).not.toContain('private-marker');
+  }),{seed:1662,numRuns:32});
+});

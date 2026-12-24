@@ -1231,23 +1231,6 @@ async function runPhaseExtractFacts(
       signal,
     });
 
-    // Empty-fence guard: pre-v51 legacy rows pending the v0_32_2 backfill.
-    // Surface as 'warn' so doctor + the cycle report can see it; don't fail
-    // the cycle because the workaround is well-defined (run apply-migrations).
-    if (result.guardTriggered) {
-      return {
-        phase: 'extract_facts',
-        status: 'warn',
-        duration_ms: 0,
-        summary: `extract_facts skipped: ${result.legacyRowsPending} legacy v0.31 facts pending fence backfill`,
-        details: {
-          legacyRowsPending: result.legacyRowsPending,
-          hint: 'gbrain apply-migrations --yes',
-          warnings: result.warnings,
-        },
-      };
-    }
-
     // v0.35.5: phantom-redirect counters bubble up alongside the existing
     // fact-reconcile counts. We summarize the phantom counters in the
     // human-readable summary line when any non-zero phantom work happened
@@ -1266,6 +1249,7 @@ async function runPhaseExtractFacts(
       details: {
         pagesScanned: result.pagesScanned,
         pagesWithFacts: result.pagesWithFacts,
+        ...(result.guardTriggered ? {legacyRowsPending:result.legacyRowsPending} : {}),
         factsInserted: result.factsInserted,
         factsDeleted: result.factsDeleted,
         affected_slugs: result.affectedSlugs,
@@ -1610,11 +1594,14 @@ async function runPhasePurge(engine: BrainEngine, dryRun: boolean): Promise<Phas
  *  to avoid a static import (purge phase is only loaded in the autopilot path). */
 const SOFT_DELETE_TTL_HOURS_FOR_PURGE = 72;
 
-async function runPhaseOrphans(engine: BrainEngine, sourceId?: string): Promise<PhaseResult> {
+async function runPhaseOrphans(engine: BrainEngine, sourceId?: string, deepReview=false): Promise<PhaseResult> {
   try {
     const { findOrphans } = await import('../commands/orphans.ts');
     const result = await findOrphans(engine, { sourceId });
     const count = result.total_orphans;
+    const coverage = deepReview && sourceId
+      ? await (await import('./pmbrain-adapters/verified-origins.ts')).readHistoryCoverage(engine,sourceId)
+      : {};
     // Orphans are a code-smell signal, not a fatal condition. The
     // original `count > 20` cutoff was tuned for small dev brains; on
     // any corpus past a few hundred pages it fires 'warn' every cycle
@@ -1624,14 +1611,19 @@ async function runPhaseOrphans(engine: BrainEngine, sourceId?: string): Promise<
     // only when more than half the corpus is orphaned (the real "your
     // graph fell apart" signal). total_pages=0 is a defensive 'ok'.
     const status: PhaseStatus =
-      result.total_pages > 0 && count / result.total_pages > 0.5 ? 'warn' : 'ok';
+      result.total_linkable > 0 && count / result.total_linkable > 0.5 ? 'warn' : 'ok';
     return {
       phase: 'orphans',
       status,
       duration_ms: 0,
       summary: `${count} orphan page(s) out of ${result.total_pages} total`,
       details: {
+        ...coverage,
         total_orphans: count,
+        total_linkable: result.total_linkable,
+        isolated_pages: result.isolated_pages,
+        outgoing_only: result.outgoing_only,
+        excluded_isolated: result.excluded_isolated,
         total_pages: result.total_pages,
         excluded: result.excluded,
       },
@@ -2037,8 +2029,9 @@ export async function runCycle(
       const relationNerSlugs=new Set([...(opts.quickMaintenance ? [] : prioritySlugs ?? []),...(limits?.nerSlugs ?? [])]);
       const failures:MaintenanceRelationFailure[]=[];
       const recordFailure=(failure:MaintenanceRelationFailure)=>{if(!failures.some(item=>item.slug===failure.slug&&item.sourceId===failure.sourceId&&item.step===failure.step&&item.error===failure.error))failures.push(failure);result.details.relationFailures=failures;};
-      const onPageError=(step:string)=>opts.quickMaintenance?(slug:string,sourceId:string,error:unknown)=>{
+      const onPageError=(step:string)=>opts.quickMaintenance || opts.roundWork ?(slug:string,sourceId:string,error:unknown)=>{
         if((error as {code?:string}|null)?.code==='revision_conflict')return;
+        if (opts.roundWork && result.status !== 'fail') result.status = 'warn';
         recordFailure({slug,sourceId,step,error:error instanceof Error?error.message:String(error)});
       }:undefined;
       const noteFailure=(step:string,error:unknown)=>{if(opts.quickMaintenance)recordFailure({sourceId:filesystemSourceId??'default',step,error:error instanceof Error?error.message:String(error)});};
@@ -2315,6 +2308,21 @@ export async function runCycle(
         }
 
         await refreshRelations(engine, result, resolveIncrementalExtractSlugs(syncPagesAffected, synthesizeWrittenSlugs));
+        if (opts.roundWork && !opts.quickMaintenance && !dryRun && result.status!=='fail'
+          && Date.now() < (opts.roundWork.deadlineAtMs ?? Infinity)) {
+          const {repairVerifiedOrigins}=await import('./pmbrain-adapters/verified-origins.ts');
+          const repaired=await repairVerifiedOrigins(engine,filesystemSourceId,{
+            deadlineAtMs:opts.roundWork.deadlineAtMs,
+            onPending:pending=>{
+              result.details.origin_checks_pending=pending;
+              result.details.round_time_reached=true;
+              result.status='warn';
+            },
+            signal:opts.signal,yieldDuringPhase:buildYieldDuringPhase(lock,opts.yieldDuringPhase),
+          });
+          result.details.verified_origin_links=repaired;
+          result.details.linksCreated=Number(result.details.linksCreated??0)+repaired;
+        }
         if (!opts.quickMaintenance && engine && synthesizeWrittenSlugs?.length) {
           try {
             const { auditDreamLinks } = await import('./cycle/dream-link-audit.ts');
@@ -2364,7 +2372,9 @@ export async function runCycle(
         // source installs).
         const xfSourceId = cycleSourceId ?? 'default';
         const syncRanButFailed = syncAttempted && syncPagesAffected === undefined;
-        const affectedSlugs = syncRanButFailed ? [] : syncPagesAffected;
+        const affectedSlugs = syncRanButFailed ? [] : opts.roundWork
+          ? resolveIncrementalExtractSlugs(syncPagesAffected, synthesizeWrittenSlugs)
+          : syncPagesAffected;
         const { result, duration_ms } = await timePhase(() =>
           runPhaseExtractFacts(engine, brainDir, xfSourceId, dryRun, affectedSlugs, opts.signal));
         result.duration_ms = duration_ms;
@@ -2493,7 +2503,7 @@ export async function runCycle(
           quickEntitiesOnly:opts.quickEntitiesOnly,
           slugs:captureSlugs,
           budget:opts.captureEntityBudget,
-          window:opts.roundWork ? { maxChunks: 120, maxDurationMs: Math.max(1, (opts.roundWork.deadlineAtMs ?? Infinity) - Date.now()) } : opts.captureEntityWindow,
+          window: opts.captureEntityWindow,
           roundWork: opts.roundWork,
           dryRun,
           signal: opts.signal,
@@ -2513,7 +2523,6 @@ export async function runCycle(
           },
         }));
         result.duration_ms = duration_ms;
-        if (opts.roundWork && result.details.window_deferred) result.details.window_deferred = false;
         phaseResults.push(result);
         const written = Array.isArray(result.details?.written_slugs) ? result.details.written_slugs as string[] : [];
         const sources = Array.isArray(result.details?.source_slugs) ? result.details.source_slugs as string[] : [];
@@ -3036,7 +3045,7 @@ export async function runCycle(
         });
       } else {
         progress.start('cycle.orphans');
-        const { result, duration_ms } = await timePhase(() => runPhaseOrphans(engine, opts.sourceId));
+        const { result, duration_ms } = await timePhase(() => runPhaseOrphans(engine, opts.sourceId, !!opts.roundWork || !!opts.phaseWindow && !opts.quickMaintenance));
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();

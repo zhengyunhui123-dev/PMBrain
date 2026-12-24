@@ -524,3 +524,18 @@ test('结构化事实由程序生成实体正文和来源，模型不接触落�
  expect(JSON.stringify(execution.calls[0].system)).not.toContain('YAML');
  expect(execution.calls).toHaveLength(1);
 });
+
+test('深度实体纠正概念目录后合并同一人的事实，读回两条证据且恢复不重复请求',async()=>{
+  const body='李四负责项目验收。李四还负责交付。';
+  await engine.putPage(context.slug,{type:'note',title:'原始记录',compiled_truth:body,frontmatter:{}});
+  const rows=['李四负责项目验收。','李四还负责交付。'].map(fact=>({slug:'people/lisi',type:'person',title:'李四',facts:[fact]}));
+  const bad=JSON.stringify({entities:[{...rows[0],slug:'concepts/lisi'}],relations:[]});
+  const good=JSON.stringify({entities:rows,relations:[]});
+  const execution=await run([response(bad),response(good)],false,2,undefined,undefined,{...context,body,chunkBody:body,compact_contract:true,batch_capture:true,single_pass:true,repair_single_pass:true,quickEntitiesOnly:true});
+  expect((await execution.result).ingest_verified).toBe(true);
+  expect(await engine.getPage('concepts/lisi')).toBeNull();
+  const page=await engine.getPage('people/lisi');
+  for(const row of rows)expect(page?.compiled_truth).toContain(row.facts[0]+' [Source: notes/meeting]');
+  expect((await execution.resume()).ingest_verified).toBe(true);
+  expect(execution.calls).toHaveLength(2);
+});

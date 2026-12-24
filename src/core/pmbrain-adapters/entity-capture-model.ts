@@ -36,14 +36,30 @@ type Batch = {entities:Proposal[];relations:Record<string,string>[]};
 
 function invalid(reason:string) { return {error:reason}; }
 
-function extract(value:unknown, source:string) {
+function extract(value:unknown, context:EntityIngestContext) {
+  const source=context.slug;
   const legacy = value as Batch | null;
   if (!Array.isArray(legacy?.entities) || !Array.isArray(legacy.relations)) return invalid('缺少 entities 或 relations 数组');
   if (legacy.entities.length && legacy.entities.every(item=>typeof item?.content==='string')) return {input:legacy};
   const parsed=extraction.safeParse(value);
   if(!parsed.success) return invalid('字段不符合实体格式：'+parsed.error.issues[0]?.path.join('.'));
   const entities:Proposal[]=[];
+  const grouped=new Map<string,z.infer<typeof entity>>();
   for(const item of parsed.data.entities) {
+    const key=item.slug.includes(':')?item.slug:context.sourceId+':'+item.slug;
+    if(context.quickEntitiesOnly && key.slice(key.indexOf(':')+1).startsWith('concepts/'))
+      return invalid('concepts/ 不属于实体目录，请根据原文核实类型和标识后重新提交');
+    const prior=grouped.get(key);
+    if(!prior) {
+      grouped.set(key,item);
+      continue;
+    }
+    if(prior.type!==item.type || prior.title!==item.title)
+      return invalid('同一标识对应不同名称或类型，请核实各自身份，一项实体只提交一次');
+    prior.facts=[...new Set([...prior.facts,...item.facts])];
+    prior.aliases=[...new Set([...(prior.aliases??[]),...(item.aliases??[])])];
+  }
+  for(const item of grouped.values()) {
     if(item.facts.some(fact=>/\[Source\s*:/i.test(fact))) return invalid('facts 只填写事实，出处由程序添加');
     const body=item.facts.map(fact=>`${fact} [Source: ${source}]`).join('\n\n');
     const content=matter.stringify(body,{title:item.title,type:item.type,...(item.aliases?.length?{aliases:item.aliases}:{})});
@@ -124,12 +140,16 @@ export function entityCaptureRequest(context:EntityIngestContext, messages:ChatM
   if(retryIdentity) throw new Error('ingest pending identity receipt missing');
   const seed=messages[0]!.content;
   const original=typeof seed==='string'?seed:seed.filter(b=>b.type==='text').map(b=>b.text).join('\n');
-  const correction = messages.length === 1 ? '' : feedback?.type === 'text' && feedback.text.startsWith('上次输出未保存。')
+  const conflict = result?.type==='tool-result' && result.isError
+    && (typeof result.output==='string' ? result.output : JSON.stringify(result.output) ?? '').includes('ingest no_entities conflicts');
+  const correction = conflict
+    ? '\ningest no_entities conflicts。上次同时给出实体和无实体标记。重新核对原文，存在有依据的实体时将 no_entities 设为 false，否则清空实体与关系。'
+    : messages.length === 1 ? '' : feedback?.type === 'text' && feedback.text.startsWith('上次输出未保存。')
     ? '\n'+feedback.text : '\n重新核对原文，只提交有明确证据的实体和关系。';
   return {
     name:'entity_capture',schema:extractSchema,
-    prompt:'只输出完整 JSON 对象。entities 每项只写 slug、title、type 和非空 facts 字符串数组，可选 aliases。不要写页面格式、出处或工具调用。relations 为关系数组，无关系时填 []。无实体时两个数组均为空且 no_entities 为 true。不要读取页面，不要按名称相近自动合并。',
+    prompt:'只输出完整 JSON 对象。entities 每项只写 slug、title、type 和非空 facts 字符串数组，可选 aliases。同一实体只提交一次，全部事实放入同一 facts 数组。人物使用 people/，公司和组织使用 companies/，项目使用 projects/。不要写页面格式、出处或工具调用。relations 为关系数组，无关系时填 []。无实体时两个数组均为空且 no_entities 为 true。不要读取页面，不要按名称相近自动合并。',
     messages:[{role:'user',content:original+correction}],
-    decode:value=>extract(value,context.slug),
+    decode:value=>extract(value,context),
   };
 }

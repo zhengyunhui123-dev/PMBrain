@@ -61,8 +61,8 @@ import { mixRoundWork, type DeepRoundWork } from '../pmbrain-adapters/deep-round
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
 import { parseLlmJson } from '../llm-json.ts';
 import {defaultMaxOutputTokens,isThinkingModel} from '../ai/model-compatibility.ts';
-import {sourcePassages} from '../pmbrain-adapters/source-passages.ts';
-import {modelTurnRequestPolicy} from '../ai/chat-request-runtime.ts';
+import {sourcePassages,sourcePassageRanges} from '../pmbrain-adapters/source-passages.ts';
+import {ChatRequestTimeout,modelTurnRequestPolicy} from '../ai/chat-request-runtime.ts';
 import { resolveCycleDate } from './cycle-date.ts';
 import {
   recordTranscriptFailureCount,
@@ -159,6 +159,7 @@ interface ExtractedAtom {
   atom_type: typeof ATOM_TYPES[number];
   body: string;
   source_quote?: string;
+  verifiedOffset?: [number, number];
   lesson?: string;
   /**
    * 1-3 kebab-case topic labels for concept clustering. Consumed by
@@ -188,16 +189,21 @@ export function verifiedAtomRows(raw:string,promptContent:string,required:boolea
   const payload = parseLlmJson<{atoms?:unknown}|unknown[]>(raw);
   const rows = Array.isArray(payload) ? payload : payload?.atoms;
   if(!Array.isArray(rows))throw new Error('atoms_parse_failed: invalid JSON');
+  const ranges = passages ? sourcePassageRanges(promptContent) : undefined;
+  const offsets = new Map<object,[number,number]>();
   for (const row of rows) {
     if (!row || typeof row !== 'object' || !('quote_id' in row)) continue;
     const id = row.quote_id;
     if (!passages || typeof id !== 'number' || !Number.isInteger(id) || !passages[id]
       || ('source_quote' in row && row.source_quote !== passages[id])) throw new Error('atom_evidence_unverified: invalid quote_id');
-    Object.assign(row,{source_quote:passages[id]});
+    const range = ranges?.[id];
+    if (!range || range.text !== passages[id]) throw new Error('atom_evidence_unverified: invalid quote_id');
+    offsets.set(row,[range.start,range.end]);
+    Object.assign(row,{source_quote:range.text});
   }
-  const atoms = parseAtomRows(rows).slice(0,3);
+  const atoms = parseAtomRows(rows,offsets).slice(0,3);
   if(atoms.length===0&&rows.length>0)throw new Error('atoms_schema_failed: no valid atoms in model output');
-  if(required&&atoms.some(atom=>!locateQuote(promptContent,atom.source_quote??'')))throw new Error('atom_evidence_unverified: source quote is missing or cannot be located unambiguously');
+  if(required&&atoms.some(atom=>!atom.verifiedOffset&&!locateQuote(promptContent,atom.source_quote??'')))throw new Error('atom_evidence_unverified: source quote is missing or cannot be located unambiguously');
   return atoms;
 }
 
@@ -487,7 +493,7 @@ export async function runPhaseExtractAtoms(
   const resolvedModel = await resolveDreamModel(engine, { phase: 'extract_atoms' });
   const modelDetails = dreamModelDetails(resolvedModel, 'single_chat');
   const inputCap = await resolveExtractAtomsInputCap(engine);
-  const retrySignature=opts.reuseDuplicateSources?createHash('sha256').update(JSON.stringify([resolvedModel.model,inputCap,!!opts.requireSourceQuotes,'atom-extraction-v1'])).digest('hex'):'';
+  const retrySignature=opts.reuseDuplicateSources?createHash('sha256').update(JSON.stringify([resolvedModel.model,inputCap,!!opts.requireSourceQuotes,'atom-extraction-v2'])).digest('hex'):'';
   const sourceScope={...opts,retrySignature};
 
   // 1a. Get transcripts (test seam OR production discovery).
@@ -597,10 +603,13 @@ export async function runPhaseExtractAtoms(
   if (work.length === 0 && transcripts.length === 0 && pages.length === 0) {
     const held=opts.reuseDuplicateSources?await countExtractAtomsBacklog(engine,sourceId,{...sourceScope,heldOnly:true}):0;
     if(held===null)throw new Error('atom_backlog_unknown: unable to verify held inputs');
-    if(held>0)return {
+    const remaining = opts.roundWork && opts._pages === undefined
+      ? await countExtractAtomsBacklog(engine,sourceId,sourceScope) : held;
+    if(remaining===null)throw new Error('atom_backlog_unknown: unable to verify remaining inputs');
+    if(remaining>0)return {
       phase:'extract_atoms',status:'warn',duration_ms:0,
-      summary:`extract_atoms: ${held} source(s) held after repeated deterministic failures`,
-      details:{...modelDetails,reason:'repeated_failures',source_id:sourceId,atoms_extracted:0,transcripts_processed:0,transcripts_total:0,pages_processed:0,pages_total:0,pages_remaining:held,pages_held:held,duplicates_skipped:0,failures:[],estimated_spend_usd:0,dry_run:opts.dryRun??false},
+      summary:`extract_atoms: ${remaining} source(s) pending, ${held} held after repeated deterministic failures`,
+      details:{...modelDetails,...(held?{reason:'repeated_failures'}:{}),...(opts.roundWork&&{round_remaining:remaining,round_fresh_processed:0,round_older_processed:0}),source_id:sourceId,atoms_extracted:0,transcripts_processed:0,transcripts_total:0,pages_processed:0,pages_total:0,pages_remaining:remaining,pages_held:held,duplicates_skipped:0,failures:[],estimated_spend_usd:0,dry_run:opts.dryRun??false},
     };
     return {
       phase: 'extract_atoms',
@@ -617,6 +626,7 @@ export async function runPhaseExtractAtoms(
         transcripts_skipped_budget: 0,
         pages_processed: 0,
         pages_total: 0,
+        ...(opts.roundWork && {pages_remaining:0,round_remaining:0,round_fresh_processed:0,round_older_processed:0}),
         duplicates_skipped: 0,
         failures: [],
         estimated_spend_usd: 0,
@@ -634,7 +644,13 @@ export async function runPhaseExtractAtoms(
   const freshSlugs = new Set(opts.roundWork?.prioritySlugs);
   let freshProcessed = 0;
   let roundTimeReached = false;
-  const pageCompleted = (slug: string) => { pagesProcessed++; if (freshSlugs.has(slug)) freshProcessed++; };
+  let timeoutRetry: WorkItem | undefined;
+  let timeoutFailure: {source:string;error:string} | undefined;
+  const pageCompleted = (slug: string) => {
+    pagesProcessed++;
+    if (freshSlugs.has(slug)) freshProcessed++;
+    if (timeoutRetry?.kind==='page' && timeoutRetry.slug===slug) timeoutFailure=undefined;
+  };
   let transcriptsSkipped = 0;
   let pagesSkipped = 0;
   const failures: Array<{ source: string; error: string }> = [];
@@ -795,10 +811,12 @@ export async function runPhaseExtractAtoms(
           );
           const twin = twins.find(row => atomTitleKey(row.title) === atomTitleKey(atom.title));
           const merged = twin && twin.slug !== slug ? twin : null;
-          const loc = locateQuote(promptContent, atom.source_quote ?? '');
+          const loc = atom.verifiedOffset
+            ? {start:atom.verifiedOffset[0],end:atom.verifiedOffset[1]}
+            : locateQuote(promptContent, atom.source_quote ?? '');
           const quoteFields = atom.source_quote
             ? loc
-              ? { source_quote: promptContent.slice(loc.start, loc.end), source_quote_offset: [loc.start, loc.end], source_quote_verified: true }
+              ? { source_quote: promptContent.slice(loc.start, loc.end), source_quote_offset: [windowPlan.readStart+loc.start, windowPlan.readStart+loc.end], source_quote_verified: true }
               : { quote_unverified: 'model paraphrased; not present in source' }
             : {};
           const originFrontmatter =
@@ -872,6 +890,15 @@ export async function runPhaseExtractAtoms(
         else pagesSkipped++;
         continue;
       }
+      if (!timeoutRetry && opts.roundWork && item.kind === 'page' && err instanceof ChatRequestTimeout
+        && err.stage === 'total' && budgetTracker.totalSpent < budgetCap
+        && (opts.roundWork.deadlineAtMs ?? Infinity) - Date.now() >= 300_000) {
+        timeoutRetry = item;
+        timeoutFailure = {source:originLabel,error:err.message};
+        work.push(item);
+        continue;
+      }
+      if (item === timeoutRetry) timeoutFailure=undefined;
       failures.push({
         source: originLabel,
         error: err instanceof Error ? err.message : String(err),
@@ -899,6 +926,7 @@ export async function runPhaseExtractAtoms(
   }
   });
   estimatedSpendUsd = budgetTracker.totalSpent;
+  if (timeoutFailure) failures.push(timeoutFailure);
   const backlogScope=Array.isArray(opts.affectedSlugs)?{...sourceScope,affectedSlugs:opts.affectedSlugs}:sourceScope;
   const remainingPages=opts._pages===undefined?await countExtractAtomsBacklog(engine,sourceId,backlogScope):pagesSkipped+failures.length;
   if(remainingPages===null)throw new Error('atom_backlog_unknown: unable to verify remaining inputs');
@@ -993,7 +1021,7 @@ export function parseAtomsResponse(raw: string): ExtractedAtom[] {
   return parseAtomRows(parsed ?? []);
 }
 
-function parseAtomRows(parsed:unknown[]):ExtractedAtom[] {
+function parseAtomRows(parsed:unknown[],offsets?:Map<object,[number,number]>):ExtractedAtom[] {
   const atoms: ExtractedAtom[] = [];
   for (const item of parsed) {
     if (typeof item !== 'object' || item === null) continue;
@@ -1007,6 +1035,7 @@ function parseAtomRows(parsed:unknown[]):ExtractedAtom[] {
       title,
       atom_type: atomType as typeof ATOM_TYPES[number],
       body,
+      ...(offsets?.has(obj) ? {verifiedOffset:offsets.get(obj)} : {}),
       source_quote: typeof obj.source_quote === 'string' ? obj.source_quote.slice(0, 500) : undefined,
       lesson: typeof obj.lesson === 'string' ? obj.lesson : undefined,
       concepts: (() => {

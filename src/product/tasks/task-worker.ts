@@ -215,7 +215,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         if(oversized)return remember({...base,hash:`oversize:${snapshot.size}:${snapshot.mtimeMs}`},false);
         const stored=syncPlan!.stored(sourceRoot,relativePath);
         const statDecision=classifyQuickScanStat(stored,snapshot.size,snapshot.mtimeMs,fingerprint,compatible,snapshot.ctimeMs);
-        if(statDecision==='unchanged')return remember({...base,hash:stored!.hash},true);
+        if(statDecision==='unchanged' && !options.refreshOcrReceipt)return remember({...base,hash:stored!.hash},true);
         if(statDecision==='same-bytes')return remember({...base,hash:stored!.hash},false);
         const hash=await streamFileHash(path,session.signal).catch(error=>{
           if(isMissingSyncPath(error))return null;
@@ -223,7 +223,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         });
         if(hash===null||!matchesSyncFileStat(base,await readSyncPath(path)))return nextRound();
         const hashed=classifyQuickScanHash(stored,hash,fingerprint,compatible,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
-        if(hashed.unchanged&&!stored?.repairRequired){
+        if(hashed.unchanged&&!stored?.repairRequired&&!options.refreshOcrReceipt){
           if(hashed.refresh)syncPlan!.noteRefresh(sourceRoot,relativePath,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
           return remember({...base,hash},true);
         }
@@ -669,7 +669,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
               }
             }
             const relations = stage.id === 'relations'
-              ? await planDeepRelations(engine, source.id, prioritySlugs) : undefined;
+              ? await planDeepRelations(engine, source.id, prioritySlugs, 'all') : undefined;
             if (stage.id === 'entities') {
               const requested = await rpc('task.captureRequest', [source.id]) as string[] | undefined;
               if (requested) checkpoint.captureRequests = { ...checkpoint.captureRequests, [source.id]: requested };

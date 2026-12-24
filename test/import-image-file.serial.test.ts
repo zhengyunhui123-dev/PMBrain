@@ -158,3 +158,17 @@ describe('importImageFile happy path (noEmbed)', () => {
     expect(result.error).toMatch(/Image too large/);
   });
 });
+
+test('同图识别未成功时保留已确认的文字、时间线、路径和分块',async()=>{
+  const target=join(tmpDir,'retry.png');
+  copyFileSync('test/fixtures/images/tiny.avif',target);
+  const slug='images/retry.png';
+  await importImageFile(engine,target,slug,{noEmbed:true,forceOcr:false});
+  const page=(await engine.getPage(slug))!;
+  await engine.putPage(slug,{type:'image',title:'人工核验',compiled_truth:'已确认图片内容',timeline:'原有时间线',frontmatter:{...page.frontmatter,custom:true},content_hash:page.content_hash});
+  await engine.upsertChunks(slug,[{chunk_index:0,chunk_text:'已确认图片内容',chunk_source:'compiled_truth'}]);
+  await importImageFile(engine,target,slug,{noEmbed:true,forceOcr:false,forceOcrRefresh:true});
+  expect(await engine.getPage(slug)).toMatchObject({compiled_truth:'已确认图片内容',timeline:'原有时间线',title:'人工核验',frontmatter:{custom:true}});
+  expect(await engine.executeRaw('SELECT source_path FROM pages WHERE slug=$1',[slug])).toEqual([{source_path:slug}]);
+  expect((await engine.getChunks(slug))[0]?.chunk_text).toBe('已确认图片内容');
+},60000);

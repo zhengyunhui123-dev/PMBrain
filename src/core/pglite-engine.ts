@@ -3570,7 +3570,7 @@ export class PGLiteEngine implements BrainEngine {
   async findOrphanPages(opts?: {
     sourceId?: string;
     sourceIds?: string[];
-  }): Promise<Array<{ slug: string; title: string; domain: string | null }>> {
+  }): Promise<Array<{ slug: string; title: string; domain: string | null; has_outgoing: boolean }>> {
     // Soft-delete filter on BOTH sides:
     //   - candidate: p.deleted_at IS NULL — soft-deleted pages aren't orphan candidates
     //   - link source: src.deleted_at IS NULL — links FROM soft-deleted pages don't count as inbound
@@ -3586,24 +3586,24 @@ export class PGLiteEngine implements BrainEngine {
       sourceFilter = `AND p.source_id = $${params.length}`;
     }
     const { rows } = await this.db.query(
-      `SELECT
-         p.slug,
-         COALESCE(p.title, p.slug) AS title,
-         p.frontmatter->>'domain' AS domain
-       FROM pages p
-       WHERE p.deleted_at IS NULL
-         ${sourceFilter}
-         AND NOT EXISTS (
-           SELECT 1
-           FROM links l
-           JOIN pages src ON src.id = l.from_page_id
-           WHERE l.to_page_id = p.id
-             AND src.deleted_at IS NULL
-         )
-       ORDER BY p.slug`,
+      `WITH inactive AS MATERIALIZED (
+        SELECT id FROM pages WHERE deleted_at IS NOT NULL
+          OR source_id NOT IN (SELECT id FROM sources WHERE NOT archived)
+      ), edges AS MATERIALIZED (
+        SELECT from_page_id, to_page_id FROM links
+        WHERE from_page_id<>to_page_id
+          AND from_page_id NOT IN (SELECT id FROM inactive)
+          AND to_page_id NOT IN (SELECT id FROM inactive)
+      )
+      SELECT p.slug, COALESCE(p.title,p.slug) AS title, p.frontmatter->>'domain' AS domain,
+             p.id IN (SELECT from_page_id FROM edges) AS has_outgoing
+      FROM pages p
+      WHERE p.deleted_at IS NULL ${sourceFilter}
+        AND p.id NOT IN (SELECT to_page_id FROM edges)
+      ORDER BY p.slug`,
       params,
     );
-    return rows as Array<{ slug: string; title: string; domain: string | null }>;
+    return rows as Array<{ slug: string; title: string; domain: string | null; has_outgoing: boolean }>;
   }
 
   // Tags

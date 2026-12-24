@@ -268,6 +268,8 @@ export async function selectEntityCaptureCandidates(
        FROM pages JOIN (SELECT id AS source_key, incarnation::text AS source_incarnation FROM sources WHERE NOT archived) active_sources ON source_key=pages.source_id
       WHERE deleted_at IS NULL
         AND COALESCE(pages.chunker_version,0)>=0
+        AND COALESCE(frontmatter->>'private','false')<>'true'
+        AND COALESCE(frontmatter->>'visibility','world')<>'private'
         AND ($1::text IS NULL OR source_id = $1)
         AND ($3::text[] IS NULL OR slug=ANY($3::text[]))
         AND ($4::int IS NULL OR pages.id>$4)
@@ -309,6 +311,9 @@ export async function loadCaptureEntityIndex(
        FROM pages
       WHERE deleted_at IS NULL
         AND type = ANY($1::text[])
+        AND COALESCE(frontmatter->>'private','false')<>'true'
+        AND COALESCE(frontmatter->>'visibility','world')<>'private'
+        AND source_id IN (SELECT id FROM sources WHERE NOT archived)
         AND ($2::text IS NULL OR source_id = $2 OR source_id = 'default')
       ORDER BY source_id, slug`,
     [[...CAPTURE_ENTITY_TYPES], sourceId ?? null],
@@ -350,25 +355,30 @@ async function persistCaptureAliases(engine: BrainEngine, planned: Array<{ entit
   }
 }
 
-async function storedEntityNeighbors(engine: BrainEngine, pageId: number, sourceId: string, types: string[]): Promise<Array<{ slug: string; source_id: string }>> {
+export async function storedEntityNeighbors(engine: BrainEngine, pageId: number, sourceId: string, types: string[]): Promise<Array<{ slug: string; source_id: string }>> {
   try {
     return await engine.executeRaw<{ slug: string; source_id: string }>(
-      `WITH probe AS (
-         SELECT embedding FROM content_chunks WHERE page_id = $1 AND embedding IS NOT NULL LIMIT 1
+      `WITH ranked AS (
+         SELECT c.embedding,c.model,row_number() OVER (ORDER BY c.chunk_index) AS pos,count(*) OVER () AS n
+         FROM content_chunks c JOIN pages original ON original.id=c.page_id
+         WHERE c.page_id=$1 AND original.source_id=$4 AND original.deleted_at IS NULL AND c.embedding IS NOT NULL
+           AND COALESCE(original.frontmatter->>'private','false')<>'true'
+           AND COALESCE(original.frontmatter->>'visibility','world')<>'private'
+       ), probe AS MATERIALIZED (
+         SELECT embedding,model FROM ranked WHERE pos IN (1,(n+1)/2,n)
        )
-       SELECT p.slug, p.source_id
-         FROM content_chunks ent
-         JOIN pages p ON p.id = ent.page_id
-         JOIN probe ON true
-        WHERE p.deleted_at IS NULL
-          AND ent.page_id <> $1
-          AND ent.embedding IS NOT NULL
-          AND p.type = ANY($2::text[])
-          AND p.source_id = ANY($3::text[])
-          AND (ent.embedding <=> probe.embedding) <= 0.45
-        ORDER BY ent.embedding <=> probe.embedding
+       SELECT p.slug,p.source_id
+       FROM pages p JOIN sources s ON s.id=p.source_id AND NOT s.archived
+       JOIN content_chunks ent ON ent.page_id=p.id AND ent.embedding IS NOT NULL
+       JOIN probe ON probe.model IS NOT DISTINCT FROM ent.model
+       WHERE p.deleted_at IS NULL AND p.id<>$1 AND p.type=ANY($2::text[]) AND p.source_id=ANY($3::text[])
+         AND COALESCE(p.frontmatter->>'private','false')<>'true'
+         AND COALESCE(p.frontmatter->>'visibility','world')<>'private'
+       GROUP BY p.source_id,p.slug
+       HAVING min(ent.embedding <=> probe.embedding)<=0.45
+       ORDER BY min(ent.embedding <=> probe.embedding),p.source_id,p.slug
         LIMIT 8`,
-      [pageId, types, [sourceId, 'default']],
+      [pageId, types, [sourceId, 'default'],sourceId],
     );
   } catch {
     return [];
@@ -832,6 +842,7 @@ export async function runPhaseCaptureEntities(
   let failureStop = false;
   let fatalFailure=false;
   let windowDeferred=false,windowStartedAt=0,windowAdmissions=0;
+  let submittedIncomplete=0;
   const pageFailures:Array<{slug:string;sourceId:string;reason:string;stage:string;kind:CaptureStopReason;input_tokens:number;output_tokens:number;input_limit:number;output_limit:number;model_output_limit:number|null;turn_timeout_ms:number;job_timeout_ms:number}>=[];
   let failureReason: CaptureStopReason = 'failure';
   let budgetStop: 'cost' | null = null;
@@ -935,6 +946,7 @@ export async function runPhaseCaptureEntities(
       if (opts.roundWork && windowReached()) { windowDeferred = true; break; }
       if(stopState()){budgetStop='cost';break;}
       const beforeIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
+      let indexRead: Promise<CaptureEntityBrief[]> | undefined;
       const batchEnd = Math.min(candidates.length, cursor + batchSize);
       const references=candidates.slice(cursor,batchEnd);
       const batch:PendingPage[]=[];
@@ -960,7 +972,9 @@ export async function runPhaseCaptureEntities(
         let submittedForPage = 0;
         let completedForPage = 0;
         let pageStopped = false;
-        const entityIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
+        const index = indexRead ??= loadCaptureEntityIndex(engine, opts.sourceId);
+        const entityIndex = await index;
+        if (indexRead === index) indexRead = undefined;
         const neighborKeys = new Set((item.page.pageId == null ? [] : await storedEntityNeighbors(
           engine,
           item.page.pageId,
@@ -1164,7 +1178,8 @@ export async function runPhaseCaptureEntities(
           });
         },{signal:opts.signal,shouldStop:()=>pageStopped||!!budgetStop||fatalFailure||windowDeferred,sizeOf:planned=>planned.length*3,getConcurrency});
         if (submittedForPage > 0) pagesSubmitted += 1;
-        if (!budgetStop && completedForPage === item.chunks.length) {
+        if (submittedForPage > 0 && completedForPage !== item.chunks.length) submittedIncomplete++;
+        if (completedForPage === item.chunks.length) {
           pagesProcessed++;
           if (prioritySlugs.has(item.page.slug)) freshProcessed++;
           manifestPages.get(manifestId(item.page))!.complete=true;
@@ -1227,6 +1242,8 @@ export async function runPhaseCaptureEntities(
     if(relationError)pagesProcessed=0;
     const failedPages = failedPageSlugs.size;
     const pagesRemaining = candidates.length-candidatesPlanned+pendingPageCount-pagesProcessed;
+    const failedOrPartial = relationError ? pagesSubmitted : submittedIncomplete;
+    const roundExpired = !!opts.roundWork && Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity);
     const entitiesCreated = createdEntityRefs.size;
     const [toolLinks]=executedChildIds.length ? await engine.executeRaw<{n:number}>(`SELECT COALESCE(sum((o->>'ingest_links_created')::int),0)::int n FROM
       (SELECT CASE WHEN jsonb_typeof(output)='string' THEN (output #>> '{}')::jsonb ELSE output END o FROM subagent_tool_executions WHERE job_id=ANY($1::int[]) AND status='complete'
@@ -1307,7 +1324,11 @@ export async function runPhaseCaptureEntities(
       cost_cap_cny: costCapCny,
       budget_stop: budgetStop,
       stop_reason: stopReason,
-      window_deferred:stopReason==='window',
+      window_deferred:stopReason==='window' && !roundExpired,
+      ...(opts.roundWork && {
+        pages_submitted_incomplete:failedOrPartial,
+        pages_not_submitted:Math.max(0,pagesRemaining-failedOrPartial),
+      }),
       report_line: reportLine,
       ollama,
       entities_written: entitiesCreated,

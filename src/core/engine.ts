@@ -1298,7 +1298,7 @@ export interface BrainEngine {
   findOrphanPages(opts?: {
     sourceId?: string;
     sourceIds?: string[];
-  }): Promise<Array<{ slug: string; title: string; domain: string | null }>>;
+  }): Promise<Array<{ slug: string; title: string; domain: string | null; has_outgoing?: boolean }>>;
 
   // Tags
   /**

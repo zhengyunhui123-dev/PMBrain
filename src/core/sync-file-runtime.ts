@@ -16,6 +16,7 @@ export type SyncFileOptions = {
   includeOffice?: boolean;
   includeImages?: boolean;
   imageSourcePath?: string;
+  refreshOcrReceipt?: boolean;
   documentOcr?: boolean;
   desktopDeepSync?: boolean;
   deferDocumentOcr?:boolean;

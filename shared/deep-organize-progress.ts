@@ -190,13 +190,39 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   }
   if (id === 'concepts' && !explained) result = skipped ? (relevant.map(phase => phase.summary).find(Boolean) || spec.detail) : spec.detail;
   if (tracked && ['relations', 'knowledge', 'concepts'].includes(id)) result = `新建 ${newKnowledge} 个知识成果，维护 ${maintainedKnowledge} 个${extractLinks ? `，新增 ${extractLinks} 条关联` : ''}`;
-  if (id === 'review' && !explained) result = `孤立页面 ${count(relevant, 'total_orphans')}`;
+  const scans = relevant.filter(p=>p.phase==='orphans' && typeof p.details?.total_orphans==='number');
+  const classified = scans.length>0 && scans.every(p=>typeof p.details?.isolated_pages==='number');
+  if (id === 'review' && scans.length) {
+    result = '无入链 '+count(scans,'total_orphans')+' 页'+(classified?'，其中无连接 '+count(scans,'isolated_pages')+' 页':'');
+  }
   const roundWork = relevant.some(phase => typeof phase.details?.round_fresh_processed === 'number');
   const roundTimeReached = relevant.some(phase => phase.details?.round_time_reached === true);
   const synthesisWork = relevant.some(phase => typeof phase.details?.round_synthesis_fresh === 'number');
   const unit = id === 'concepts' ? '个概念' : '份资料';
+  const relationDetails = id === 'relations' ? [...new Set(relevant.map(dreamPhaseDetail).filter((v): v is string => !!v))] : [];
+  const missing = count(relevant, 'relationSkippedMissingTarget');
+  const unresolved = count(relevant, 'relationUnresolvedReferences');
+  if (id === 'relations' && (missing || unresolved)) relationDetails.push('缺少目标页的引用 '+missing+' 条，未解析引用 '+unresolved+' 条');
+  const conceptPhases = relevant.filter(phase => phase.phase === 'synthesize_concepts');
+  const unresolvedConcepts = conceptPhases.reduce((n,phase)=>n+(Array.isArray(phase.details?.unresolved_links)?phase.details.unresolved_links.length:0),0);
+  const unexamined = count(conceptPhases, 'concepts_unexamined');
+  const deferred = count(conceptPhases, 'concepts_budget_deferred');
+  const conceptFailures = conceptPhases.reduce((n,phase)=>n+(Array.isArray(phase.details?.failures)?phase.details.failures.length:0),0);
   const roundDetail = [
+    ...(count(relevant,'origin_checks_pending') ? ['来源待复核 '+count(relevant,'origin_checks_pending')+' 页'] : []),
+    ...(scans.some(p=>typeof p.details?.history_notes==='number') ? [
+      '无连接笔记 '+count(scans,'history_notes')+' 页，其中提及待检查 '+count(scans,'note_mentions_due')+' 页。无连接图片 '+count(scans,'history_images')+' 张，其中识图未完成 '+count(scans,'image_ocr_pending')+' 张'+(count(scans,'image_ocr_disabled')?'，有知识库未开启图片识别':'')
+    ] : []),
+    ...(classified ? ['检查范围内 '+count(scans,'total_linkable')+' 页，只有出链 '+count(scans,'outgoing_only')+' 页。常规统计范围外另有 '+count(scans,'excluded_isolated')+' 页无连接'] : []),
+    ...(unresolvedConcepts ? [unresolvedConcepts+' 个概念页有未解析链接'] : []),
+    ...(unexamined ? ['尚未检查 '+unexamined+' 个概念'] : []),
+    ...(deferred ? ['预算暂缓 '+deferred+' 个概念'] : []),
+    ...(conceptFailures ? ['综合失败或待核对 '+conceptFailures+' 个概念'] : []),
     ...(roundWork ? [`本轮新增或变更处理 ${count(relevant, 'round_fresh_processed')} ${unit}，历史积压处理 ${count(relevant, 'round_older_processed')} ${unit}，待处理候选 ${count(relevant, 'round_remaining')}`] : []),
+    ...(id === 'entities' && relevant.some(phase => typeof phase.details?.pages_not_submitted === 'number') && count(relevant,'pages_remaining') > 0
+      ? [`尚未提交 ${count(relevant,'pages_not_submitted')} 份，已提交未完成 ${count(relevant,'pages_submitted_incomplete')} 份`] : []),
+    ...(id === 'entities' && relevant.some(phase => phase.details?.budget_stop === 'cost')
+      ? ['已达到费用或预留额度，剩余资料留待继续'] : []),
     ...(id === 'entities' && count(relevant, 'chunks_failed') > 0
       ? [`${count(relevant, 'pages_failed')} 份资料有未通过的分块，共 ${count(relevant, 'chunks_failed')} 个分块失败`] : []),
     ...(synthesisWork || count(relevant, 'round_synthesis_remaining') ? [`综合本轮对话 ${count(relevant, 'round_synthesis_fresh')} 份，历史对话 ${count(relevant, 'round_synthesis_older')} 份，待综合 ${count(relevant, 'round_synthesis_remaining')} 份`] : []),
@@ -206,7 +232,7 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   return {
     id, status, durationMs, result,
     ...(syncFailureExamples.length ? {syncFailureExamples} : {}),
-    detail: [...(checkDetail.length ? checkDetail : [detail]), ...syncFailureExamples, ...roundDetail].join('。'),
+    detail: [...(checkDetail.length ? checkDetail : relationDetails.length ? [spec.detail, ...relationDetails] : [detail]), ...syncFailureExamples, ...roundDetail].join('。'),
     ...(id === 'sync' ? { imported: added + modified, added, modified, failed: failedFiles } : {}),
     ...(id === 'knowledge' ? { knowledge } : {}),
     ...(tracked ? { newKnowledge, maintainedKnowledge,

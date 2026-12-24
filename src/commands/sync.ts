@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, createReadStream } from 'fs';
+import { lstatSync, existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, createReadStream } from 'fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
@@ -395,7 +395,7 @@ function git(repoPath: string, args: string[], configs: string[] = []): string {
   }).trimEnd();
 }
 
-async function findStaleOcrPaths(
+export async function findStaleOcrPaths(
   engine: BrainEngine,
   repoPath: string,
   sourceId: string | undefined,
@@ -409,16 +409,29 @@ async function findStaleOcrPaths(
     ...workingTreeManifest.renamed.flatMap(item => [item.from, item.to]),
   ].map(path => path.replace(/\\/g, '/')));
   const tracked = new Set(git(repoPath, ['ls-files', '-z']).split('\0').filter(Boolean));
-  const pages = await engine.listPages({ limit: 100_000, ...(sourceId ? { sourceId } : {}) });
+  const paths = new Map<string,string|null>();
+  for (const path of tracked) {
+    if (!isImageFilePath(path)) continue;
+    const key = path.toLowerCase();
+    paths.set(key, paths.has(key) ? null : path);
+  }
+  const pages = await engine.executeRaw<{slug:string;type:string;source_path:string|null;receipt:OcrReceipt|null;content_hash:string}>(`
+    SELECT p.slug,p.type,p.source_path,p.frontmatter->'ocr_receipt' AS receipt,p.content_hash
+    FROM pages p JOIN sources s ON s.id=p.source_id
+    WHERE p.source_id=$1 AND NOT s.archived AND p.deleted_at IS NULL
+      AND (p.type='image' OR p.source_path IS NOT NULL)
+      AND COALESCE(p.frontmatter->>'private','false')<>'true'
+      AND COALESCE(p.frontmatter->>'visibility','world')<>'private'`,[sourceId ?? 'default']);
   const stale: string[] = [];
   for (const page of pages) {
-    const sourcePath = page.source_path?.replace(/\\/g, '/');
+    const sourcePath = page.source_path?.replace(/\\/g, '/') || (page.type==='image' ? paths.get(page.slug) : null);
     if (!sourcePath || dirty.has(sourcePath) || !tracked.has(sourcePath)) continue;
     if (!isOfficeFilePath(sourcePath) && !isImageFilePath(sourcePath)) continue;
     const absolute = join(repoPath, sourcePath);
-    if (!existsSync(absolute) || !statSync(absolute).isFile()) continue;
-    const receipt = page.frontmatter?.ocr_receipt as OcrReceipt | undefined;
-    if (shouldRefreshOcrReceipt(receipt, hashOcrSource(readFileSync(absolute)), model)) stale.push(sourcePath);
+    if (!existsSync(absolute) || !lstatSync(absolute).isFile()) continue;
+    const hash = hashOcrSource(readFileSync(absolute));
+    if (!page.source_path && page.content_hash!==hash) continue;
+    if (shouldRefreshOcrReceipt(page.receipt, hash, model)) stale.push(sourcePath);
   }
   return stale;
 }
@@ -1504,6 +1517,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
   const diffOutput = git(repoPath, ['diff', '--name-status', '-M', `${lastCommit}..${headCommit}`]);
   const manifest = buildSyncManifest(diffOutput);
   manifest.added = unique([...manifest.added, ...missingTrackedOfficeFiles]);
+  const ocrRefresh = new Set(staleOcrPaths);
   manifest.modified = unique([...manifest.modified, ...staleOcrPaths]);
   if (workingTreeEnabled) {
     manifest.added = unique([...manifest.added, ...workingTreeManifest.added]);
@@ -2001,7 +2015,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // duplicate rows that crashed bare-slug subqueries with Postgres 21000.
         const forceRechunk = movedFromExcluded.has(path);
         const runImport = () => opts.fileRuntime
-          ? opts.fileRuntime.importFile(filePath, path, { noEmbed, forceRechunk, sourceId: opts.sourceId, includeOffice: opts.includeOffice, includeImages: opts.includeImages, documentOcr: opts.documentOcr, activePack: syncActivePack })
+          ? opts.fileRuntime.importFile(filePath, path, { noEmbed, forceRechunk, refreshOcrReceipt:ocrRefresh.has(path), sourceId: opts.sourceId, includeOffice: opts.includeOffice, includeImages: opts.includeImages, documentOcr: opts.documentOcr, activePack: syncActivePack })
           : opts.includeOffice && isOfficeFilePath(path)
           ? importOfficeFile(eng, filePath, path, { noEmbed, forceRechunk, sourceId: opts.sourceId, documentOcr: opts.documentOcr, activePack: syncActivePack })
           : opts.includeImages && isImageFilePath(path)
