@@ -87,7 +87,7 @@ async function scanKeywords(read:Read,queries:string[],opts:SearchOpts,cjk:boole
     const raw=`$${params.push(query)}::text`;
     if(!cjk)return `(${index},websearch_to_tsquery('english',${raw}))`;
     const terms=expandCjkSearchTerms(query).filter(Boolean);
-    const literal=terms.length===1&&terms[0]===query&&/^[\p{Script=Han}]+$/u.test(query);
+    const literal=terms.length===1&&terms[0]===query&&/^[\p{Script=Han}\p{Nd}\p{P}\p{Zs}]+$/u.test(query)&&!query.includes('_')&&!query.includes('%')&&!query.includes('\\');
     const patterns=literal?'NULL::text[]':`$${params.push(terms.map(term=>`%${term}%`))}::text[]`;
     return `(${index},${raw},${patterns})`;
   });

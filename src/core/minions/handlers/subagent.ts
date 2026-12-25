@@ -987,7 +987,10 @@ async function runSubagentViaGateway(args: GatewayRunArgs): Promise<SubagentResu
       if(completed===null)throw new UnrecoverableError('ingest_output_truncated: entity JSON was incomplete; unfinished chunk is resumable');
       return completed;
     }:captureToolCompletion : undefined,
-    beforeModelCall: async ({messages,finalTurn,maxTokens})=>{await checkIngestCallBudget(engine,ctx.id,data,systemPrompt,messages,finalTurn?[]:chatTools,!!finalTurn,maxTokens);},
+    beforeModelCall: async ({messages,finalTurn,maxTokens,turnIdx})=>{
+      const cap=await checkIngestCallBudget(engine,ctx.id,data,systemPrompt,messages,finalTurn?[]:chatTools,!!finalTurn,maxTokens,repairSinglePass && turnIdx>0 ? 'repair' : false);
+      if(cap<maxTokens)return {messages:[...messages],maxTokens:cap};
+    },
     reportLengthStop: !!data.ingest_context,
     abortSignal: AbortSignal.any([ctx.signal,ctx.shutdownSignal]),
     cacheSystem,

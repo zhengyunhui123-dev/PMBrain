@@ -158,7 +158,10 @@ export function isTriageCacheValid(
     && cached.model === model;
 }
 
+export class VerdictTimeoutError extends Error {}
+
 export interface TriagePassCfg {
+  deferVerdictTimeout?: boolean;
   rescue?: import('./triage-rescue.ts').RescueConfig;
   model: string;
   maxChars: number;
@@ -180,6 +183,7 @@ export interface TriageFileReport {
   cached: boolean;
   unreliable?: string;
   deferred?: boolean;
+  timeout?: boolean;
 }
 
 export interface TriagePassResult {
@@ -302,6 +306,14 @@ export async function runTriagePass(
         cached: false,
       };
     } catch (error) {
+      if (cfg.deferVerdictTimeout && error instanceof VerdictTimeoutError) {
+        deferred++;
+        reports[index] = {
+          filePath: item.filePath, worth: false, score: null, content_type: null,
+          reasons: [error.message], cached: false, deferred: true, timeout: true,
+        };
+        return;
+      }
       if (error instanceof AIConfigError) {
         reports[index] = {
           filePath: item.filePath,

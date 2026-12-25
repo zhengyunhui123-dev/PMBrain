@@ -60,9 +60,9 @@ export class QuickSyncPlan {
   stored(sourceRoot: string, relativePath: string) {
     return this.fingerprints.get(this.sourceId)?.get(quickScanManifestKey(this.sourceId, sourceRoot, relativePath));
   }
-  async loadFingerprints(engine: BrainEngine, sourceRoot: string, root: string, paths: readonly string[]) {
+  async loadFingerprints(engine: BrainEngine, sourceRoot: string, root: string, paths: readonly string[], ocrModel?: string | null) {
     if (this.fingerprints.has(this.sourceId)) return;
-    const fingerprints = await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths);
+    const fingerprints = await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths, ocrModel);
     for (const row of loadSyncFailures()) {
       if (row.source_id === this.sourceId && row.state !== 'acknowledged') {
         fingerprints.delete(quickScanManifestKey(this.sourceId, sourceRoot, row.path));

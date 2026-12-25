@@ -204,7 +204,7 @@ export class TaskProgressAdapter {
     }
   }
 
-  write(chunk: string): void {
+  write(chunk: string, onCyclePhase?: (phase: string) => void): void {
     this.buffer += chunk;
     const lines = this.buffer.split(/\r?\n/);
     this.buffer = lines.pop()!.slice(-20_000);
@@ -213,7 +213,10 @@ export class TaskProgressAdapter {
       if (!line.trim().startsWith('{')) continue;
       try {
         const event = JSON.parse(line);
-        if (typeof event.phase === 'string' && ['start', 'tick', 'finish', 'heartbeat'].includes(event.event)) this.event(event);
+        if (typeof event.phase === 'string' && ['start', 'tick', 'finish', 'heartbeat'].includes(event.event)) {
+          this.event(event);
+          if (event.phase.startsWith('cycle.')) onCyclePhase?.(event.phase);
+        }
       } catch {}
     }
   }

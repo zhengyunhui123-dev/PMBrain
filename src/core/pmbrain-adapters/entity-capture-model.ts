@@ -26,6 +26,11 @@ const resolution = z.strictObject({
 });
 const schema = (value:z.ZodType) => z.toJSONSchema(value,{target:'draft-7',io:'input'});
 const extractSchema = schema(extraction);
+const entityPath = /^(?:[^:/]+:)?(?:people|companies|projects)\/.+$/;
+const entityOnlySchema = schema(extraction.extend({
+  entities: z.array(entity.extend({slug:text.regex(entityPath)})).max(128),
+}));
+const directoryRule = '此阶段禁止使用 concepts/。概念交给概念整理阶段，不要将概念改名为项目。保留有原文证据的人物、单位和项目，按实际类型使用 people/、companies/、projects/。';
 const resolveSchema = schema(resolution);
 const compatibleResolution=resolution.extend({
   decisions:resolution.shape.decisions.unwrap().extend({evidence:text.optional()}).array().max(128),
@@ -40,6 +45,8 @@ function extract(value:unknown, context:EntityIngestContext) {
   const source=context.slug;
   const legacy = value as Batch | null;
   if (!Array.isArray(legacy?.entities) || !Array.isArray(legacy.relations)) return invalid('缺少 entities 或 relations 数组');
+  if (context.quickEntitiesOnly && legacy.entities.some(item=>typeof item?.slug==='string' && !entityPath.test(item.slug.trim())))
+    return invalid(directoryRule);
   if (legacy.entities.length && legacy.entities.every(item=>typeof item?.content==='string')) return {input:legacy};
   const parsed=extraction.safeParse(value);
   if(!parsed.success) return invalid('字段不符合实体格式：'+parsed.error.issues[0]?.path.join('.'));
@@ -47,8 +54,6 @@ function extract(value:unknown, context:EntityIngestContext) {
   const grouped=new Map<string,z.infer<typeof entity>>();
   for(const item of parsed.data.entities) {
     const key=item.slug.includes(':')?item.slug:context.sourceId+':'+item.slug;
-    if(context.quickEntitiesOnly && key.slice(key.indexOf(':')+1).startsWith('concepts/'))
-      return invalid('concepts/ 不属于实体目录，请根据原文核实类型和标识后重新提交');
     const prior=grouped.get(key);
     if(!prior) {
       grouped.set(key,item);
@@ -147,8 +152,8 @@ export function entityCaptureRequest(context:EntityIngestContext, messages:ChatM
     : messages.length === 1 ? '' : feedback?.type === 'text' && feedback.text.startsWith('上次输出未保存。')
     ? '\n'+feedback.text : '\n重新核对原文，只提交有明确证据的实体和关系。';
   return {
-    name:'entity_capture',schema:extractSchema,
-    prompt:'只输出完整 JSON 对象。entities 每项只写 slug、title、type 和非空 facts 字符串数组，可选 aliases。同一实体只提交一次，全部事实放入同一 facts 数组。人物使用 people/，公司和组织使用 companies/，项目使用 projects/。不要写页面格式、出处或工具调用。relations 为关系数组，无关系时填 []。无实体时两个数组均为空且 no_entities 为 true。不要读取页面，不要按名称相近自动合并。',
+    name:'entity_capture',schema:context.quickEntitiesOnly?entityOnlySchema:extractSchema,
+    prompt:(context.quickEntitiesOnly?directoryRule:'')+'只输出完整 JSON 对象。entities 每项只写 slug、title、type 和非空 facts 字符串数组，可选 aliases。同一实体只提交一次，全部事实放入同一 facts 数组。人物使用 people/，公司和组织使用 companies/，项目使用 projects/。不要写页面格式、出处或工具调用。relations 为关系数组，无关系时填 []。无实体时两个数组均为空且 no_entities 为 true。不要读取页面，不要按名称相近自动合并。',
     messages:[{role:'user',content:original+correction}],
     decode:value=>extract(value,context),
   };

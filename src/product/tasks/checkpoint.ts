@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import type { SyncFileOptions } from '../../core/sync-file-runtime.ts';
 import { SYNC_FILE_FORMAT_VERSION } from '../../core/sync-file-runtime.ts';
 import { phaseHasPendingWork } from '../../../shared/dream-phase-state.ts';
-import { DEEP_ORGANIZE_STAGES, pauseDeepStage } from '../../../shared/deep-organize-progress.ts';
+import { DEEP_ORGANIZE_STAGES, pauseDeepStage, summarizeDeepStage } from '../../../shared/deep-organize-progress.ts';
 import type { MaintenanceCheckpoint, ProductTask } from './types.ts';
 import { isOfficeFilePath } from '../../core/sync.ts';
 import { isImageFilePath } from '../../core/import-file.ts';
@@ -47,6 +47,20 @@ export function resumeMaintenanceCheckpoint(checkpoint:MaintenanceCheckpoint,ret
   }
 }
 
+function retainRelationWork(checkpoint: MaintenanceCheckpoint, removed: MaintenanceCheckpoint['phases'][string]) {
+  const extract = removed.filter(item => item.phase === 'extract');
+  const summary = summarizeDeepStage('relations', removed, undefined, checkpoint.priorRelations);
+  if (!extract.length && !summary.links && !summary.newKnowledge && !summary.maintainedKnowledge) return;
+  const previous = checkpoint.priorRelations;
+  checkpoint.priorRelations = {
+    fresh: (previous?.fresh ?? 0) + extract.reduce((n,x)=>n+Number(x.details.round_fresh_processed ?? 0),0),
+    older: (previous?.older ?? 0) + extract.reduce((n,x)=>n+Number(x.details.round_older_processed ?? 0),0),
+    links: summary.links ?? 0,
+    created: summary.knowledgeCreatedRefs ?? [],
+    maintained: summary.knowledgeMaintainedRefs ?? [],
+  };
+}
+
 export function resumeDeepOrganizeCheckpoint(checkpoint: MaintenanceCheckpoint, stoppedAt: number): void {
   const round = checkpoint.deepProgress;
   if (!round) {
@@ -69,6 +83,7 @@ export function resumeDeepOrganizeCheckpoint(checkpoint: MaintenanceCheckpoint, 
       });
       delete round.current;
       for (const [source, phases] of Object.entries(checkpoint.phases)) {
+        if (reopenNames.has('extract')) retainRelationWork(checkpoint, phases);
         checkpoint.phases[source] = phases.filter(phase => !reopenNames.has(phase.phase));
         delete checkpoint.reports[source];
       }
@@ -78,11 +93,13 @@ export function resumeDeepOrganizeCheckpoint(checkpoint: MaintenanceCheckpoint, 
   }
   const current = DEEP_ORGANIZE_STAGES.find(stage => stage.id === round.stage);
   if (!current) return;
+  round.stages = round.stages.filter(stage => stage.id !== current.id || stage.status !== 'failed');
   const phaseNames = new Set<string>(current.phases);
   for (const [source, phases] of Object.entries(checkpoint.phases)) {
     const unfinished = phases.findIndex(phase => phaseNames.has(phase.phase)
       && (phase.status === 'fail' || (phase.status === 'warn' && phaseHasPendingWork(phase))));
     if (unfinished < 0) continue;
+    if (current.id === 'relations') retainRelationWork(checkpoint, phases.slice(unfinished));
     checkpoint.phases[source] = phases.filter((phase, index) => index < unfinished || !phaseNames.has(phase.phase));
     delete checkpoint.reports[source];
   }

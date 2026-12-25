@@ -539,3 +539,20 @@ test('深度实体纠正概念目录后合并同一人的事实，读回两条�
   expect((await execution.resume()).ingest_verified).toBe(true);
   expect(execution.calls).toHaveLength(2);
 });
+
+test('深度实体纠正只使用剩余输出额度，耗尽或费用不足时保留错误',async()=>{
+ const data={prompt:'实体纠正',model:'custom-openai:Qwen3.6-35B-A3B',ingest_context:{...context,single_pass:true,repair_single_pass:true},usage_limits:{input:100000,output:20000,cost_cny:null,input_price:null,output_price:null}};
+ const [job]=await engine.executeRaw<{id:number}>("INSERT INTO minion_jobs(name,status,data) VALUES('subagent','active',$1::jsonb) RETURNING id",[JSON.stringify(data)]);
+ await engine.executeRaw("INSERT INTO subagent_messages(job_id,message_idx,role,content_blocks,tokens_in,tokens_out) VALUES($1,0,'assistant','[]'::jsonb,10,8)",[job!.id]);
+ for(const used of [8,3821,19999,20000,20001]){
+   await engine.executeRaw("UPDATE subagent_messages SET tokens_out=$2 WHERE job_id=$1",[job!.id,used]);
+   for(const request of [8192,20000]){
+     const call=checkIngestCallBudget(engine,job!.id,data,'',[],[],false,request,'repair');
+     if(used>=20000)expect(String(await expectRejection(call))).toContain('ingest_budget_tokens');
+     else expect(await call).toBe(Math.min(request,20000-used));
+   }
+   expect(String(await expectRejection(checkIngestCallBudget(engine,job!.id,data,'',[],[],false,20000)))).toContain('ingest_budget_tokens');
+ }
+ await engine.executeRaw("UPDATE subagent_messages SET tokens_out=100 WHERE job_id=$1",[job!.id]);
+ expect(String(await expectRejection(checkIngestCallBudget(engine,job!.id,{...data,usage_limits:{...data.usage_limits,cost_cny:0,input_price:1,output_price:1}},'',[],[],false,20000,'repair')))).toContain('ingest_budget_cost');
+});

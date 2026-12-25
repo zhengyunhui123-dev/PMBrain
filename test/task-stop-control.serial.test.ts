@@ -218,9 +218,10 @@ test('深度整理跨批检索让出连接，重启后按停止回执固定失�
       expect(results).toEqual(reference);
       expect(reads).toBeLessThan(16);
     }),{numRuns:5,seed:448});
-    const terms=['跨批尾部','重复正文','会议','Meeting会议','没有匹配','quartz','absent'];
+    await engine.executeRaw("UPDATE content_chunks SET chunk_text='会议。第3次，AI会议；12月24号' WHERE page_id=(SELECT id FROM pages WHERE slug='batch/618' AND source_id='default') AND chunk_index=1");
+    const terms=['会议。第3次','会议。第_次','会议。第%次','ai会议','12月24日','跨批尾部','重复正文','会议','Meeting会议','没有匹配','quartz','absent'];
     const reference=await Promise.all(terms.map(q=>engine.searchKeyword(q,opts)));
-    await fc.assert(fc.asyncProperty(fc.shuffledSubarray(terms,{minLength:6}),async queries=>{
+    await fc.assert(fc.asyncProperty(fc.shuffledSubarray(terms,{minLength:terms.length-1}),async queries=>{
       let reads=0;
       const results=await withDatabaseRequest({...context,onComplete:()=>{reads++;}},()=>engine.searchKeywordBatch!([...queries,queries[0]],opts));
       expect(results).toEqual([...queries,queries[0]].map(q=>reference[terms.indexOf(q)]));

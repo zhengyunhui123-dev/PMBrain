@@ -24,6 +24,7 @@ export interface SyncFileInput extends SyncFileStat {
 export interface MaintenanceCheckpoint {
   quickProgress?: import('../../../shared/maintenance-progress').MaintenanceRoundProgress;
   deepProgress?: import('../../../shared/deep-organize-progress').DeepRoundProgress;
+  priorRelations?: import('../../../shared/deep-organize-progress').PriorRelationWork;
   deepVectorHandoff?: true;
   deepAtomPlans?: Record<string, string[]>;
   quickSync?: { sourceIds?: string[]; sources: Record<string, { root: string; paths: string[]; checked: number; checkedPaths: string[]; unchanged: number; entries: SyncFileInput[]; complete: boolean; nextRoundPaths?: string[] }> };

@@ -150,3 +150,37 @@ for(const provider of providers.slice(0,2))test(provider[0]+' 两种格式都不
     expect(requests.slice(base).map(body=>body.response_format?.type)).toEqual(base?[undefined,undefined]:['json_schema','json_object',undefined,undefined]);
   }),{numRuns:5,seed:470});
 });
+
+test('第五阶段请求预先限定目录，MiMo 误报概念时只接受重新核实的实体',async()=>{
+  const context={...source,quickEntitiesOnly:true};
+  const prepare=(messages:Parameters<typeof entityCaptureRequest>[1])=>entityCaptureRequest(context,messages);
+  const req=prepare([{role:'user',content:source.body}]);
+  const pattern=(req.schema as any).properties.entities.items.properties.slug.pattern;
+  expect(typeof pattern).toBe('string');
+  expect(req.prompt).toContain('concepts/');
+  fc.assert(fc.property(fc.boolean(),fc.constantFrom('people','companies','projects'),fc.nat(),(qualified,dir,n)=>{
+    const prefix=qualified?'default:':'';
+    expect(new RegExp(pattern).test(prefix+dir+'/'+n)).toBe(true);
+    const slug=prefix+'concepts/'+n;
+    expect(new RegExp(pattern).test(slug)).toBe(false);
+    for(const entry of [{...JSON.parse(answer).entities[0],slug},{slug,content:'legacy'}]){
+      expect(req.decode({entities:[entry],relations:[]})).toHaveProperty('error');
+    }
+    expect(entityCaptureRequest(source,req.messages).decode({entities:[{slug,content:'legacy'}],relations:[]})).toHaveProperty('input');
+  }),{seed:28811,numRuns:48});
+  let repeat=false;
+  const requests=setup(providers[0],(_,i)=>completion(i===1||repeat?answer.replace('people/','concepts/'):answer,false));
+  for(const invalid of [false,true]){
+    repeat=invalid;
+    requests.length=0;
+    const writes:unknown[]=[];
+    const result=await toolLoop({initialMessages:[{role:'user',content:source.body}],
+      tools:[],toolHandlers:new Map([['brain_capture_entities',{idempotent:true,execute:async input=>{writes.push(input);return 'ok';}}]]),
+      jsonToolCalls:true,jsonDirectTool:{name:'brain_capture_entities',prepare},
+      maxTokens:512,maxTurns:2,allowFallback:false,maxRetries:0,disableReasoning:true,
+      turnTimeoutMs:5000,completionFromTools:async()=> 'ok'}).catch(e=>String(e));
+    expect(requests).toHaveLength(2);
+    expect(writes).toHaveLength(invalid?0:1);
+    if(invalid)expect(String(result)).toContain('ingest_provider_parse');
+  }
+});

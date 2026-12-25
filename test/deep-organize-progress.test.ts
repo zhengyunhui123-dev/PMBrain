@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
 import { DeepOrganizeProgress } from '../admin/src/product/DeepOrganizeProgress';
 import { TaskProductProgressSchema } from '../shared/contracts/common';
-import { DEEP_ORGANIZE_STAGES, deepOrganizeOutcome, deepOrganizePercent, deepOrganizeTotals, isStagedDeepOrganize, summarizeDeepStage, type DeepRoundProgress } from '../shared/deep-organize-progress';
+import { applyDeepSyncFileCounts, DEEP_ORGANIZE_STAGES, deepOrganizeOutcome, deepOrganizePercent, deepOrganizeTotals, isStagedDeepOrganize, summarizeDeepStage, type DeepRoundProgress } from '../shared/deep-organize-progress';
 
 test('综合页、知识点、模式概念都按真实新建和维护累计，关联单独计数', () => {
   const stages = [
@@ -201,4 +201,17 @@ test('完成检查分别列入链缺口、双向无连接与排除范围，旧�
     expect(stage.detail).toContain('另有 '+excluded);
   }),{seed:1660,numRuns:36});
   expect(summarizeDeepStage('review',[{phase:'orphans',status:'ok',details:{total_orphans:359}}]).result).toBe('无入链 359 页');
+});
+
+test('目录同步按持久化回执区分新增、更新与跳过，重放不会重复累计', () => {
+  fc.assert(fc.property(fc.nat(500),fc.nat(500),fc.nat(500),(added,modified,skipped)=>{
+    const imported=added+modified, total=imported+skipped;
+    if(!total)return;
+    const summary=summarizeDeepStage('sync',[{phase:'sync',status:'ok',details:{added:imported,modified:0}}]);
+    const scan={scanned:total,unchanged:0,complete:true};
+    const counts={total,completed:total,remaining:0,failed:0,added,modified,skipped};
+    const stage=applyDeepSyncFileCounts(summary,scan,counts);
+    expect(stage).toMatchObject({added,modified,imported,result:`同步 ${imported}，新增 ${added}，更新 ${modified}，跳过 ${skipped}`});
+    expect(applyDeepSyncFileCounts(stage,scan,counts)).toEqual(stage);
+  }),{seed:28811,examples:[[0,164,1]]});
 });

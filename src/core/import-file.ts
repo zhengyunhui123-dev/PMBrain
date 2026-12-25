@@ -211,6 +211,7 @@ export interface ParentSectionInput {
 }
 
 export interface ImportResult {
+  writeKind?: 'added' | 'modified';
   slug: string;
   status: 'imported' | 'partial' | 'skipped' | 'error';
   chunks: number;
@@ -281,6 +282,7 @@ export async function importFromContent(
      * the version bump.
      */
     forceRechunk?: boolean;
+    desktopDeepSync?: boolean;
     checkOnly?: boolean;
     /**
      * v0.39.0.0 T1.5: active schema pack for type inference. When set, parseMarkdown
@@ -1213,6 +1215,7 @@ async function importParsedContent(
     slug,
     status: 'imported',
     chunks: chunks.length,
+    ...(opts.desktopDeepSync ? { writeKind: current ? 'modified' as const : 'added' as const } : {}),
     parsedPage,
     ...(trustedLargeDocument && largeProgress ? { largeDocument: largeProgress } : {}),
     ...(pageQuarantined ? { quarantined: true } : {}),
@@ -1882,6 +1885,7 @@ export interface ImportImageOptions {
   sourceId?: string;
   /** Explicit per-import opt-in for OCR; still requires an available vision model. */
   forceOcr?: boolean;
+  desktopDeepSync?: boolean;
   forceOcrRefresh?: boolean;
 }
 
@@ -2113,6 +2117,7 @@ export async function importImageFile(
   return finishDeferred({
     slug: imageSlug,
     status: 'imported',
+    ...(opts.desktopDeepSync ? { writeKind: existing ? 'modified' as const : 'added' as const } : {}),
     chunks: chunks.length,
     documentSummary: {
       parser: 'pmbrain-image-ocr-v1',

@@ -1333,7 +1333,7 @@ export class ProductTaskRuntime {
         adapter.view.importCounts=message.value;progressDirty=true;
       } else if (message.type === 'log') {
         progressDirty=true;
-        adapter.write(message.text);
+        adapter.write(message.text, phase => host.setRelationPhase(phase));
         progress.output = `${progress.output ?? ''}${message.text}`.slice(-100_000);
       } else if (message.type === 'progress') {
         progressDirty=true;

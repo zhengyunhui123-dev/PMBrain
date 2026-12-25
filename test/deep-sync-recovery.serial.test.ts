@@ -165,6 +165,7 @@ test('快速维护后深度整理只处理增量，连续运行不重新排队�
     const second = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-reuse', maxPages: 1 })).id);
     expect(second.product?.deep?.scan.unchanged).toBe(3);
     expect((await runtime.files(second.id))?.rows).toHaveLength(1);
+    expect(second.product?.deep?.stages.find(stage=>stage.id==='sync')).toMatchObject({added:0,modified:1,imported:1});
     expect((await engine.getPage('note-0', { sourceId: 'deep-reuse' }))?.compiled_truth).toContain('新增内容');
   } finally { await runtime.close(); }
 }, 600000);
@@ -249,7 +250,7 @@ test('深度整理的同步摘要与文件明细一致，完成检查不等待�
   try {
     const run = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-counts' })).id);
     const files = await runtime.files(run.id);
-    expect(files?.rows).toHaveLength(5);
+    expect(files?.rows,JSON.stringify({scan:run.product?.deep?.scan,counts:run.product?.syncFiles,files:files?.rows,summary:run.product?.deep?.stages})).toHaveLength(5);
     expect(run.product?.syncFiles).toMatchObject({ total: 5, completed: 3, failed: 2, remaining: 0 });
     expect(run.product?.deep?.stages.find(stage => stage.id === 'sync')).toMatchObject({ imported: 3, failed: 2, status: 'partial' });
     expect((await engine.getPage('utf16', { sourceId: 'deep-counts' }))?.compiled_truth).toContain('正确文本');
@@ -410,7 +411,7 @@ test('深度整理让模型纠正矛盾输出，原文无证据的分块隔离�
   try {
     const run = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'repair-capture' })).id);
     expect(corrected).toBe(1);
-    expect(badRequests).toBe(2);
+    expect(badRequests,JSON.stringify({scan:run.product?.deep?.scan,files:(await runtime.files(run.id))?.rows,summary:run.product?.deep?.stages})).toBe(2);
     expect(run.status, run.error ?? '').toBe('completed');
     expect((run.result as { status?: string }).status).toBe('partial');
     expect(run.product?.deep?.stage).toBe('done');
@@ -808,8 +809,13 @@ test('历史核验：笔记与识图正文即使显式链接已扫描也要检�
   }
   await engine.executeRaw("UPDATE pages SET links_extracted_at=now()+interval '1 day' WHERE source_id=$1",[sourceId]);
   expect((await planDeepRelations(engine,sourceId,[],'all')).slugs.sort()).toEqual(['youdao/n0','youdao/n1']);
-  const {runMentionPass}=await import('../src/core/mentions/pass');
-  await runMentionPass(engine,{sourceId,slugs:['youdao/n0','youdao/n1']});
+  const dir=join(home,sourceId);mkdirSync(dir);
+  for(const prioritySlugs of [[],['youdao/n0'],['youdao/n1','youdao/n0']]){
+    await engine.executeRaw('UPDATE page_mention_state SET mention_revision=NULL WHERE source_id=$1',[sourceId]);
+    const plan=await planDeepRelations(engine,sourceId,prioritySlugs,'all');
+    const report=await runCycle(engine,{brainDir:dir,sourceId,phases:['extract'],changedSlugs:plan.slugs,roundWork:{prioritySlugs,relationPending:plan.pending},includeHistoricalMarkdownCatchUp:true,includeByMention:true,includeNer:true});
+    expect(report.phases.find(p=>p.phase==='extract')?.details).toMatchObject({round_remaining:0,round_fresh_processed:prioritySlugs.length,round_older_processed:2-prioritySlugs.length});
+  }
   expect((await planDeepRelations(engine,sourceId,[],'all')).pending).toBe(0);
 },120000);
 
@@ -849,4 +855,55 @@ test('历史核验：识图扫描识别缺路径旧图，已完成、文件已�
   expect(await readHistoryCoverage(engine,sourceId)).toMatchObject({history_images:5,image_ocr_pending:4});
   const check=()=>findStaleOcrPaths(engine,root,sourceId,'isolated',{added:[],modified:['Test5.png'],deleted:[],renamed:[]});
   expect((await check()).sort()).toEqual(['Test0.png','Test2.png']);
+  const {loadQuickScanFingerprints,quickScanManifestKey}=await import('../src/product/tasks/quick-scan-index');
+  const files=Array.from({length:4},(_,i)=>'Test'+i+'.png');
+  const keys=files.map(name=>quickScanManifestKey(sourceId,root,name));
+  for (const [i,key] of keys.entries()) await engine.setConfig(key,JSON.stringify({hash:digest,fingerprint:'fixture',slug:files[i]!.toLowerCase(),pageHash:digest,chunks:0,chunkHash:'d41d8cd98f00b204e9800998ecf8427e'}));
+  for (const model of [undefined,'isolated','changed']) {
+    const plan=await loadQuickScanFingerprints(engine,sourceId,root,root,files.map(name=>join(root,name)),model);
+    expect(keys.map(key=>!!plan.get(key)?.refreshOcrReceipt)).toEqual([!!model,model==='changed',!!model,false]);
+  }
+},120000);
+
+test('综合完成后本轮即提取摘要中的明确双链，断点恢复、重复执行、失效目标不误连',async()=>{
+  const sourceId='deep-summary-proof', dir=join(home,sourceId);
+  mkdirSync(dir);
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,'{}'::jsonb)",[sourceId,dir]);
+  for(const i of [0,1,2,3,4,5,6,7]){
+    await engine.putPage('conversations/test-'+i,{title:'材料 '+i,type:'conversation',compiled_truth:'测试对话 '+i},{sourceId});
+  }
+  for(const size of [8,1,0]){
+    const slug='dream-cycle-summaries/2026-12-2'+size;
+    const targets=Array.from({length:size},(_,i)=>'conversations/test-'+i);
+    await engine.putPage(slug,{type:'note',title:'Dream cycle',compiled_truth:[...targets,'missing-proof','missing-proof'].map(t=>'- [['+t+']]').join('\n'),frontmatter:{dream_generated:true}},{sourceId});
+    for(let pass=0;pass<2;pass++){
+      await runCycle(engine,{brainDir:dir,sourceId,phases:['synthesize','extract'],completedPhases:[{
+        phase:'synthesize',status:'ok',summary:'',duration_ms:1,details:{summary_slug:slug,summary_written:true,written_slugs:targets}
+      }],changedSlugs:[],roundWork:{prioritySlugs:[],relationPending:0},includeHistoricalMarkdownCatchUp:true});
+      const rows=await engine.executeRaw<{slug:string}>('SELECT t.slug FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id WHERE f.slug=$1 AND f.source_id=$2 AND t.source_id=$2 ORDER BY t.slug',[slug,sourceId]);
+      expect(rows.map(x=>x.slug)).toEqual(targets);
+    }
+  }
+},120000);
+
+test('第五阶段写入后的项目只按本批当前出处修复，旧版、私有、跨库和无关项目不补链',async()=>{
+  const {repairCaptureRelations}=await import('../src/core/cycle/capture-entities');
+  const {createHash}=await import('node:crypto');
+  const hash=(v:string)=>createHash('sha256').update(v).digest('hex');
+  const sourceId='capture-current-proof';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const origin=await engine.putPage('历史资料/演练纪要',{type:'note',title:'材料',compiled_truth:'原始资料完成了演练。'},{sourceId});
+  const line='完成了演练。[Source: 历史资料/演练纪要]';
+  const proof={sourceId,pageId:String(origin.id),slug:origin.slug,bodyHash:hash(origin.compiled_truth),line:hash(line)};
+  const refs=[];
+  for(const [i,patch] of [{},{bodyHash:hash('过期')},{line:hash('过期')},{sourceId:'default'},{pageId:'-1'},{},{}].entries()){
+    const slug='projects/target-'+i;
+    await engine.putPage(slug,{type:'project',title:'未出现名称'+i,compiled_truth:line,frontmatter:{private:i===5,pmbrain_ingest_provenance:[{...proof,...patch}]}},{sourceId});
+    if(i!==6)refs.push({slug,sourceId});
+  }
+  const edges=()=>engine.executeRaw('SELECT f.slug AS f,t.slug AS t FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id WHERE (f.source_id=$1 OR t.source_id=$1) AND l.link_source=\'manual\' ORDER BY f.slug COLLATE "C"',[sourceId]);
+  for(let repeat=0;repeat<2;repeat++){
+    await repairCaptureRelations(engine,{sourceId,roundWork:{prioritySlugs:[]}},refs);
+    expect(await edges()).toEqual([{f:origin.slug,t:refs[0]!.slug},{f:refs[0]!.slug,t:origin.slug}].sort((a,b)=>a.f<b.f?-1:1));
+  }
 },120000);

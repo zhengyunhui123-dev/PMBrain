@@ -481,7 +481,7 @@ async function linkNewCaptureEntities(
   return {mention:mention.created,...repaired};
 }
 
-async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>):Promise<{ner:number;extracted:number;slugs:string[]}>{
+export async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>):Promise<{ner:number;extracted:number;slugs:string[]}>{
   const groups=new Map<string,Set<string>>();
   for(const ref of refs){const slugs=groups.get(ref.sourceId)??new Set<string>();slugs.add(ref.slug);groups.set(ref.sourceId,slugs);}
   const { extractNerLinks } = await import('../extract-ner.ts');
@@ -494,6 +494,12 @@ async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpt
       const { runMentionPass }=await import('../mentions/pass.ts');
       const settled=await runMentionPass(engine,{sourceId,slugs,signal:opts.signal});
       if(settled.state==='failed')throw new Error(settled.error);
+      if(opts.roundWork && !opts.dryRun && sourceId===(opts.sourceId??'default')){
+        const {repairVerifiedOrigins}=await import('../pmbrain-adapters/verified-origins.ts');
+        extracted+=await repairVerifiedOrigins(engine,sourceId,{
+          entitySlugs:slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase,deadlineAtMs:opts.roundWork.deadlineAtMs,
+        });
+      }
     }catch(error){
       await engine.executeRaw('UPDATE page_mention_state SET mention_revision=NULL WHERE page_id IN (SELECT id FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]))',[sourceId,slugs]);
       throw error;

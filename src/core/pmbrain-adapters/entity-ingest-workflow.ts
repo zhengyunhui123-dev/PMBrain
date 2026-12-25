@@ -623,7 +623,7 @@ export function ingestAbortKind(signal:AbortSignal):'timeout'|'service_shutdown'
   return 'aborted';
 }
 
-export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data:SubagentHandlerData,system:string,messages:unknown,tools:unknown,compact=false,maxTokens=Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity,data.usage_limits?.output??Infinity),recovery=false):Promise<number>{
+export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data:SubagentHandlerData,system:string,messages:unknown,tools:unknown,compact=false,maxTokens=Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity,data.usage_limits?.output??Infinity),recovery:boolean|'repair'=false):Promise<number>{
   if(!data.usage_limits)return maxTokens;
   const repeated=await engine.executeRaw(`SELECT tool_name FROM subagent_tool_executions WHERE job_id=$1 AND status='failed'
     AND tool_name IN ('brain_put_page','brain_add_link','brain_add_timeline_entry','brain_capture_entities') GROUP BY tool_name,input HAVING count(*)>=2 LIMIT 1`,[jobId]);
@@ -633,7 +633,7 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
     COALESCE(max(CASE WHEN role='assistant' AND (tokens_in IS NULL OR tokens_out IS NULL) THEN 1 ELSE 0 END),0)::int missing FROM subagent_messages WHERE job_id=$1`,[jobId]);
   const input=used?.input??0,output=used?.output??0;
   if(used?.missing&&limits.cost_cny!=null&&((limits.input_price??0)>0||(limits.output_price??0)>0)){
-    if(recovery)return 0;
+    if(recovery===true)return 0;
     throw new UnrecoverableError('ingest_budget_cost: provider usage unavailable; unfinished document is resumable');
   }
   const [prior]=await engine.executeRaw<{tokens_in:number;added_bytes:number}>(`SELECT m.tokens_in,
@@ -642,7 +642,7 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
   const [first]=compact?await engine.executeRaw<{prefix:number}>('SELECT (tokens_in+COALESCE(tokens_cache_read,0)+COALESCE(tokens_cache_create,0))::int prefix FROM subagent_messages WHERE job_id=$1 AND tokens_in IS NOT NULL ORDER BY message_idx LIMIT 1',[jobId]):[];
   const reservation=compact&&first?first.prefix+Math.max(0,Buffer.byteLength(JSON.stringify(messages),'utf8')-Buffer.byteLength(data.prompt,'utf8'))+2048
     :prior&&!compact?prior.tokens_in+prior.added_bytes+2048:Buffer.byteLength(system+JSON.stringify(messages)+JSON.stringify(tools),'utf8')+2048;
-  if(recovery){
+  if(recovery===true){
     const finalCap=compact?0:Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity);
     const inputReserve=compact?reservation:reservation*2;
     if(input+inputReserve>limits.input)return 0;
@@ -653,6 +653,9 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
       if(limits.output_price>0)cap=Math.min(cap,Math.floor(remaining*1_000_000/limits.output_price));
     }
     return Math.max(0,cap);
+  }
+  if(recovery==='repair' && data.ingest_context?.single_pass && data.ingest_context.repair_single_pass && output<limits.output) {
+    maxTokens=Math.min(maxTokens,limits.output-output);
   }
   if(input+reservation>limits.input||output+maxTokens>limits.output)throw new UnrecoverableError('ingest_budget_tokens: document token limit; unfinished document is resumable');
   if(limits.cost_cny!=null&&limits.input_price!=null&&limits.output_price!=null){

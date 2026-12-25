@@ -13,7 +13,7 @@ import { chooseCaptureModel, configuredCnyPrices } from '../../core/cycle/captur
 import { readEntityCaptureCostCap } from '../../core/cycle/entity-capture-budget.ts';
 import {runWithDreamBudget,checkDreamBudget} from './dream-budget';
 import {openTaskBudget,type TaskBudgetReply} from './task-budget';
-import {withTaskBudgetTracker} from '../../core/ai/gateway';
+import {getImageOcrModel, withTaskBudgetTracker} from '../../core/ai/gateway';
 import {DEFAULT_USD_TO_CNY} from '../../../shared/model-billing';
 import {isLocalConfiguredModel} from '../../../shared/model-services';
 import { splitProviderModelId } from '../../core/model-id.ts';
@@ -159,7 +159,11 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
       const paths=await syncPlan.list(root,discover);
       if(syncPlan.preparing&&!syncPlan.current?.complete){
         const sourceRoot=(await fetchSource(engine,syncPlan.sourceId))?.local_path??'';
-        await syncPlan.loadFingerprints(engine,sourceRoot,root,paths);
+        let model: string | null | undefined;
+        if (stagedFull && paths.some(path => isImageFilePath(path))) {
+          try { model = getImageOcrModel(); } catch { model = null; }
+        }
+        await syncPlan.loadFingerprints(engine,sourceRoot,root,paths,model);
       }
       return paths;
     } : undefined,
@@ -214,6 +218,10 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         };
         if(oversized)return remember({...base,hash:`oversize:${snapshot.size}:${snapshot.mtimeMs}`},false);
         const stored=syncPlan!.stored(sourceRoot,relativePath);
+        if (stagedFull && options.documentOcr && isImageFilePath(relativePath) && stored?.refreshOcrReceipt) {
+          options = {...options,refreshOcrReceipt:true};
+          base.options = options;
+        }
         const statDecision=classifyQuickScanStat(stored,snapshot.size,snapshot.mtimeMs,fingerprint,compatible,snapshot.ctimeMs);
         if(statDecision==='unchanged' && !options.refreshOcrReceipt)return remember({...base,hash:stored!.hash},true);
         if(statDecision==='same-bytes')return remember({...base,hash:stored!.hash},false);
@@ -712,7 +720,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
           }
         }
         const snapshots = sources.flatMap(source => (checkpoint.phases[source.id] ?? []).filter(phase => (stage.phases as readonly string[]).includes(phase.phase)));
-        let summary = summarizeDeepStage(stage.id, snapshots, deepRound.scan);
+        let summary = summarizeDeepStage(stage.id, snapshots, deepRound.scan, checkpoint.priorRelations);
         if (stage.id === 'sync') {
           const counts = await rpc('task.maintenanceFileCounts', []) as { total: number; completed: number; failed: number; remaining: number };
           summary = applyDeepSyncFileCounts(summary, deepRound.scan, counts);
@@ -999,7 +1007,7 @@ async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: 
       session.signal.throwIfAborted();
       const manifest = imported.slug ? await readSyncPageManifest(engine, imported.slug, input.options.sourceId ?? 'default') : undefined;
       result = { slug: imported.slug, status: imported.error && imported.error !== 'unchanged' ? 'failed' : imported.status, chunks: imported.chunks,
-        error: imported.error, documentSummary: imported.documentSummary, largeDocument: imported.largeDocument,ocrPending:imported.ocrPending,ocrTaskId:imported.ocrTaskId,
+        error: imported.error, writeKind: imported.writeKind, documentSummary: imported.documentSummary, largeDocument: imported.largeDocument,ocrPending:imported.ocrPending,ocrTaskId:imported.ocrTaskId,
         pageHash: manifest?.content_hash, chunkHash:manifest?.chunk_hash, file: input.relativePath };
     } catch (error) {
       session.signal.throwIfAborted();

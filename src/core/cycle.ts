@@ -2026,6 +2026,11 @@ export async function runCycle(
       prioritySlugs?: string[],
       limits?: { maxHistoricalPages?: number; nerSlugs?: string[] },
     ) => {
+      const relationReceipts=new Set<string>();
+      const rememberRelationReceipts = (refs: {sourceId:string;slug:string}[]) => {
+        if (!opts.roundWork) return;
+        for (const ref of refs) if (ref.sourceId === (filesystemSourceId ?? 'default')) relationReceipts.add(ref.slug);
+      };
       const relationNerSlugs=new Set([...(opts.quickMaintenance ? [] : prioritySlugs ?? []),...(limits?.nerSlugs ?? [])]);
       const failures:MaintenanceRelationFailure[]=[];
       const recordFailure=(failure:MaintenanceRelationFailure)=>{if(!failures.some(item=>item.slug===failure.slug&&item.sourceId===failure.sourceId&&item.step===failure.step&&item.error===failure.error))failures.push(failure);result.details.relationFailures=failures;};
@@ -2057,16 +2062,7 @@ export async function runCycle(
             onPageError:onPageError('显式关系'),
           });
           for(const ref of catchUp.processedSlugs)relationNerSlugs.add(ref.slug);
-          const roundRelations = opts.roundWork?.relationPending;
-          if (roundRelations !== undefined && opts.roundWork && result.details.round_fresh_processed === undefined) {
-            const fresh = new Set(opts.roundWork.prioritySlugs);
-            const selected = new Set(opts.changedSlugs);
-            const processed = catchUp.processedSlugs.filter(ref => selected.has(ref.slug));
-            const newCount = processed.filter(ref => fresh.has(ref.slug)).length;
-            const remaining = Math.max(0, roundRelations - processed.length);
-            Object.assign(result.details, { round_fresh_processed: newCount, round_older_processed: processed.length - newCount, round_remaining: remaining });
-            if (remaining && result.status !== 'fail') result.status = 'warn';
-          }
+          rememberRelationReceipts(catchUp.processedSlugs);
           result.details = {
             ...result.details,
             linksCreated: Number(result.details.linksCreated ?? 0) + catchUp.linksCreated,
@@ -2135,6 +2131,7 @@ export async function runCycle(
             yieldDuringPhase: buildYieldDuringPhase(lock, opts.yieldDuringPhase),
           });
           for(const ref of mention.processedSlugs)relationNerSlugs.add(ref.slug);
+          rememberRelationReceipts(mention.processedSlugs);
           const mentionMs = Math.round(performance.now() - mentionStart);
           const prevLinks = Number(result.details.linksCreated ?? 0);
           result.details = {
@@ -2204,6 +2201,7 @@ export async function runCycle(
           const { runMentionPass }=await import('./mentions/pass.ts');
           const settled=await runMentionPass(engine,{sourceId:filesystemSourceId,slugs:[...relationNerSlugs],signal:opts.signal,quickEntityTypes:opts.quickMaintenance,onPageError:onPageError('名称提及'),excludePathPattern:opts.quickMaintenance ? (await import('./pmbrain-adapters/quick-maintenance-policy.ts')).QUICK_MAINTENANCE_EXCLUDED_PATH : undefined});
           if(settled.state==='failed')throw new Error(settled.error);
+          rememberRelationReceipts(settled.processedSlugs);
           result.details = {
             ...result.details,
             linksCreated: Number(result.details.linksCreated ?? 0) + ner.created,
@@ -2225,6 +2223,16 @@ export async function runCycle(
           result.summary += `; NER relation extraction failed: ${message}`;
         }
         result.duration_ms += Math.round(performance.now() - started);
+      }
+      if (opts.roundWork?.relationPending !== undefined && !dryRun && result.details.round_fresh_processed === undefined) {
+        const fresh = new Set(opts.roundWork.prioritySlugs);
+        const selected = new Set(opts.changedSlugs);
+        for (const failure of failures) if (failure.slug) relationReceipts.delete(failure.slug);
+        const processed = [...relationReceipts].filter(slug => selected.has(slug));
+        const newCount = processed.filter(slug => fresh.has(slug)).length;
+        const remaining = Math.max(0, opts.roundWork.relationPending - processed.length);
+        Object.assign(result.details, { round_fresh_processed: newCount, round_older_processed: processed.length - newCount, round_remaining: remaining });
+        if (remaining && result.status !== 'fail') result.status = 'warn';
       }
       if(opts.quickMaintenance&&!dryRun){
         const slugs=[...new Set(prioritySlugs??[])],sourceId=filesystemSourceId??'default';
@@ -2307,7 +2315,10 @@ export async function runCycle(
           result.duration_ms = timed.duration_ms;
         }
 
-        await refreshRelations(engine, result, resolveIncrementalExtractSlugs(syncPagesAffected, synthesizeWrittenSlugs));
+        const summary = phaseResults.find(item => item.phase === 'synthesize')?.details;
+        const writtenForLinks = opts.roundWork && summary?.summary_written === true && typeof summary.summary_slug === 'string'
+          ? [...(synthesizeWrittenSlugs ?? []), summary.summary_slug] : synthesizeWrittenSlugs;
+        await refreshRelations(engine, result, resolveIncrementalExtractSlugs(syncPagesAffected, writtenForLinks));
         if (opts.roundWork && !opts.quickMaintenance && !dryRun && result.status!=='fail'
           && Date.now() < (opts.roundWork.deadlineAtMs ?? Infinity)) {
           const {repairVerifiedOrigins}=await import('./pmbrain-adapters/verified-origins.ts');

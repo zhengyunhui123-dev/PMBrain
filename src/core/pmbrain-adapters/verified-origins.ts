@@ -69,16 +69,20 @@ function verifiedPair(row:Evidence, sourceId:string):LinkBatchInput[] {
 
 export async function repairVerifiedOrigins(engine:BrainEngine, sourceId:string, options:{
   deadlineAtMs?:number; onPending?:(count:number)=>void;
+  entitySlugs?: readonly string[];
   allow?:ReadonlySet<string>; signal?:AbortSignal; yieldDuringPhase?:()=>Promise<void>;
 }={}):Promise<number> {
+  if(options.entitySlugs?.length===0)return 0;
+  const entityScope=options.entitySlugs && new Set(options.entitySlugs);
   const candidates=await engine.executeRaw<{id:string}>(`
     SELECT p.id::text AS id FROM pages p JOIN sources s ON s.id=p.source_id AND NOT s.archived
     WHERE p.source_id=$1 AND p.deleted_at IS NULL
+      AND ($2::text[] IS NULL OR (p.type<>'atom' AND p.slug=ANY($2::text[])))
       AND ((p.type='atom' AND p.frontmatter ? 'source_slug') OR
         (p.type IN ('project','person','company','organization','concept') AND p.frontmatter ? 'pmbrain_ingest_provenance'))
       AND NOT EXISTS (SELECT 1 FROM links l WHERE l.from_page_id=p.id)
       AND NOT EXISTS (SELECT 1 FROM links l WHERE l.to_page_id=p.id)
-    ORDER BY p.id`,[sourceId]);
+    ORDER BY p.id`,[sourceId,options.entitySlugs??null]);
   const allowedIds=options.allow && new Set(Array.from(options.allow,key=>key.split(':')[0]));
   const selected=allowedIds ? candidates.filter(row=>allowedIds.has(row.id)) : candidates;
   let created=0;
@@ -113,7 +117,9 @@ export async function repairVerifiedOrigins(engine:BrainEngine, sourceId:string,
       for(const row of rows) {
         const key=row.id+':'+row.origin_id;
         if((options.allow && !options.allow.has(key)) || pairs.has(key))continue;
-        if (!options.allow && row.proof && await recheckChangedProof(row,sourceId)) {
+        if (entityScope && (!entityScope.has(row.slug) || row.type==='atom' || !row.proof ||
+          !row.body.split('\n').some(line=>line.endsWith('[Source: '+row.origin+']') && hash(line)===row.proof?.line))) continue;
+        if (!options.entitySlugs && !options.allow && row.proof && await recheckChangedProof(row,sourceId)) {
           const bodyHash = hash(row.original);
           const changed = await tx.executeRaw(`UPDATE pages p SET frontmatter=jsonb_set(p.frontmatter,'{pmbrain_ingest_provenance}',
             (SELECT jsonb_agg(CASE WHEN item=$2::text::jsonb THEN item || jsonb_build_object('bodyHash',$3::text)

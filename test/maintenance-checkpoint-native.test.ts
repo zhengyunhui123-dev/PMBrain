@@ -1,3 +1,5 @@
+import { summarizeDeepStage } from '../shared/deep-organize-progress';
+import fc from 'fast-check';
 import { expect, test } from 'bun:test';
 import {maintenanceFailure} from '../src/product/tasks/maintenance-orchestration.ts';
 import { resumeDeepOrganizeCheckpoint, retireAutomaticCapture, resumeMaintenanceCheckpoint } from '../src/product/tasks/checkpoint.ts';
@@ -81,4 +83,35 @@ test('retry preserves informational warnings but reruns errors and incomplete st
     resumeMaintenanceCheckpoint(checkpoint,true,true);
     expect(checkpoint.phases.one).toEqual([lint,sync]);
   }
+});
+
+test('恢复第三阶段撤下过期失败快照，已结束的超时会话也能重新打开',()=>{
+  fc.assert(fc.property(fc.boolean(),fc.integer({min:1,max:12}),(done,pending)=>{
+    const checkpoint:MaintenanceCheckpoint={
+      phases:{default:[{phase:'synthesize',status:done?'warn':'fail',summary:'timeout',details:{round_synthesis_remaining:pending},duration_ms:123}]},
+      reports:{},deepProgress:{stage:done?'done':'relations',stages:[
+        {id:'sync',status:'completed',durationMs:5,result:'',detail:''},
+        {id:'relations',status:done?'partial':'failed',durationMs:123,result:'',detail:''},
+      ],scan:{scanned:10,unchanged:9,complete:true}},
+    };
+    resumeDeepOrganizeCheckpoint(checkpoint,Date.now());
+    expect(checkpoint.deepProgress?.stage).toBe('relations');
+    expect(checkpoint.deepProgress?.stages.map(x=>x.id)).toEqual(['sync']);
+    expect(checkpoint.phases.default).toEqual([]);
+  }),{seed:28811,examples:[[false,1],[true,1]]});
+});
+
+test('综合超时后重新计划不清零先前关联回执，多次读同一检查点不重复累计',()=>{
+  fc.assert(fc.property(fc.nat(1000),fc.nat(3000),fc.nat(90),(fresh,older,links)=>{
+    const checkpoint:MaintenanceCheckpoint={
+      phases:{default:[
+        {phase:'synthesize',status:'fail',summary:'timeout',details:{},duration_ms:123},
+        {phase:'extract',status:'ok',summary:'',details:{round_fresh_processed:fresh,round_older_processed:older,linksCreated:links,output_links_created:links},duration_ms:45},
+      ]},reports:{},deepProgress:{stage:'relations',stages:[],scan:{scanned:10,unchanged:9,complete:true}},
+    };
+    for(let i=0;i<2;i++)resumeDeepOrganizeCheckpoint(checkpoint,Date.now());
+    const summary=summarizeDeepStage('relations',[{phase:'extract',status:'ok',details:{round_fresh_processed:0,round_older_processed:0,linksCreated:2}}],undefined,checkpoint.priorRelations);
+    expect(summary.links).toBe(links+2);
+    expect(summary.detail).toContain('续跑前已处理新增或变更 '+fresh+' 份、历史 '+older+' 份');
+  }),{seed:28811,examples:[[164,1655,8]]});
 });

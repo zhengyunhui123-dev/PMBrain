@@ -42,3 +42,17 @@ test('上一份同步快照清理空目录时，下一份资料仍可完成快�
   expect(readFileSync(next, 'utf8')).toBe('next original');
   expect(readFileSync(original, 'utf8')).toBe('next original');
 });
+
+test('Windows 快照清理遇短暂占用按原上限重试，长期占用与其他异常继续上报',async()=>{
+  const {retrySnapshotCleanup}=await import('../src/product/tasks/sync-file-queue');
+  for(const code of ['EBUSY','EPERM','EACCES','EIO']){
+    for(const blocked of [1,2,3,4]){
+      let attempts=0;
+      const error=Object.assign(new Error(code),{code});
+      const run=retrySnapshotCleanup(async()=>{if(++attempts<=blocked)throw error;});
+      if(code==='EIO'||blocked===4)await expect(run).rejects.toThrow(code);
+      else await run;
+      expect(attempts).toBe(code==='EIO'?1:Math.min(blocked+1,4));
+    }
+  }
+});
