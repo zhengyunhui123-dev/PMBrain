@@ -248,6 +248,11 @@ describe('E2E synthesize — cooldown', () => {
       });
       expect(result.status).toBe('skipped');
       expect((result.details as { reason?: string }).reason).toBe('cooldown_active');
+      expect((result.details as { cooldown_until?: string }).cooldown_until).toBeTruthy();
+      await rig.engine.setConfig('dream.synthesize.cooldown_hours', '0');
+      const resumed = await runPhaseSynthesize(rig.engine, { brainDir: rig.brainDir, dryRun: false });
+      expect((resumed.details as { reason?: string }).reason).not.toBe('cooldown_active');
+      expect(resumed.status).toBe('ok');
     } finally {
       await rig.cleanup();
     }

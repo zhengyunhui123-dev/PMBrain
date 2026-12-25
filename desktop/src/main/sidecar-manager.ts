@@ -10,6 +10,7 @@ import {
 } from './cli-runner.js';
 import { getDesktopRuntimeContract } from './runtime-contract.js';
 import { SidecarResourceMonitor, type ResourceSample, type ResourceAction } from './sidecar/resource-monitor.js';
+import { EMBEDDING_PREFLIGHT_EXIT } from '../../../shared/desktop-preflight.js';
 import { memoryPressure } from '../../../shared/memory-budget.js';
 import {
   classifySidecarStartupError,
@@ -76,6 +77,7 @@ interface SidecarManagerOptions extends CliRuntime {
   healthTimeoutMs?: number;
   /** Extra argv after `serve` (e.g. --diagnostic-mode). */
   extraServeArgs?: string[];
+  reconcileEmbedding?: () => Promise<void>;
   /** When true, never auto-restart after crash. */
   disableAutoRestart?: boolean;
   logger: DesktopLogger;
@@ -92,6 +94,7 @@ export class SidecarManager {
   private readonly options: SidecarManagerOptions;
   private child: ChildProcess | null = null;
   private stopping = false;
+  private checkingEmbedding = false;
   private recovering = false;
   private restartTimes: number[] = [];
   private lifecycleQueue: Promise<void> = Promise.resolve();
@@ -125,11 +128,24 @@ export class SidecarManager {
   private async startNow(): Promise<string> {
     if (this.child && this.child.exitCode === null) return this.issueMagicLink();
     this.stopping = false;
+    this.checkingEmbedding = !!this.options.reconcileEmbedding;
     this.spawnProcess();
     this.options.onState?.({ phase: 'starting', port: this.port });
     try {
-      await this.waitUntilHealthy();
+      try {
+        await this.waitUntilHealthy();
+      } catch (error) {
+        if (!(error instanceof SidecarExitedBeforeHealthyError) || error.exitCode !== EMBEDDING_PREFLIGHT_EXIT
+          || !this.checkingEmbedding || !this.options.reconcileEmbedding || this.stopping) throw error;
+        this.checkingEmbedding = false;
+        await this.options.reconcileEmbedding();
+        if (this.stopping) throw new Error('PMBrain sidecar startup was stopped.');
+        this.spawnProcess();
+        await this.waitUntilHealthy();
+      }
+      this.checkingEmbedding = false;
     } catch (error) {
+      this.checkingEmbedding = false;
       this.logSidecarFailure('before-stop', error);
       this.stopping = true;
       await this.terminateChild();
@@ -370,6 +386,7 @@ export class SidecarManager {
       env: {
         ...cleanDatabaseEnvironment(),
         PMBRAIN_ADMIN_BOOTSTRAP_TOKEN: this.bootstrapToken,
+        PMBRAIN_DESKTOP_EMBEDDING_PREFLIGHT: this.checkingEmbedding ? '1' : '0',
         PMBRAIN_PGLITE_OWNER_TYPE: 'desktop-sidecar',
         // Desktop sidecar is the sole PGLite owner; fail fast if another owner is live.
         PMBRAIN_PGLITE_LOCK_FAIL_FAST: '1',
@@ -414,6 +431,7 @@ export class SidecarManager {
       this.lastExitSignal = signal;
       this.lastExitMessage = `Sidecar exited (${formatProcessExit(code, signal)}).${stderr ? ` ${stderr}` : ''}`;
       if (this.child === child) this.child = null;
+      if (this.checkingEmbedding && code === EMBEDDING_PREFLIGHT_EXIT) return;
       if (!this.stopping) this.handleCrash(this.lastExitMessage);
     });
   }
@@ -575,6 +593,7 @@ export class SidecarManager {
     let lastError = 'PMBrain did not report healthy.';
     let lastObservation: HealthCheckObservation | null = null;
     let lastProgressLog = 0;
+    let listeningHintUsed = false;
 
     while (Date.now() < deadline) {
       if (this.stopping) throw new Error('PMBrain sidecar startup was stopped.');
@@ -582,7 +601,11 @@ export class SidecarManager {
       // If sidecar already exited, fail immediately — do not wait out the timeout.
       if (!this.child || this.child.exitCode !== null) {
         const stderr = this.recentStderr.trim();
-        this.logSidecarFailure('exited-before-healthy');
+        if (this.checkingEmbedding && this.lastExitCode === EMBEDDING_PREFLIGHT_EXIT) {
+          this.options.logger.write('desktop', '向量维度需要复核，本地服务已释放数据库连接。');
+        } else {
+          this.logSidecarFailure('exited-before-healthy');
+        }
         const message = this.lastExitMessage
           ?? `PMBrain sidecar exited before it became healthy.${stderr ? ` ${stderr}` : ''}`;
         const classified = classifySidecarStartupError(message);
@@ -641,7 +664,24 @@ export class SidecarManager {
           );
         }
       }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, HEALTH_INTERVAL_MS));
+      const stderr = this.child?.stderr;
+      await new Promise<void>(resolveDelay => {
+        const finish = () => {
+          clearTimeout(timer);
+          stderr?.off('data', checkListening);
+          resolveDelay();
+        };
+        const checkListening = () => {
+          if (!this.recentStderr.includes('PMBrain MCP Server v')) return;
+          listeningHintUsed = true;
+          finish();
+        };
+        const timer = setTimeout(finish, HEALTH_INTERVAL_MS);
+        if (!listeningHintUsed) {
+          stderr?.on('data', checkListening);
+          checkListening();
+        }
+      });
     }
 
     const classified = classifySidecarStartupError(lastError);

@@ -37,6 +37,11 @@ export function DeepOrganizeProgress({ run, link = true }: { run: ConsoleRun; li
   const syncFiles = view?.syncFiles;
   const syncing = round.stage === 'sync' && round.scan.complete;
   const syncResult = syncing ? `成功处理 ${syncFiles?.completed ?? 0} / ${round.scan.incremental ?? syncFiles?.total ?? 0} 份${syncFiles?.failed ? `，失败 ${syncFiles.failed} 份` : ''}` : undefined;
+  const searching = run.status==='running' && !taskStopping(run) && round.stage==='relations'
+    && view?.phaseProgress?.id==='synthesize' && view.activity?.kind==='database' && ['searchKeyword','searchKeywordBatch'].includes(view.activity.operation??'');
+  const requests = view?.database?.stages.synthesize?.requests;
+  const currentResult = searching ? '正在检索相关资料' : syncResult;
+  const searchDetail = searching && requests != null ? `本阶段已执行 ${requests} 次数据库请求，阶段结束后统计成果` : undefined;
   const phaseLogs = (round.log ?? []).filter(entry => entry.stage !== 'index').slice(-8);
   const savedStage = (id: typeof DEEP_ORGANIZE_STAGES[number]['id']) => {
     const saved = round.stages.find(item => item.id === id);
@@ -50,7 +55,7 @@ export function DeepOrganizeProgress({ run, link = true }: { run: ConsoleRun; li
     const duration = timing && (timing.elapsedMs != null || current && timing.startedAt)
       ? deepStageElapsed(timing, stageNow) : saved?.durationMs;
     const state = current ? '进行中' : saved ? saved.status === 'failed' ? '未完成' : saved.status === 'partial' ? '部分完成' : saved.status === 'skipped' ? '跳过' : '已完成' : '待执行';
-    return <div key={stage.id} className={`mpr-result-row deep${current ? ' is-current' : ''}`}><strong>{stage.title}<small>{state}</small></strong><span>{current ? syncResult ?? timing?.result ?? stage.detail : saved?.result ?? '—'}<small>{current ? stage.detail : saved?.detail ?? ''}</small></span><time>{duration == null ? '—' : elapsedText(duration)}{saved?.costCny != null && <small>{yuan(saved.costCny)}</small>}</time></div>;
+    return <div key={stage.id} className={`mpr-result-row deep${current ? ' is-current' : ''}`}><strong>{stage.title}<small>{state}</small></strong><span>{current ? currentResult ?? timing?.result ?? stage.detail : saved?.result ?? '—'}<small>{current ? searchDetail ?? stage.detail : saved?.detail ?? ''}</small></span><time>{duration == null ? '—' : elapsedText(duration)}{saved?.costCny != null && <small>{yuan(saved.costCny)}</small>}</time></div>;
   };
   return <section className="maintenance-round-progress" aria-label="AI 深度整理进度">
     <section className="mpr-summary" aria-label="整轮总计"><div className="mpr-heading"><h3>{title}<span className={`product-task-state state-${run.status}`}>{taskStatus(run)}</span></h3><span className="mpr-time">总耗时<b>{elapsedText(elapsed)}</b></span></div>
@@ -68,9 +73,9 @@ export function DeepOrganizeProgress({ run, link = true }: { run: ConsoleRun; li
         return <li key={stage.id} className={state}><span>{saved ? saved.status === 'failed' || saved.status === 'partial' ? '!' : '✓' : index + 1}</span>{stage.title}</li>;
       })}</ol>
     </section>
-    {showCurrent && <section className="mpr-current" aria-label="当前阶段"><h4>{spec?.title ?? title}<span>{syncResult ?? (legacyIndex ? undefined : round.current?.result) ?? outcome ?? spec?.detail ?? (round.stage === 'done' ? '本轮已结束' : '等待开始')}</span></h4>
+    {showCurrent && <section className="mpr-current" aria-label="当前阶段"><h4>{spec?.title ?? title}<span>{currentResult ?? (legacyIndex ? undefined : round.current?.result) ?? outcome ?? spec?.detail ?? (round.stage === 'done' ? '本轮已结束' : '等待开始')}</span></h4>
       {file && <div className="mpr-document"><FileText size={15} />{file}</div>}
-      {spec && <p>{spec.detail}</p>}
+      {spec && <p>{searchDetail ?? spec.detail}</p>}
       {round.stage === 'sync' && round.scan.complete && <p>本轮清单已固定，未变化 {round.scan.unchanged.toLocaleString()} 份；途中新增的资料留到下一轮。</p>}
       <DatabaseSummary run={run} />
       {failure && <p className="mpr-error" role="alert">{failure}</p>}

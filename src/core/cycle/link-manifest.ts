@@ -167,17 +167,13 @@ export async function buildLinkManifest(
 
     // Arm 2 — keyword search per query (bounded; FTS, no embeddings).
     if (candidates.length < MANIFEST_MAX_PAGES) {
-      for (const q of queries) {
+      const unique=[...new Set(queries)];
+      const options={limit:KEYWORD_LIMIT_PER_QUERY,...(opts.sourceId?{sourceId:opts.sourceId}:{})};
+      const batch=engine.kind==='pglite' && unique.length>1 && engine.searchKeywordBatch
+        ? await engine.searchKeywordBatch(unique,options).catch(()=>undefined) : undefined;
+      for (const [index,q] of unique.entries()) {
         if (candidates.length >= MANIFEST_MAX_PAGES) break;
-        let results;
-        try {
-          results = await engine.searchKeyword(q, {
-            limit: KEYWORD_LIMIT_PER_QUERY,
-            ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
-          });
-        } catch {
-          continue; // per-query degradation; other arms still contribute
-        }
+        const results=batch?.[index]??await engine.searchKeyword(q,options).catch(()=>[]);
         for (const r of results) add(r.slug);
       }
     }

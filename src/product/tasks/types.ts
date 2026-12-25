@@ -1,14 +1,14 @@
 import type { CyclePhase } from '../../core/cycle.ts';
 import type { PhaseResult } from '../../core/cycle.ts';
-import type { SyncFileOptions } from '../../core/sync-file-runtime.ts';
+import type { SyncFileOptions, SyncFileStat } from '../../core/sync-file-runtime.ts';
 
-export interface SyncFileInput {
+export const PRODUCT_TASK_QUEUE = 'pmbrain-product';
+export const PRODUCT_TASK_NAME = 'pmbrain-product-task';
+
+export interface SyncFileInput extends SyncFileStat {
   path: string;
   relativePath: string;
   originalPath?: string;
-  originalSize?: number;
-  originalMtime?: number;
-  originalCtime?: number;
   hash: string;
   fingerprint: string;
   compatibleFingerprints?: string[];
@@ -24,6 +24,7 @@ export interface SyncFileInput {
 export interface MaintenanceCheckpoint {
   quickProgress?: import('../../../shared/maintenance-progress').MaintenanceRoundProgress;
   deepProgress?: import('../../../shared/deep-organize-progress').DeepRoundProgress;
+  priorRelations?: import('../../../shared/deep-organize-progress').PriorRelationWork;
   deepVectorHandoff?: true;
   deepAtomPlans?: Record<string, string[]>;
   quickSync?: { sourceIds?: string[]; sources: Record<string, { root: string; paths: string[]; checked: number; checkedPaths: string[]; unchanged: number; entries: SyncFileInput[]; complete: boolean; nextRoundPaths?: string[] }> };
@@ -82,7 +83,7 @@ export type ProductTask =
   | { type: 'embed'; input: { catchUp?: boolean; forceReembed?: boolean; timeoutMs?: number; sourceId?: string; slugs?: string[]; searchOptimize?: boolean; quickVector?: boolean; quickOwnerId?: number; windowMs?: number } };
 
 export type TaskWorkerMessage =
-  | { type: 'deferred'; phase?: 'capture_entities' | 'search_optimize' | 'quick_vector' | 'maintenance_embed' | 'document_ocr' | 'maintenance_ocr'; error?: string }
+  | { type: 'deferred'; phase?: 'sync_lock' | 'sheet_window' | 'capture_entities' | 'search_optimize' | 'quick_vector' | 'maintenance_embed' | 'document_ocr' | 'maintenance_ocr'; error?: string }
   | { type: 'progress'; background?: import('../../../shared/task-progress.ts').TaskProductProgress['background']; largeDocument?: import('../../core/document/trusted-large-document.ts').LargeDocumentProgress; syncScan?: import('../../../shared/task-progress.ts').TaskProductProgress['syncScan']; page?: { slug: string; title: string; type: string }; event?: Parameters<import('./progress-adapter').TaskProgressAdapter['event']>[0]; phases?: string[]; scope?: { name: string; index: number; total: number } }
   | { type: 'rpc'; id: number; method: string; args: unknown[]; scope?: number }
   | { type: 'maintenance'; value: import('../../../shared/maintenance-progress').MaintenanceRoundProgress }
@@ -92,3 +93,11 @@ export type TaskWorkerMessage =
   | { type: 'log'; text: string }
   | { type: 'result'; result: Record<string, unknown> }
   | { type: 'error'; error: string; result?: Record<string, unknown> };
+
+export type TaskWorkerReply = { id: number; error?: string; value?: unknown };
+
+export type TaskWorkerCommand =
+  | { type: 'start'; task: ProductTask; kind: import('../../core/engine.ts').BrainEngine['kind']; ownerJobId: number; ownerToken?: string | null; constrained: boolean; skipBudget: boolean }
+  | { type: 'cancel'; reason: string }
+  | { type: 'resource-pressure'; constrained: boolean }
+  | ({ type: 'reply' } & TaskWorkerReply);

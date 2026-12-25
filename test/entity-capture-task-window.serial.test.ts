@@ -38,9 +38,11 @@ beforeAll(async()=>{
     const toolName=nativeToolName??(requestText.includes('Use only these definitions:')
       ?['brain_capture_entities','brain_complete_ingest'].find(name=>requestText.includes(name))
       :undefined);
-    if(!toolName)throw new Error(`entity capture request did not expose a completion tool: ${requestText.slice(0,500)}`);
+    const schema=body.response_format?.json_schema?.schema;
+    const singlePass=!!(schema?.properties?.entities?.items?.properties?.facts && schema.properties.relations && schema.properties.timeline_entries)
+      || (requestText.includes('只输出一个 JSON 对象')&&requestText.includes('timeline_entries'));
+    if(!toolName&&!singlePass)throw new Error(`entity capture request did not expose a completion tool or schema: ${requestText.slice(0,500)}`);
     const args={entities:[],relations:[],no_entities:true};
-    const singlePass=requestText.includes('只输出一个 JSON 对象')&&requestText.includes('timeline_entries');
     const output=nextCapture??{...args,timeline_entries:[]};nextCapture=null;
     const choice=singlePass
       ?{index:0,finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(output)}}
@@ -113,9 +115,9 @@ test('产品深度整理只识别四类实体，相同正文与备份只提交�
   const done=(await runtime.getRun(submitted.id))!;
   expect(done.status,done.error??JSON.stringify(done.result)).toBe('completed');
   expect(requests-before).toBe(1);
-  expect(prompts[before]).toContain('person、company、organization、project');
-  expect(prompts[before]).not.toContain('person、company、organization、project、concept');
-  expect(JSON.parse(prompts[before]!).tools).toBeUndefined();
+  const request=JSON.parse(prompts[before]!);
+  expect(request.response_format.json_schema.schema.properties.entities.items.properties.type.enum).toEqual(['person','company','organization','project']);
+  expect(request.tools).toBeUndefined();
 },120000);
 
 test('产品任务一次提取补充旧项目并新建人员，重复维护不再请求模型',async()=>{

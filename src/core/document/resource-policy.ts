@@ -1,7 +1,7 @@
 import {cpus,freemem,totalmem} from 'node:os';
 import {setTimeout as wait} from 'node:timers/promises';
 import {memoryPressure,type MemorySample} from '../../../shared/memory-budget.ts';
-import {MAX_STREAMED_OFFICE_BYTES} from '../../../shared/document-limits.ts';
+import {MAX_STREAMED_OFFICE_BYTES,MAX_OFFICE_EXPANDED_BYTES,MAX_DOCUMENT_TEXT_BYTES} from '../../../shared/document-limits.ts';
 
 const mib=1024**2;
 export interface DocumentResourceSample extends MemorySample {cpuBusyRatio?:number|null}
@@ -12,23 +12,26 @@ export function documentResourcePlan(sample:DocumentResourceSample){
   const workingBudget=Math.min(pressure.budgetBytes,Math.max(256*mib,available/2));
   return {waiting:pressure.level==='critical',reason:pressure.reason,concurrency:constrained?1:2,batchSize:constrained?16:100,rows:constrained?32:200,
     delayMs:constrained?50:0,maxFileBytes:Math.min(MAX_STREAMED_OFFICE_BYTES,Math.max(64*mib,workingBudget/8)),
-    maxExpandedBytes:Math.min(1024*mib,Math.max(128*mib,workingBudget/4)),
-    maxTextBytes:Math.min(64*mib,Math.max(8*mib,workingBudget/32)),maxRecordBytes:16*mib};
+    maxExpandedBytes:Math.min(MAX_OFFICE_EXPANDED_BYTES,Math.max(128*mib,workingBudget/4)),
+    maxTextBytes:Math.min(MAX_DOCUMENT_TEXT_BYTES,Math.max(8*mib,workingBudget/32)),maxRecordBytes:16*mib};
 }
 export function sampleDocumentResources():DocumentResourceSample{
   return {bytes:process.memoryUsage().rss,availableBytes:freemem(),totalBytes:totalmem()};
 }
 export function officeFileSizeLimit(path=''){
+  if(/\.xls[xm]$/i.test(path))return MAX_STREAMED_OFFICE_BYTES;
   const dynamic=documentResourcePlan(sampleDocumentResources()).maxFileBytes;
   return /\.(?:doc|ppt|wps|xls)$/i.test(path)?Math.min(50*mib,dynamic):dynamic;
 }
-export interface DocumentRuntimeOptions {signal?:AbortSignal;sample?:()=>DocumentResourceSample|Promise<DocumentResourceSample>}
+export class SheetWindowDeferred extends Error {}
+export interface DocumentRuntimeOptions {afterSheetBatch?:()=>Promise<void>;signal?:AbortSignal;sample?:()=>DocumentResourceSample|Promise<DocumentResourceSample>}
 export class DocumentRuntime {
   private work=0;
   private cpu?:{idle:number;total:number};
   private concurrencyCeiling:number|null=null;
   plan=documentResourcePlan(sampleDocumentResources());
   constructor(private options:DocumentRuntimeOptions={}){}
+  async afterSheetBatch(){await this.options.afterSheetBatch?.();}
   get signal(){return this.options.signal;}
   async checkpoint(force=false){
     this.signal?.throwIfAborted();

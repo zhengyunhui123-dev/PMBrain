@@ -54,10 +54,11 @@ for (const databaseReady of [true, false]) test(`HTTP workbench sends two real g
   };
   try {
     configureGateway({ generative_enabled: true, chat_model: 'service-test:local', env: {}, base_urls: { 'service-test': `${modelServer.url}v1` } });
-    const thread = await request('/conversations', { knowledge: false });
+    const knowledge = !databaseReady;
+    const thread = await request('/conversations', { knowledge });
     let result: any;
     for (const text of ['我喜欢蓝色', '我喜欢什么颜色？']) {
-      await request(`/conversations/${thread.id}/messages`, { text, knowledge: false });
+      await request(`/conversations/${thread.id}/messages`, { text });
       for (let i = 0; i < 100; i++) { result = await request(`/conversations/${thread.id}`); if (result.messages.at(-1).status !== 'running') break; await Bun.sleep(10); }
       expect(result.messages.at(-1).status).toBe('complete');
     }
@@ -72,7 +73,9 @@ for (const databaseReady of [true, false]) test(`HTTP workbench sends two real g
     expect(visible[2]).toContain('我喜欢什么颜色？');
     expect(result.messages.at(-1).text).toBe('你喜欢蓝色');
     expect(result.messages.at(-1).modelName).toBe('service-test:local · 当前普通模型');
-    expect(result.messages.at(-1).knowledge).toBe('off');
+    expect(result.knowledge).toBe(knowledge);
+    expect(result.messages.at(-1).knowledge).toBe(knowledge ? 'none' : 'off');
+    if (knowledge) expect(result.messages.at(-1).contextNote).toContain('这次没能检索知识库');
     expect((await fetch(`${base}/conversations/${thread.id}?emptyOnly=true`, { method: 'DELETE' })).status).toBe(400);
     expect((await request(`/conversations/${thread.id}`)).messages).toHaveLength(4);
     const empty = await request('/conversations', { knowledge: false });

@@ -150,6 +150,20 @@ describe('Office import', () => {
     expect(text).toContain('Quarterly risk report');
   });
 
+  test('reads prefixed Excel sheets, relationships, shared and inline text', async () => {
+    const file = join(tmp, 'prefixed.xlsx');
+    const zip = new JSZip();
+    zip.file('xl/workbook.xml', '<x:workbook xmlns:x="urn:test" xmlns:r="urn:rels"><x:sheets><x:sheet name="预警" r:id="R7"/></x:sheets></x:workbook>');
+    zip.file('xl/_rels/workbook.xml.rels', '<p:Relationships xmlns:p="urn:rels"><p:Relationship Id="R7" Target="/xl/worksheets/custom.xml"/></p:Relationships>');
+    zip.file('xl/sharedStrings.xml', '<x:sst xmlns:x="urn:test"><x:si><x:t>企业名称</x:t></x:si></x:sst>');
+    zip.file('xl/worksheets/custom.xml', '<s:worksheet xmlns:s="urn:test"><s:sheetData><s:row r="1"><s:c r="A1" t="s"><s:v>0</s:v></s:c></s:row><s:row r="2"><s:c r="A2" t="inlineStr"><s:is><s:t>测试企业</s:t></s:is></s:c></s:row></s:sheetData></s:worksheet>');
+    writeFileSync(file, await zip.generateAsync({type:'uint8array'}));
+    const text = await extractOfficeText(file);
+    expect(text).toContain('预警');
+    expect(text).toContain('企业名称');
+    expect(text).toContain('测试企业');
+  });
+
   test('extracts worksheet rows from an Excel file', async () => {
     const filePath = join(tmp, 'plan.xlsx');
     writeXlsx(filePath);

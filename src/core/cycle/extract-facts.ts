@@ -34,7 +34,7 @@
 import type { BrainEngine } from '../engine.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
-import { FACTS_FENCE_BEGIN, parseFactsFence } from '../facts-fence.ts';
+import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence } from '../facts-fence.ts';
 import { extractFactsFromFenceText } from '../facts/extract-from-fence.ts';
 import {
   runPhantomRedirectPass,
@@ -146,29 +146,17 @@ export async function runExtractFacts(
   // an entity_slug whose page was never materialized; those rows cannot be
   // repaired by re-running the already-completed migration and must not jam
   // every later Dream cycle.
-  const legacy = await engine.executeRaw<{ n: string }>(
-    `SELECT COUNT(*) AS n
-       FROM facts f
-      WHERE f.row_num IS NULL
-        AND f.entity_slug IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM pages p
-           WHERE p.source_id = f.source_id
-             AND p.slug = f.entity_slug
-             AND p.deleted_at IS NULL
-        )`,
+  const legacy = await engine.executeRaw<{ slug: string; n: string }>(
+    `SELECT p.slug, COUNT(*) AS n
+       FROM facts f JOIN pages p ON p.source_id=f.source_id
+         AND (p.slug=f.entity_slug OR p.slug=f.source_markdown_slug)
+      WHERE f.source_id=$1 AND p.deleted_at IS NULL AND f.row_num IS NULL
+        AND NOT (f.source_markdown_slug IS NULL AND (
+          f.source IN ('PMBrain 外部会话 / Hook','PMBrain 外部会话 / MCP')
+          OR f.source LIKE 'PMBrain 知识助手 / %'))
+      GROUP BY p.slug`, [sourceId],
   );
-  const legacyCount = parseInt(legacy[0]?.n ?? '0', 10);
-  result.legacyRowsPending = legacyCount;
-  if (legacyCount > 0) {
-    result.guardTriggered = true;
-    result.warnings.push(
-      `extract_facts: ${legacyCount} legacy v0.31 fact rows with live backing pages pending fence backfill. ` +
-      `Run \`gbrain apply-migrations --yes\` to complete v0_32_2 before this phase ` +
-      `can safely reconcile fence → DB.`,
-    );
-    return result;
-  }
+  const protectedSlugs = new Set(legacy.map(row => row.slug));
 
   // ── v0.35.5: phantom-redirect pre-pass ──────────────────────────
   //
@@ -180,7 +168,7 @@ export async function runExtractFacts(
   // IS NOT NULL` so a half-redirected page (soft-deleted, .md still on
   // disk) won't be re-redirected.
   let phantomResult: PhantomPassResult = emptyPhantomPassResult();
-  if (opts.brainDir) {
+  if (opts.brainDir && !protectedSlugs.size) {
     try {
       phantomResult = await runPhantomRedirectPass(
         engine,
@@ -234,9 +222,29 @@ export async function runExtractFacts(
   }
 
   // ── Reconcile each page ───────────────────────────────────────
-  for (const slug of slugs) {
+  const targets = new Set(slugs);
+  result.legacyRowsPending = legacy.reduce((n,row) => n + (targets.has(row.slug) ? Number(row.n) : 0), 0);
+  if (result.legacyRowsPending) {
+    result.guardTriggered = true;
+    result.warnings.push('Protected legacy facts on affected pages. Review v0_32_2 before running apply-migrations.');
+  }
+  let candidates: Set<string> | undefined;
+  if (opts.slugs && targets.size > 30) {
+    const rows = await engine.executeRaw<{slug:string; needed:boolean}>(
+      `SELECT p.slug, (strpos(p.compiled_truth,$3)>0 OR strpos(p.compiled_truth,$4)>0
+          OR strpos(p.timeline,$3)>0 OR EXISTS (
+            SELECT 1 FROM facts f WHERE f.source_id=p.source_id AND f.source_markdown_slug=p.slug
+          )) AS needed
+       FROM pages p WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.slug=ANY($2::text[])`,
+      [sourceId, [...targets], FACTS_FENCE_BEGIN, FACTS_FENCE_END],
+    );
+    candidates = new Set(rows.filter(row=>row.needed).map(row=>row.slug));
+  }
+  for (const slug of targets) {
+    if (protectedSlugs.has(slug)) continue;
     if (isAborted(opts.signal)) break;
     result.pagesScanned += 1;
+    if (candidates && !candidates.has(slug)) continue;
 
     const page = await engine.getPage(slug, { sourceId });
     if (!page) {

@@ -166,3 +166,27 @@ test('sidecar ready 后再扫到旧 schema ready 日志，不会重新显示数�
   expect(revived?.title ?? '').not.toContain('数据库升级完成');
   expect(revived?.title ?? '').not.toContain('正在升级知识库');
 });
+
+test('备份交接按锁目录实际释放时间继续，不主动清锁', async () => {
+  const {waitForBackupLockRelease} = await import('../src/main/startup/post-upgrade-startup.js');
+  const {mkdtempSync, mkdirSync, rmSync, existsSync} = await import('node:fs');
+  const {join} = await import('node:path');
+  const {tmpdir} = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'pmbrain-handoff-'));
+  const lock = join(dir, '.gbrain-lock');
+  try {
+    for (const releaseAt of [0, 1, 3, 30, 31]) {
+      if (releaseAt) mkdirSync(lock);
+      let elapsed = 0;
+      await waitForBackupLockRelease(dir, async ms => {
+        expect(existsSync(lock)).toBe(true);
+        elapsed += ms;
+        if (elapsed === releaseAt * 50) rmSync(lock, {recursive:true});
+      });
+      expect(elapsed).toBe(Math.min(releaseAt * 50, POST_UPGRADE_SETTLE_MS));
+      expect(existsSync(lock)).toBe(releaseAt > 30);
+    }
+  } finally {
+    rmSync(dir, {recursive:true, force:true});
+  }
+});

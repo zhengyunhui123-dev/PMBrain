@@ -221,7 +221,7 @@ export function isWindowsReleaseAtLeast(current: string, minimum: string): boole
 function sha256File(path: string): Promise<string> {
   return new Promise((resolveHash, reject) => {
     const hash = createHash('sha256');
-    const input = createReadStream(path);
+    const input = createReadStream(path, { highWaterMark: 1024 * 1024 });
     input.on('error', reject);
     input.on('data', chunk => hash.update(chunk));
     input.on('end', () => resolveHash(hash.digest('hex')));

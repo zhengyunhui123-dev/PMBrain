@@ -172,8 +172,8 @@ ${acknowledged.length?acknowledged.map(entity=>`${entity.sourceId}:${entity.slug
 
 已有实体列表只用于查重。只有名称或已知别名确实出现在下面的原文中，才可提交该实体。title 使用原文名称，slug 只用于标识。只提交必要的新事实。no_entities 仅在实体、复用、关系和时间线全部为空时为 true。
 
-格式：{"entities":[{"slug":"projects/准确标识","content":"---\\ntitle: 原文名称\\ntype: project\\n---\\n新增事实 [Source: ${page.slug}]"}],"reused_entities":["people/已有标识"],"relations":[{"from":"已有或新实体标识","to":"已有或新实体标识","link_type":"mentions","evidence":"原文中同时包含两端名称的逐字证据"}],"timeline_entries":[{"slug":"实体标识","date":"YYYY-MM-DD","summary":"原文有据的事件"}],"no_entities":false}。
-entities 只填写有新增事实的实体，已有实体使用准确标识，程序合并旧事实与人工内容；无新增事实的已有实体放入 reused_entities。只允许 person、company、organization、project，人物使用 people/，公司和组织都使用 companies/，项目使用 projects/；不得使用 organizations/。无法确认身份时不要猜测合并。每条事实保留本资料出处，关系不能凭共现编造。时间线只用本段原文明确出现的完整日期；没有则返回空数组。没有实体时返回空数组并设置 no_entities:true。不能遗漏本段符合条件的实体和关系；无法完整输出时设置 has_more:true，程序会保留未完成状态。
+格式：{"entities":[{"slug":"projects/准确标识","title":"原文名称","type":"project","facts":["新增事实"]}],"reused_entities":["people/已有标识"],"relations":[{"from":"已有或新实体标识","to":"已有或新实体标识","link_type":"mentions","evidence":"原文中同时包含两端名称的逐字证据"}],"timeline_entries":[{"slug":"实体标识","date":"YYYY-MM-DD","summary":"原文有据的事件"}],"no_entities":false}。
+entities 只填写有新增事实的实体，已有实体使用准确标识，程序合并旧事实与人工内容；无新增事实的已有实体放入 reused_entities。只允许 person、company、organization、project，人物使用 people/，公司和组织都使用 companies/，项目使用 projects/；不得使用 organizations/。无法确认身份时不要猜测合并。出处由程序添加，关系不能凭共现编造。时间线只用本段原文明确出现的完整日期；没有则返回空数组。没有实体时返回空数组并设置 no_entities:true。不能遗漏本段符合条件的实体和关系；无法完整输出时设置 has_more:true，程序会保留未完成状态。
 
 资料正文
 ---
@@ -262,15 +262,17 @@ export async function selectEntityCaptureCandidates(
     page_id: number;
     body_bytes:number;
     revision:string;
+    source_incarnation:string;
   }>(
-    `SELECT slug, source_id, title, ${options.metadataOnly?"''::text AS compiled_truth":'compiled_truth'},pages.id AS page_id,octet_length(compiled_truth) AS body_bytes,knowledge_revision::text revision
-       FROM pages
+    `SELECT slug, source_id, title, ${options.metadataOnly?"''::text AS compiled_truth":'compiled_truth'},pages.id AS page_id,octet_length(compiled_truth) AS body_bytes,knowledge_revision::text revision, source_incarnation
+       FROM pages JOIN (SELECT id AS source_key, incarnation::text AS source_incarnation FROM sources WHERE NOT archived) active_sources ON source_key=pages.source_id
       WHERE deleted_at IS NULL
         AND COALESCE(pages.chunker_version,0)>=0
+        AND COALESCE(frontmatter->>'private','false')<>'true'
+        AND COALESCE(frontmatter->>'visibility','world')<>'private'
         AND ($1::text IS NULL OR source_id = $1)
         AND ($3::text[] IS NULL OR slug=ANY($3::text[]))
         AND ($4::int IS NULL OR pages.id>$4)
-        AND source_id IN (SELECT id FROM sources WHERE NOT archived)
         AND COALESCE(type, '') NOT IN ('person', 'company', 'organization', 'entity', 'concept', 'project')
         AND slug NOT LIKE 'people/%'
         AND slug NOT LIKE 'companies/%'
@@ -283,12 +285,8 @@ export async function selectEntityCaptureCandidates(
       ORDER BY ${options.limit ? 'pages.id' : 'pages.updated_at DESC, source_id, slug'} LIMIT $5`,
     [sourceId ?? null, MIN_BODY_CHARS,options.slugs??null,options.afterPageId??null,options.limit??null],
   );
-  let sourceRows:Array<{id:string;incarnation:string}>=[];
-  try{sourceRows=await engine.executeRaw('SELECT id,incarnation::text AS incarnation FROM sources');}
-  catch(error){if((error as {code?:string}).code!=='42P01')throw error;}
-  const incarnations=new Map(sourceRows.map(row=>[row.id,row.incarnation]));
   return rows.map(row => ({
-    pageId:row.page_id,sourceIncarnation:incarnations.get(row.source_id??'default'),
+    pageId:row.page_id,sourceIncarnation:row.source_incarnation,
     slug: row.slug,
     sourceId: row.source_id ?? 'default',
     title: row.title?.trim() || row.slug,
@@ -313,6 +311,9 @@ export async function loadCaptureEntityIndex(
        FROM pages
       WHERE deleted_at IS NULL
         AND type = ANY($1::text[])
+        AND COALESCE(frontmatter->>'private','false')<>'true'
+        AND COALESCE(frontmatter->>'visibility','world')<>'private'
+        AND source_id IN (SELECT id FROM sources WHERE NOT archived)
         AND ($2::text IS NULL OR source_id = $2 OR source_id = 'default')
       ORDER BY source_id, slug`,
     [[...CAPTURE_ENTITY_TYPES], sourceId ?? null],
@@ -354,25 +355,30 @@ async function persistCaptureAliases(engine: BrainEngine, planned: Array<{ entit
   }
 }
 
-async function storedEntityNeighbors(engine: BrainEngine, pageId: number, sourceId: string, types: string[]): Promise<Array<{ slug: string; source_id: string }>> {
+export async function storedEntityNeighbors(engine: BrainEngine, pageId: number, sourceId: string, types: string[]): Promise<Array<{ slug: string; source_id: string }>> {
   try {
     return await engine.executeRaw<{ slug: string; source_id: string }>(
-      `WITH probe AS (
-         SELECT embedding FROM content_chunks WHERE page_id = $1 AND embedding IS NOT NULL LIMIT 1
+      `WITH ranked AS (
+         SELECT c.embedding,c.model,row_number() OVER (ORDER BY c.chunk_index) AS pos,count(*) OVER () AS n
+         FROM content_chunks c JOIN pages original ON original.id=c.page_id
+         WHERE c.page_id=$1 AND original.source_id=$4 AND original.deleted_at IS NULL AND c.embedding IS NOT NULL
+           AND COALESCE(original.frontmatter->>'private','false')<>'true'
+           AND COALESCE(original.frontmatter->>'visibility','world')<>'private'
+       ), probe AS MATERIALIZED (
+         SELECT embedding,model FROM ranked WHERE pos IN (1,(n+1)/2,n)
        )
-       SELECT p.slug, p.source_id
-         FROM content_chunks ent
-         JOIN pages p ON p.id = ent.page_id
-         JOIN probe ON true
-        WHERE p.deleted_at IS NULL
-          AND ent.page_id <> $1
-          AND ent.embedding IS NOT NULL
-          AND p.type = ANY($2::text[])
-          AND p.source_id = ANY($3::text[])
-          AND (ent.embedding <=> probe.embedding) <= 0.45
-        ORDER BY ent.embedding <=> probe.embedding
+       SELECT p.slug,p.source_id
+       FROM pages p JOIN sources s ON s.id=p.source_id AND NOT s.archived
+       JOIN content_chunks ent ON ent.page_id=p.id AND ent.embedding IS NOT NULL
+       JOIN probe ON probe.model IS NOT DISTINCT FROM ent.model
+       WHERE p.deleted_at IS NULL AND p.id<>$1 AND p.type=ANY($2::text[]) AND p.source_id=ANY($3::text[])
+         AND COALESCE(p.frontmatter->>'private','false')<>'true'
+         AND COALESCE(p.frontmatter->>'visibility','world')<>'private'
+       GROUP BY p.source_id,p.slug
+       HAVING min(ent.embedding <=> probe.embedding)<=0.45
+       ORDER BY min(ent.embedding <=> probe.embedding),p.source_id,p.slug
         LIMIT 8`,
-      [pageId, types, [sourceId, 'default']],
+      [pageId, types, [sourceId, 'default'],sourceId],
     );
   } catch {
     return [];
@@ -475,7 +481,7 @@ async function linkNewCaptureEntities(
   return {mention:mention.created,...repaired};
 }
 
-async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>):Promise<{ner:number;extracted:number;slugs:string[]}>{
+export async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>):Promise<{ner:number;extracted:number;slugs:string[]}>{
   const groups=new Map<string,Set<string>>();
   for(const ref of refs){const slugs=groups.get(ref.sourceId)??new Set<string>();slugs.add(ref.slug);groups.set(ref.sourceId,slugs);}
   const { extractNerLinks } = await import('../extract-ner.ts');
@@ -488,6 +494,12 @@ async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpt
       const { runMentionPass }=await import('../mentions/pass.ts');
       const settled=await runMentionPass(engine,{sourceId,slugs,signal:opts.signal});
       if(settled.state==='failed')throw new Error(settled.error);
+      if(opts.roundWork && !opts.dryRun && sourceId===(opts.sourceId??'default')){
+        const {repairVerifiedOrigins}=await import('../pmbrain-adapters/verified-origins.ts');
+        extracted+=await repairVerifiedOrigins(engine,sourceId,{
+          entitySlugs:slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase,deadlineAtMs:opts.roundWork.deadlineAtMs,
+        });
+      }
     }catch(error){
       await engine.executeRaw('UPDATE page_mention_state SET mention_revision=NULL WHERE page_id IN (SELECT id FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]))',[sourceId,slugs]);
       throw error;
@@ -568,7 +580,8 @@ export async function runPhaseCaptureEntities(
 ): Promise<PhaseResult> {
   const captureStartedAt = Date.now();
   throwIfAborted(opts.signal, '[dream] capture entities');
-  const selected: EntityCaptureCandidate[] = [];
+  const candidates: EntityCaptureCandidate[] = [];
+  const requested = opts.slugs && new Set(opts.slugs);
   let afterPageId = 0;
   for (;;) {
     throwIfAborted(opts.signal, '[dream] capture candidate planning');
@@ -577,12 +590,11 @@ export async function runPhaseCaptureEntities(
     }
     if(opts.slugs?.length===0)break;
     const batch = await selectEntityCaptureCandidates(engine, opts.sourceId, { metadataOnly: true, slugs: opts.slugs, afterPageId, limit: 100 });
-    selected.push(...batch.filter(page=>!excludedEntityCapturePath(page.slug)));
+    for (const page of batch) if ((!requested || requested.has(page.slug)) && !excludedEntityCapturePath(page.slug)) candidates.push(page);
     if (batch.length < 100) break;
     afterPageId = Number(batch.at(-1)!.pageId);
     await opts.yieldDuringPhase?.();
   }
-  const candidates = opts.slugs ? selected.filter(page=>opts.slugs!.includes(page.slug)) : selected;
   if (candidates.length === 0) {
     opts.onProgress?.({done:0,total:0,remaining:0,active:0,unit:'分块',elapsed_ms:Date.now()-captureStartedAt});
     return phaseResult('ok', '没有需要识别实体的资料', {
@@ -836,6 +848,7 @@ export async function runPhaseCaptureEntities(
   let failureStop = false;
   let fatalFailure=false;
   let windowDeferred=false,windowStartedAt=0,windowAdmissions=0;
+  let submittedIncomplete=0;
   const pageFailures:Array<{slug:string;sourceId:string;reason:string;stage:string;kind:CaptureStopReason;input_tokens:number;output_tokens:number;input_limit:number;output_limit:number;model_output_limit:number|null;turn_timeout_ms:number;job_timeout_ms:number}>=[];
   let failureReason: CaptureStopReason = 'failure';
   let budgetStop: 'cost' | null = null;
@@ -939,6 +952,7 @@ export async function runPhaseCaptureEntities(
       if (opts.roundWork && windowReached()) { windowDeferred = true; break; }
       if(stopState()){budgetStop='cost';break;}
       const beforeIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
+      let indexRead: Promise<CaptureEntityBrief[]> | undefined;
       const batchEnd = Math.min(candidates.length, cursor + batchSize);
       const references=candidates.slice(cursor,batchEnd);
       const batch:PendingPage[]=[];
@@ -964,7 +978,9 @@ export async function runPhaseCaptureEntities(
         let submittedForPage = 0;
         let completedForPage = 0;
         let pageStopped = false;
-        const entityIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
+        const index = indexRead ??= loadCaptureEntityIndex(engine, opts.sourceId);
+        const entityIndex = await index;
+        if (indexRead === index) indexRead = undefined;
         const neighborKeys = new Set((item.page.pageId == null ? [] : await storedEntityNeighbors(
           engine,
           item.page.pageId,
@@ -1168,7 +1184,8 @@ export async function runPhaseCaptureEntities(
           });
         },{signal:opts.signal,shouldStop:()=>pageStopped||!!budgetStop||fatalFailure||windowDeferred,sizeOf:planned=>planned.length*3,getConcurrency});
         if (submittedForPage > 0) pagesSubmitted += 1;
-        if (!budgetStop && completedForPage === item.chunks.length) {
+        if (submittedForPage > 0 && completedForPage !== item.chunks.length) submittedIncomplete++;
+        if (completedForPage === item.chunks.length) {
           pagesProcessed++;
           if (prioritySlugs.has(item.page.slug)) freshProcessed++;
           manifestPages.get(manifestId(item.page))!.complete=true;
@@ -1231,6 +1248,8 @@ export async function runPhaseCaptureEntities(
     if(relationError)pagesProcessed=0;
     const failedPages = failedPageSlugs.size;
     const pagesRemaining = candidates.length-candidatesPlanned+pendingPageCount-pagesProcessed;
+    const failedOrPartial = relationError ? pagesSubmitted : submittedIncomplete;
+    const roundExpired = !!opts.roundWork && Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity);
     const entitiesCreated = createdEntityRefs.size;
     const [toolLinks]=executedChildIds.length ? await engine.executeRaw<{n:number}>(`SELECT COALESCE(sum((o->>'ingest_links_created')::int),0)::int n FROM
       (SELECT CASE WHEN jsonb_typeof(output)='string' THEN (output #>> '{}')::jsonb ELSE output END o FROM subagent_tool_executions WHERE job_id=ANY($1::int[]) AND status='complete'
@@ -1311,7 +1330,11 @@ export async function runPhaseCaptureEntities(
       cost_cap_cny: costCapCny,
       budget_stop: budgetStop,
       stop_reason: stopReason,
-      window_deferred:stopReason==='window',
+      window_deferred:stopReason==='window' && !roundExpired,
+      ...(opts.roundWork && {
+        pages_submitted_incomplete:failedOrPartial,
+        pages_not_submitted:Math.max(0,pagesRemaining-failedOrPartial),
+      }),
       report_line: reportLine,
       ollama,
       entities_written: entitiesCreated,

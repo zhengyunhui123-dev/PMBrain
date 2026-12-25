@@ -1,6 +1,6 @@
 import { FALLBACK_CONTEXT_TOKENS, toolContextHistory, type ContextPolicy, type WorkbenchMessage,type WorkbenchCitation } from '../../../shared/workbench';
 import { ATTACHMENT_PROMPT_CAP } from './attachments';
-import { estimateEmbedTokens } from '../../core/chunkers/token-estimate';
+import { estimateEmbedTokens, embedTokenFloor } from '../../core/chunkers/token-estimate';
 
 export { FALLBACK_CONTEXT_TOKENS };
 export const OUTPUT_RESERVE_TOKENS = 4_096;
@@ -19,24 +19,40 @@ export function conversationContext(messages: WorkbenchMessage[]): WorkbenchMess
   return result;
 }
 
-export function conversationCitations(messages:readonly WorkbenchMessage[]):WorkbenchCitation[]{
-  const citations:WorkbenchCitation[]=[];
-  for(const message of messages)if(message.status==='complete')for(const citation of message.citations??[]){
-    if(!citations.some(item=>item.sourceId===citation.sourceId&&item.slug===citation.slug))citations.push({...citation});
-  }
-  return citations;
+function citationKey(item: WorkbenchCitation) {
+  return typeof item.sourceId === 'string' ? `${item.sourceId.length}:${item.sourceId}${item.slug}` : `${item.sourceId}:${item.slug}`;
 }
 
-export function referenceProjection(message:WorkbenchMessage,citations:readonly WorkbenchCitation[]):WorkbenchMessage{
-  if(message.role!=='assistant'||!message.citations?.length)return message;
-  const references=new Map(message.citations.map((source,index)=>[index+1,citations.findIndex(item=>item.sourceId===source.sourceId&&item.slug===source.slug)+1]));
-  const remap=(index:number)=>references.get(index)||index;
+export function conversationCitations(messages: readonly WorkbenchMessage[]): WorkbenchCitation[] {
+  const unique = new Map<string, WorkbenchCitation>();
+  for (const message of messages) if (message.status === 'complete') for (const item of message.citations ?? []) {
+    const key = citationKey(item);
+    if (!unique.has(key)) unique.set(key, { ...item });
+  }
+  return [...unique.values()];
+}
+
+export function projectReferences(messages: readonly WorkbenchMessage[], citations: readonly WorkbenchCitation[]) {
+  const catalog = [...citations];
+  const numbers = new Map<string, number>();
+  for (let i = catalog.length - 1; i >= 0; i--) numbers.set(citationKey(catalog[i]!), i + 1);
+  return messages.map(message => projectMessage(message, catalog, numbers));
+}
+
+export function referenceProjection(message: WorkbenchMessage, citations: readonly WorkbenchCitation[]): WorkbenchMessage {
+  return projectReferences([message], citations)[0]!;
+}
+
+function projectMessage(message: WorkbenchMessage, citations: WorkbenchCitation[], numbers: ReadonlyMap<string, number>): WorkbenchMessage {
+  if (message.role !== 'assistant' || !message.citations?.length) return message;
+  const references = message.citations.map(item => numbers.get(citationKey(item)));
+  const remap = (index: number) => references[index - 1] ?? index;
   const text=message.text.replace(/\[(\d+)\]/g,(_raw,key)=>`[${remap(Number(key))}]`);
   const toolCalls=message.toolCalls?.map(call=>{
     if(!call.output)return call;
     try{const value=JSON.parse(call.output);if(typeof value.citation==='number')value.citation=remap(value.citation);for(const row of value.results??[])if(typeof row.citation==='number')row.citation=remap(row.citation);return {...call,output:JSON.stringify(value)};}catch{return call;}
   });
-  return {...message,text,toolCalls,citations:[...citations]};
+  return {...message,text,toolCalls,citations};
 }
 
 export function estimateTokens(text: string): number {
@@ -54,6 +70,10 @@ export function estimateTokens(text: string): number {
     cachedCharacters += text.length;
   }
   return tokens;
+}
+
+export function exceedsTokenBudget(text: string, limit: number): boolean {
+  return (text.length > limit && embedTokenFloor(text) > limit) || estimateTokens(text) > limit;
 }
 
 export function messageTokens(message: WorkbenchMessage): number {
@@ -94,7 +114,8 @@ export function planContext(messages: WorkbenchMessage[], policy: ContextPolicy,
   const maxMessages = Math.max(2, policy.maxMessages);
   const recent: WorkbenchMessage[] = [];
   let tokens = 0;
-  for (const message of [...complete].reverse()) {
+  for (let i = complete.length - 1; i >= 0; i--) {
+    const message = complete[i]!;
     const cost = messageTokens(message);
     if (recent.length > 0 && (recent.length >= maxMessages || tokens + cost > budget)) break;
     recent.unshift(message);
@@ -103,7 +124,7 @@ export function planContext(messages: WorkbenchMessage[], policy: ContextPolicy,
   }
   while (recent[0]?.role === 'assistant') recent.shift();
   if (!recent.length) {
-    const latestUser = [...complete].reverse().find(message => message.role === 'user');
+    const latestUser = complete.findLast(message => message.role === 'user');
     if (latestUser) recent.push(latestUser);
   }
   const recentIds = new Set(recent.map(message => message.id));

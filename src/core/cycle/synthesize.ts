@@ -67,6 +67,7 @@ import { combineAbortSignals, throwIfAborted } from '../abort-check.ts';
 import {
   buildTriageMapBlock as buildStructuredTriageMapBlock,
   DEFAULT_TRIAGE_THRESHOLD,
+  VerdictTimeoutError,
   runTriagePass as runStructuredTriagePass,
 } from './structured-triage.ts';
 export {
@@ -374,7 +375,7 @@ export async function runPhaseSynthesize(
       if (cooldown.active) {
         return skipped('cooldown_active',
           `synthesize cooled down until ${cooldown.expires_at} (${config.cooldownHours}h cooldown)`,
-          modelDetails);
+          { ...modelDetails, cooldown_until: cooldown.expires_at });
       }
     }
 
@@ -463,6 +464,7 @@ export async function runPhaseSynthesize(
       deferred?: boolean;
     }> = [];
     const structuredVerdicts = new Map<string, DreamVerdict>();
+    let triageTimeouts = 0;
     let triageStats = { judged: 0, cacheHits: 0, unreliable: 0, deferred: 0 };
     // Provider-aware judge client routes through gateway.chat, so any
     // configured provider works (Anthropic, DeepSeek, OpenRouter, Voyage,
@@ -491,9 +493,11 @@ export async function runPhaseSynthesize(
         concurrency: config.triage.concurrency,
         maxMs: opts.roundWork ? Math.max(1, Math.min(config.triage.maxMs || Infinity, (opts.roundWork.deadlineAtMs ?? Infinity) - Date.now())) : config.triage.maxMs,
         maxJudgments: opts.roundWork ? 12 : undefined,
+        deferVerdictTimeout: !!opts.roundWork,
         judge: makeJudgeClient(config.verdictModel, opts.signal,{timeoutMs:config.triage.requestTimeoutMs}),
       }, opts.yieldDuringPhase);
       verdicts = triage.reports;
+      triageTimeouts = triage.reports.filter(item => item.timeout).length;
       triage.byPath.forEach((verdict, path) => structuredVerdicts.set(path, verdict));
       triageStats = {
         judged: triage.judged,
@@ -542,6 +546,10 @@ export async function runPhaseSynthesize(
       if (opts.roundWork && triageStats.deferred) {
         result.status = 'warn';
         result.details.round_synthesis_remaining = triageStats.deferred;
+        if (triageTimeouts) {
+          result.summary = 'conversation triage timed out for ' + triageTimeouts + ' transcript(s)';
+          result.details.round_synthesis_timeouts = triageTimeouts;
+        }
       }
       return result;
     }
@@ -802,7 +810,8 @@ export async function runPhaseSynthesize(
     // Back-compat: writeSummaryPage takes string[] for display; map refs back to slugs.
     const writtenSlugs = writtenRefs.map(r => r.slug);
     const completedJobs = new Set(childOutcomes.filter(item => item.status === 'completed').map(item => item.jobId));
-    if (SUMMARY_SLUG_RE.test(summarySlug) && (!opts.roundWork || completedJobs.size)) {
+    const summaryWritten = SUMMARY_SLUG_RE.test(summarySlug) && (!opts.roundWork || completedJobs.size > 0);
+    if (summaryWritten) {
       await writeSummaryPage(
         engine,
         outputRoot,
@@ -815,15 +824,13 @@ export async function runPhaseSynthesize(
       );
     }
 
-    // Write completion timestamp ON SUCCESS only.
-    if (completedJobs.size > 0 && completedJobs.size === childIds.length) await engine.setConfig('dream.synthesize.last_completion_ts', new Date().toISOString());
-
     const ms = Date.now() - start;
     const submittedTranscripts = attempted - skipReports.length;
     const completedTranscripts = [...transcriptJobs].filter(([, jobs]) => jobs.length > 0 && jobs.every(id => completedJobs.has(id))).map(([transcript]) => transcript);
     const newTranscripts = completedTranscripts.filter(isFresh).length;
     const roundRemaining = worthProcessing.length - attempted + triageStats.deferred + transcriptJobs.size - completedTranscripts.length
       + skipReports.filter(item => item.reason.startsWith('oversize_after_split:')).length;
+    await recordSynthesisCompletion(engine, childIds.length, completedJobs.size, roundRemaining);
     const report = ok(`${completedTranscripts.length}/${submittedTranscripts} transcript(s) synthesized in ${(ms / 1000).toFixed(1)}s`, {
       ...modelDetails,
       transcripts_discovered: rawTranscripts.length,
@@ -831,6 +838,7 @@ export async function runPhaseSynthesize(
       transcripts_processed: completedTranscripts.length,
       ...(opts.roundWork && {
         round_synthesis_remaining: roundRemaining,
+        ...(triageTimeouts ? {round_synthesis_timeouts: triageTimeouts} : {}),
         round_synthesis_fresh: newTranscripts,
         round_synthesis_older: completedTranscripts.length - newTranscripts,
         round_time_reached: Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity),
@@ -852,6 +860,7 @@ export async function runPhaseSynthesize(
       skips: skipReports,
       duplicate_skips: duplicateInputSkips,
       summary_slug: summarySlug,
+      summary_written: summaryWritten,
       verdicts,
     });
     if (opts.roundWork && roundRemaining) report.status = 'warn';
@@ -1005,7 +1014,7 @@ async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
     verdictModel,
     resolvedModel,
     resolvedVerdictModel,
-    cooldownHours: cooldownHoursStr ? Math.max(0, parseInt(cooldownHoursStr, 10) || 12) : 12,
+    cooldownHours: Math.max(0, finiteNumber(cooldownHoursStr, 12)),
     maxPromptTokens,
     maxChunksPerTranscript,
     linkManifest: !(
@@ -1022,6 +1031,14 @@ async function loadSynthConfig(engine: BrainEngine): Promise<SynthConfig> {
       concurrency: Math.max(1, Math.min(16, Math.floor(finiteNumber(triageConcurrencyRaw, 4)))),
     },
   };
+}
+
+export async function recordSynthesisCompletion(
+  engine: Pick<BrainEngine, 'setConfig'>, submitted: number, completed: number, remaining: number,
+): Promise<void> {
+  if (submitted > 0 && completed === submitted && remaining === 0) {
+    await engine.setConfig('dream.synthesize.last_completion_ts', new Date().toISOString());
+  }
 }
 
 async function checkCooldown(
@@ -1132,7 +1149,7 @@ export function makeJudgeClient(verdictModel: string, signal?: AbortSignal,optio
           abortSignal: combineAbortSignals(controller.signal, signal),
         });
       }catch(error){
-        if(controller.signal.aborted&&!signal?.aborted)throw new Error(`verdict_timeout: conversation triage exceeded ${timeoutMs}ms`,{cause:error});
+        if(controller.signal.aborted&&!signal?.aborted)throw new VerdictTimeoutError(`verdict_timeout: conversation triage exceeded ${timeoutMs}ms`,{cause:error});
         throw error;
       } finally {
         clearTimeout(timeout);

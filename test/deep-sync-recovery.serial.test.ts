@@ -17,6 +17,7 @@ import { idleBackground } from './helpers/background-resources';
 import { DEEP_ORGANIZE_STAGES, type DeepStageResult } from '../shared/deep-organize-progress';
 import { pauseSearchOptimize } from '../src/product/tasks/search-optimize-store';
 import { SEARCH_OPTIMIZE_CONFIG } from '../src/product/tasks/search-optimize';
+import { ChatRequestTimeout } from '../src/core/ai/chat-request-runtime';
 import { runPhaseExtractAtoms } from '../src/core/cycle/extract-atoms';
 import { runCycle } from '../src/core/cycle';
 import { planDeepRelations } from '../src/product/tasks/deep-relation-work';
@@ -120,19 +121,33 @@ test('深度整理冻结新旧提炼清单，时间用完不调用模型，其�
     _chat: async () => { window.deadlineAtMs = 0; return chat(); },
   });
   expect(first.details).toMatchObject({ round_fresh_processed: 1, round_older_processed: 0, round_remaining: 83, round_time_reached: true });
+  const requests: string[] = [];
   let quoteCalls = 0;
   const resumed = await runPhaseExtractAtoms(engine, {
     sourceId, _transcripts: [], reuseDuplicateSources: true, requireSourceQuotes: true,
     roundWork: { ...window, deadlineAtMs: Date.now() + 30_000 },
     _chat: async request => {
+      requests.push(String(request.messages.at(-1)?.content));
       quoteCalls++;
       if (quoteCalls === 1) return { ...await chat(), text: JSON.stringify([{ title: '无原文引文', atom_type: 'insight', body: '只有在确实能从资料中逐字找到证据时，才可以保存。', source_quote: '不在原文中的句子。' }]) };
-      expect(String(request.messages.at(-1)?.content)).toContain('逐字复制连续片段');
-      return chat();
+      return { ...await chat(), text: JSON.stringify({atoms:[{title:'回执验证',atom_type:'insight',body:'核查资料配额。',quote_id:2}]}) };
     },
   });
   expect(quoteCalls).toBe(2);
+  expect(requests[1]).toContain('quote_id');
+  const quote = '隔离资料正文用于检验本轮配额和后续处理。';
+  expect(requests[1]).toContain('2 '+JSON.stringify(quote));
+  expect(resumed.details.failures).toEqual([]);
   expect(resumed.details).toMatchObject({ round_fresh_processed: 0, round_older_processed: 1, round_remaining: 82 });
+  const start = firstOlder.length + 1 + quote.length;
+  const saved = await engine.executeRaw("SELECT frontmatter FROM pages WHERE type='atom' AND source_id=$1", [sourceId]);
+  expect(saved).toMatchObject([{frontmatter:{source_slug:firstOlder,source_quote:quote,source_quote_verified:true,source_quote_offset:[start,start+quote.length]}}]);
+  const stamps = await engine.executeRaw("SELECT slug FROM pages WHERE source_id=$1 AND frontmatter->>'atoms_scan_hash'=left(content_hash,16) ORDER BY slug",[sourceId]);
+  expect(stamps.map(row=>row.slug)).toEqual([firstFresh,firstOlder].sort());
+  const again=await runPhaseExtractAtoms(engine,{sourceId,_transcripts:[],reuseDuplicateSources:true,requireSourceQuotes:true,
+    roundWork:{prioritySlugs,atomPlan:window.atomPlan},_chat:async()=>{quoteCalls++;return chat();}});
+  expect(quoteCalls).toBe(2);
+  expect(again.details.pages_remaining).toBe(82);
 }, 120000);
 
 test('快速维护后深度整理只处理增量，连续运行不重新排队未变的普通文档', async () => {
@@ -150,6 +165,7 @@ test('快速维护后深度整理只处理增量，连续运行不重新排队�
     const second = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-reuse', maxPages: 1 })).id);
     expect(second.product?.deep?.scan.unchanged).toBe(3);
     expect((await runtime.files(second.id))?.rows).toHaveLength(1);
+    expect(second.product?.deep?.stages.find(stage=>stage.id==='sync')).toMatchObject({added:0,modified:1,imported:1});
     expect((await engine.getPage('note-0', { sourceId: 'deep-reuse' }))?.compiled_truth).toContain('新增内容');
   } finally { await runtime.close(); }
 }, 600000);
@@ -234,7 +250,7 @@ test('深度整理的同步摘要与文件明细一致，完成检查不等待�
   try {
     const run = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-counts' })).id);
     const files = await runtime.files(run.id);
-    expect(files?.rows).toHaveLength(5);
+    expect(files?.rows,JSON.stringify({scan:run.product?.deep?.scan,counts:run.product?.syncFiles,files:files?.rows,summary:run.product?.deep?.stages})).toHaveLength(5);
     expect(run.product?.syncFiles).toMatchObject({ total: 5, completed: 3, failed: 2, remaining: 0 });
     expect(run.product?.deep?.stages.find(stage => stage.id === 'sync')).toMatchObject({ imported: 3, failed: 2, status: 'partial' });
     expect((await engine.getPage('utf16', { sourceId: 'deep-counts' }))?.compiled_truth).toContain('正确文本');
@@ -395,7 +411,7 @@ test('深度整理让模型纠正矛盾输出，原文无证据的分块隔离�
   try {
     const run = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'repair-capture' })).id);
     expect(corrected).toBe(1);
-    expect(badRequests).toBe(2);
+    expect(badRequests,JSON.stringify({scan:run.product?.deep?.scan,files:(await runtime.files(run.id))?.rows,summary:run.product?.deep?.stages})).toBe(2);
     expect(run.status, run.error ?? '').toBe('completed');
     expect((run.result as { status?: string }).status).toBe('partial');
     expect(run.product?.deep?.stage).toBe('done');
@@ -540,3 +556,354 @@ test('深度整理停止及服务重启后仍保持停止，确认继续时复�
     expect(files?.rows).toHaveLength(12); expect(files?.rows.every(file => file.status === 'completed')).toBe(true);
   } finally { await runtime.close(); await pauseSearchOptimize(engine, false); }
 }, 600000);
+
+test('恢复空字节文件后深度整理只补缺件，第三轮不重复入库', async () => {
+  const repo = join(home,'deep-repaired');
+  mkdirSync(repo);
+  const sourceId='deep-repaired';
+  writeFileSync(join(repo,'good.md'),'# 正常页\n\n正常文件不需重新导入。');
+  const broken=join(repo,'broken.md');
+  writeFileSync(broken,'# 损坏页\n\n含有\x00空字节。');
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES ($1,$2,$3,'{}'::jsonb)",[sourceId,'单文件补导',repo]);
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground});
+  await runtime.start();
+  const next=async()=>{
+    const run=await ended(runtime,(await runtime.submitDream({preset:'full',sourceId})).id);
+    return {sync:run.product?.deep?.stages.find(stage=>stage.id==='sync'),files:(await runtime.files(run.id))?.rows};
+  };
+  try {
+    const first=await next();
+    expect(first.sync).toMatchObject({status:'partial',imported:1,failed:1});
+    expect(first.sync?.detail).toContain('broken.md');
+    expect(first.sync?.detail).toContain('空字节');
+    writeFileSync(broken,'# 恢复页\n\n空字节已修复。');
+    const second=await next();
+    expect(second.sync).toMatchObject({status:'completed',imported:1,failed:0});
+    expect(second.files).toHaveLength(1);
+    expect((await engine.getPage('broken',{sourceId}))?.compiled_truth).toContain('空字节已修复');
+    const third=await next();
+    expect(third.sync).toMatchObject({status:'completed',imported:0,failed:0});
+    expect(third.files).toHaveLength(0);
+  } finally { await runtime.close(); }
+},300000);
+
+test('外部会话事实与页面事实并存，真正旧数据只保护对应页面和来源',async()=>{
+  const {runExtractFacts}=await import('../src/core/cycle/extract-facts.ts');
+  const sourceId='fact-scope';
+  const fence=['# 事实','## Facts','<!--- gbrain:facts:begin -->','| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |','|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|','| 1 | 页面证据 | fact | 1.0 | world | high | 2026-01-01 |  | doc |  |','<!--- gbrain:facts:end -->'].join('\n');
+  for(const id of [sourceId,'fact-other']){
+    await engine.executeRaw("INSERT INTO sources(id,name,config) VALUES($1,$1,'{}'::jsonb)",[id]);
+    for(const slug of ['safe','legacy'])await engine.putPage(slug,{type:'person',title:slug,compiled_truth:fence},{sourceId:id});
+  }
+  const seed=(id:string,slug:string,source:string,n:number)=>engine.executeRaw("INSERT INTO facts(source_id,entity_slug,fact,kind,valid_from,source) VALUES($1,$2,$3,'fact',now(),$4)",[id,slug,'原始事实'+n,source]);
+  for(let i=0;i<7;i++)await seed(sourceId,'safe',['PMBrain 外部会话 / Hook','PMBrain 外部会话 / MCP','PMBrain 知识助手 / session / message'][i%3]!,i);
+  await seed('fact-other','safe','legacy-import',9);
+  const first=await runExtractFacts(engine,{sourceId,slugs:['safe']});
+  expect(first.guardTriggered).toBe(false);
+  expect(first.factsInserted).toBe(1);
+  await seed(sourceId,'legacy','legacy-import',10);
+  const second=await runExtractFacts(engine,{sourceId,slugs:['safe','legacy']});
+  expect(second.legacyRowsPending).toBe(1);
+  expect(second.factsInserted).toBe(1);
+  expect((await runExtractFacts(engine,{sourceId,slugs:[]})).guardTriggered).toBe(false);
+  const rows=await engine.executeRaw<{row_num:number|null;entity_slug:string}>('SELECT row_num,entity_slug FROM facts WHERE source_id=$1',[sourceId]);
+  expect(rows.filter(r=>r.row_num===null)).toHaveLength(8);
+  expect(rows.filter(r=>r.row_num!=null).map(r=>r.entity_slug)).toEqual(['safe']);
+},120000);
+
+test('关联跨批处理本轮全量候选，保持私有资料隔离和二次幂等',async()=>{
+  const sourceId='deep-multiple';
+  const dir=join(home,sourceId);mkdirSync(dir);
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,'{}'::jsonb)",[sourceId,dir]);
+  await engine.transaction(async tx=>{
+    for(let i=0;i<67;i++)await tx.putPage('note-'+i,{title:'测试'+i,type:'note',compiled_truth:i===65?'正文 [[note-0]]':i===64?'正文\n<!--- gbrain:facts:begin -->':'正文 '+i,frontmatter:i===66?{visibility:'private'}:{}},{sourceId});
+  });
+  const prioritySlugs=Array.from({length:35},(_,i)=>'note-'+i);
+  const plan=await planDeepRelations(engine,sourceId,prioritySlugs,'all');
+  expect(plan.pending).toBe(66);
+  expect(new Set(plan.slugs).size).toBe(66);
+  expect(plan.slugs).not.toContain('note-66');
+  const report=await runCycle(engine,{brainDir:dir,sourceId,phases:['fence_repair','content_repair','extract','extract_facts'],changedSlugs:plan.slugs,roundWork:{prioritySlugs,relationPending:plan.pending},includeHistoricalMarkdownCatchUp:true,includeByMention:true,includeNer:true});
+  for(const name of ['fence_repair','content_repair'])expect(report.phases.find(p=>p.phase===name)?.details.scanned).toBe(66);
+  expect(report.phases.find(p=>p.phase==='extract')?.details).toMatchObject({round_remaining:0,round_fresh_processed:35,round_older_processed:31});
+  expect((await engine.getLinks('note-65',{sourceId})).length).toBeGreaterThan(0);
+  expect(report.phases.find(p=>p.phase==='extract_facts')?.details.warnings).toEqual([expect.stringContaining('note-64')]);
+  expect((await planDeepRelations(engine,sourceId,prioritySlugs,'all')).pending).toBe(0);
+},180000);
+
+test('长期知识单页总超时先交接其他页，末尾限一次补试，仍失败不盖章',async()=>{
+  for(const recover of [true,false]){
+    const sourceId='deep-timeout-'+recover;
+    await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+    const slugs=['slow','normal'];
+    for(const slug of slugs)await engine.putPage(slug,{type:'note',title:slug,compiled_truth:slug+'原文用于验证超时隔离。'.repeat(80)},{sourceId});
+    const calls:string[]=[];
+    const report=await runPhaseExtractAtoms(engine,{sourceId,_transcripts:[],reuseDuplicateSources:true,requireSourceQuotes:true,
+      roundWork:{prioritySlugs:slugs,atomPlan:slugs},_chat:async request=>{
+        const slow=String(request.messages.at(-1)?.content).startsWith('Source: slow');
+        calls.push(slow?'slow':'normal');
+        if(slow&&(!recover||calls.length===1))throw new ChatRequestTimeout('total',300000);
+        return {text:'{"atoms":[]}',blocks:[],stopReason:'end',usage:{input_tokens:10,output_tokens:1,cache_read_tokens:0,cache_creation_tokens:0},model:'custom-openai:isolated-capture',providerId:'custom-openai'};
+      }});
+    expect(calls).toEqual(['slow','normal','slow']);
+    expect(report.details).toMatchObject({pages_processed:recover?2:1,round_remaining:recover?0:1,pages_held:0});
+    expect(report.details.failures).toHaveLength(recover?0:1);
+    expect(report.status).toBe(recover?'ok':'warn');
+    const rows=await engine.executeRaw("SELECT slug FROM pages WHERE source_id=$1 AND frontmatter ? 'atoms_scan_hash' ORDER BY slug",[sourceId]);
+    expect(rows.map(r=>r.slug)).toEqual(recover?['normal','slow']:['normal']);
+  }
+},120000);
+
+test('概念综合复现37组含16个缓存，跨过10个后继续，回执与关联可重读',async()=>{
+  const {runPhaseSynthesizeConcepts}=await import('../src/core/cycle/synthesize-concepts');
+  const sourceId='deep-concepts-round';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const seed=async(n:number)=>engine.transaction(async tx=>{
+    for(let i=0;i<5;i++)await tx.putPage('atoms/item-'+i,{type:'atom',title:'证据'+i,compiled_truth:'概念综合的独立验收依据'+i,frontmatter:{concepts:Array.from({length:n},(_,j)=>'theme-'+j)}},{sourceId});
+  });
+  let calls=0;
+  const chat=async()=>({text:'隔离概念综合正文 '+(++calls),blocks:[],stopReason:'end' as const,usage:{input_tokens:20,output_tokens:10,cache_creation_tokens:0,cache_read_tokens:0},model:'custom-openai:isolated-capture',providerId:'custom-openai'});
+  const run=(deadlineAtMs=Infinity)=>runPhaseSynthesizeConcepts(engine,{sourceId,_chat:chat,roundWork:{prioritySlugs:[],deadlineAtMs}});
+  await seed(16);
+  expect((await runPhaseSynthesizeConcepts(engine,{sourceId,_chat:chat})).details.concepts_written).toBe(16);
+  const cached=await run();
+  expect(cached.details).toMatchObject({concepts_cached:16,concepts_written:0,round_remaining:0});
+  expect(calls).toBe(16);
+  await seed(37);
+  const result=await run();
+  expect(result.details).toMatchObject({groups_found:37,concepts_cached:16,concepts_written:21,concepts_remaining:0,round_remaining:0});
+  expect(result.status).toBe('ok');
+  expect(calls).toBe(37);
+  const again=await run();
+  expect(again.details).toMatchObject({concepts_cached:37,concepts_written:0,round_remaining:0});
+  expect(calls).toBe(37);
+  const [saved]=await engine.executeRaw("SELECT count(DISTINCT p.id)::int AS pages,count(*)::int AS links FROM pages p JOIN links l ON l.from_page_id=p.id WHERE p.source_id=$1 AND p.type='concept' AND l.link_type='synthesized_from'",[sourceId]);
+  expect(saved).toEqual({pages:37,links:185});
+  const stopped=await run(0);
+  expect(stopped.status).toBe('warn');
+  expect(stopped.details).toMatchObject({round_time_reached:true,round_remaining:37,concepts_remaining:37,concepts_unexamined:37});
+  expect(calls).toBe(37);
+  await seed(39);
+  const failed=await runPhaseSynthesizeConcepts(engine,{sourceId,roundWork:{prioritySlugs:[]},_chat:async()=>{if(calls===37){calls++;throw Error('provider budget response invalid')}return chat();}});
+  expect(failed.details).toMatchObject({concepts_cached:37,concepts_written:1,round_remaining:1,concepts_remaining:1,concepts_budget_deferred:0});
+  expect(failed.status).toBe('warn');
+  expect((await run()).details).toMatchObject({concepts_written:1,concepts_cached:38,round_remaining:0});
+  expect(calls).toBe(40);
+  await engine.setConfig('cycle.synthesize_concepts.budget_usd','0.0000001');
+  try {
+    await seed(41);
+    const limited=await run();
+    expect(limited.status).toBe('warn');
+    expect(limited.details).toMatchObject({concepts_cached:39,concepts_written:0,concepts_budget_deferred:2,concepts_remaining:2,round_remaining:2});
+    expect(calls).toBe(40);
+  } finally {await engine.unsetConfig('cycle.synthesize_concepts.budget_usd');}
+  expect((await run()).details).toMatchObject({concepts_cached:39,concepts_written:2,round_remaining:0});
+  expect(calls).toBe(42);
+  await engine.putPage('atoms/unique',{type:'atom',title:'单份证据',compiled_truth:'同一个知识点只有一票',frontmatter:{concepts:['分批综合','分批-综合','分批综合']}},{sourceId});
+  const single=await run();
+  expect(single.details).toMatchObject({groups_found:41,concepts_cached:41,concepts_written:0});
+  expect(await engine.getPage('concepts/分批综合',{sourceId})).toBeNull();
+},180000);
+
+test('完成检查区分只有出链和无连接，证据关系重提取、补链及复跑均保留来源边界',async()=>{
+  const {prepareLinkReconciliation}=await import('../src/core/link-reconciliation');
+  const sourceId='review-graph';
+  await engine.executeRaw("INSERT INTO sources(id,name) VALUES ($1,$1)",[sourceId]);
+  const put=async(slug:string,type:string,body:string,frontmatter={})=>engine.putPage(slug,{type,title:slug,compiled_truth:body,frontmatter},{sourceId});
+  const origin=await put('notes/origin','note','甲项目完成验收。');
+  const meta={source_slug:origin.slug,source_hash:origin.content_hash!.slice(0,16),source_quote:'甲项目完成验收。',source_quote_verified:true,dream_generated:true};
+  await put('atoms/current','atom','验收依据',meta);
+  await put('atoms/old','atom','无效旧证据',{...meta,source_hash:'0000000000000000'});
+  await put('atoms/private','atom','个人证据',{...meta,private:true});
+  await put('atoms/false','atom','错误引用',{...meta,source_quote:'原文没有此句'});
+  for(const name of ['out','in','alone','self'])await put('notes/'+name,'note',name);
+  await engine.addLinksBatch([['notes/out','notes/in'],['notes/self','notes/self'],['atoms/current',origin.slug],[origin.slug,'atoms/current']].map(([from,to],i)=>({
+    from_slug:from!,to_slug:to!,from_source_id:sourceId,to_source_id:sourceId,link_type:i<2?'mentions':i===2?'derives_from':'evidence_of',
+    link_source:i<2?'manual':'frontmatter',...(i>=2?{origin_slug:'atoms/current',origin_source_id:sourceId,origin_field:'source_slug'}:{})
+  })));
+  const reconcile=await prepareLinkReconciliation(engine);
+  await reconcile('atoms/current',sourceId);
+  const edges=()=>engine.executeRaw("SELECT l.id FROM links l JOIN pages p ON p.id=l.origin_page_id WHERE p.source_id=$1 AND l.origin_field='source_slug'",[sourceId]);
+  expect(await edges()).toHaveLength(2);
+  await engine.executeRaw("DELETE FROM links WHERE origin_page_id IN (SELECT id FROM pages WHERE source_id=$1 AND slug='atoms/current')",[sourceId]);
+  const phase=async()=> (await runCycle(engine,{sourceId,brainDir:null,phases:['orphans']})).phases.find(p=>p.phase==='orphans')!;
+  expect((await phase()).details).toMatchObject({total_pages:9,total_linkable:5,total_orphans:4,isolated_pages:3,outgoing_only:1,excluded_isolated:4});
+  expect(await edges()).toHaveLength(0);
+  const {repairVerifiedOrigins}=await import('../src/core/pmbrain-adapters/verified-origins');
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(2);
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(0);
+  await reconcile('atoms/current',sourceId);
+  expect(await edges()).toHaveLength(2);
+  expect((await phase()).details).toMatchObject({total_orphans:3,isolated_pages:2,outgoing_only:1,excluded_isolated:3});
+  const {createHash}=await import('node:crypto');
+  const hash=(v:string)=>createHash('sha256').update(v).digest('hex');
+  const line='甲项目完成验收。[Source: notes/origin]';
+  const proof={line:hash(line),bodyHash:hash(origin.compiled_truth),sourceId,slug:origin.slug,pageId:String(origin.id)};
+  const project=await put('projects/check','project',line,{pmbrain_ingest_provenance:[proof]});
+  await put('projects/stale','project',line,{pmbrain_ingest_provenance:[{...proof,bodyHash:hash('旧版')}]});
+  await put('projects/boundary','project',line,{pmbrain_ingest_provenance:[{...proof,sourceId:'default'}]});
+  expect(await repairVerifiedOrigins(engine,sourceId,{allow:new Set()})).toBe(0);
+  expect(await repairVerifiedOrigins(engine,sourceId,{allow:new Set([project.id+':'+origin.id])})).toBe(2);
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(0);
+  expect((await engine.getPage(project.slug,{sourceId}))?.compiled_truth).toBe(line);
+  expect(await engine.executeRaw("SELECT l.id FROM links l JOIN pages p ON p.id=l.origin_page_id WHERE p.source_id=$1 AND l.origin_field LIKE 'ingest:%'",[sourceId])).toHaveLength(2);
+},120000);
+
+test('分段知识点按窗口回执恢复，过期、错位、假后缀与私有证据不补，不冒充全文完成',async()=>{
+  const {repairVerifiedOrigins}=await import('../src/core/pmbrain-adapters/verified-origins');
+  const {runPhaseSynthesizeConcepts}=await import('../src/core/cycle/synthesize-concepts');
+  const {atomTextHash16}=await import('../src/core/cycle/extract-atoms-window');
+  const fc=(await import('fast-check')).default;
+  const sourceId='window-proof';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const starts=fc.sample(fc.integer({min:1,max:40}),{seed:1661,numRuns:4});
+  for(const [i,start] of [0,...starts].entries()){
+    const slug='notes/item-'+i,quote='依据😀'+i,body='甲'.repeat(start)+quote+'待继续';
+    const end=start+quote.length;
+    const page=await engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter:{}},{sourceId});
+    const h=page.content_hash!.slice(0,16);
+    await engine.executeRaw(`UPDATE pages SET frontmatter=jsonb_build_object('atoms_read_chars',$1::int,'atoms_read_prefix_hash',$2::text,'atoms_window_hash',$3::text) WHERE id=$4`,[end,atomTextHash16(body.slice(0,end)),h,page.id]);
+    const meta={dream_generated:true,source_slug:slug,source_hash:h+':w'+start,source_quote_verified:true,source_quote:quote,source_quote_offset:[start,end],concepts:['窗口证据']};
+    for(const [k,changes] of [{},{source_hash:h+':w-1'},{source_hash:h+':w'+(start+1)},{source_quote_offset:[start,end+1]},{private:true},{source_hash:'aaaaaaaaaaaaaaaa:w0'}].entries())
+      await engine.putPage('atoms/proof-'+i+'-'+k,{type:'atom',title:'证据'+i,compiled_truth:'证据'+i,frontmatter:{...meta,...changes}},{sourceId});
+  }
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(10);
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(0);
+  const rows=await engine.executeRaw("SELECT slug FROM pages WHERE source_id=$1 AND frontmatter ? 'atoms_scan_hash'",[sourceId]);
+  expect(rows).toHaveLength(0);
+  const run=await runPhaseSynthesizeConcepts(engine,{sourceId,dryRun:true});
+  expect(run.details.groups_found).toBe(1);
+  const links=await engine.executeRaw("SELECT p.slug FROM links l JOIN pages p ON p.id=l.from_page_id WHERE p.source_id=$1 AND l.link_type='derives_from' ORDER BY p.slug",[sourceId]);
+  expect(links.map(x=>x.slug)).toEqual([0,1,2,3,4].map(i=>'atoms/proof-'+i+'-0'));
+},120000);
+
+test('历史核验：原文尾部变化只恢复逐字匹配的完整证据块，缺失和过期证据不激活',async()=>{
+  const {repairVerifiedOrigins}=await import('../src/core/pmbrain-adapters/verified-origins');
+  const {createHash}=await import('node:crypto');
+  const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+  const sourceId='review-recheck';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const fc=(await import('fast-check')).default;
+  const extras=fc.sample(fc.constantFrom('追加','😀','文档更新','版本B'),{seed:166201,numRuns:8});
+  const fact='甲项目已经按计划完成首次验收。',chunk=(fact+'\n').padEnd(8000,'甲');
+  const original=await engine.putPage('notes/source',{type:'note',title:'来源',compiled_truth:chunk+extras.join(''),frontmatter:{}},{sourceId});
+  for(const [i,value] of [fact,'甲项目已经完成全部验收。',fact,fact,...extras.map(text=>fact+text)].entries()){
+    const line=value+' [Source: notes/source]';
+    const proof={sourceId,slug:original.slug,pageId:String(original.id),bodyHash:hash(chunk+'旧内容'),chunkHash:hash(i===2?'改变':chunk),line:hash(line)};
+    await engine.putPage('projects/r'+i,{type:i===0?'concept':'project',title:'验收',compiled_truth:line,frontmatter:{private:i===3,pmbrain_ingest_provenance:[proof]}},{sourceId});
+  }
+  let pending=0;
+  expect(await repairVerifiedOrigins(engine,sourceId,{deadlineAtMs:0,onPending:n=>pending=n})).toBe(0);
+  expect(pending).toBeGreaterThan(0);
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(2);
+  expect(await repairVerifiedOrigins(engine,sourceId)).toBe(0);
+  expect((await engine.getLinks('projects/r0',{sourceId})).length).toBe(1);
+  expect((await engine.getPage('projects/r0',{sourceId}))!.frontmatter.pmbrain_ingest_provenance).toMatchObject([{bodyHash:hash(original.compiled_truth)}]);
+},120000);
+
+test('历史核验：笔记与识图正文即使显式链接已扫描也要检查缺失的提及回执',async()=>{
+  const sourceId='review-history';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  for(const [i,type] of ['note','image','image','note','note'].entries()){
+    await engine.putPage('youdao/n'+i,{type:type as 'note'|'image',title:'历史',compiled_truth:i===4?'':'甲项目已经按计划完成首次验收。',frontmatter:{private:i===3,document_ocr_deferred:i===2}},{sourceId});
+  }
+  await engine.executeRaw("UPDATE pages SET links_extracted_at=now()+interval '1 day' WHERE source_id=$1",[sourceId]);
+  expect((await planDeepRelations(engine,sourceId,[],'all')).slugs.sort()).toEqual(['youdao/n0','youdao/n1']);
+  const dir=join(home,sourceId);mkdirSync(dir);
+  for(const prioritySlugs of [[],['youdao/n0'],['youdao/n1','youdao/n0']]){
+    await engine.executeRaw('UPDATE page_mention_state SET mention_revision=NULL WHERE source_id=$1',[sourceId]);
+    const plan=await planDeepRelations(engine,sourceId,prioritySlugs,'all');
+    const report=await runCycle(engine,{brainDir:dir,sourceId,phases:['extract'],changedSlugs:plan.slugs,roundWork:{prioritySlugs,relationPending:plan.pending},includeHistoricalMarkdownCatchUp:true,includeByMention:true,includeNer:true});
+    expect(report.phases.find(p=>p.phase==='extract')?.details).toMatchObject({round_remaining:0,round_fresh_processed:prioritySlugs.length,round_older_processed:2-prioritySlugs.length});
+  }
+  expect((await planDeepRelations(engine,sourceId,[],'all')).pending).toBe(0);
+},120000);
+
+test('历史核验：末段向量发现同库候选、排除私有和重复分块，不能直接建链',async()=>{
+  const {storedEntityNeighbors}=await import('../src/core/cycle/capture-entities');
+  const sourceId='review-vectors';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const [info]=await engine.executeRaw<{dims:number}>("SELECT atttypmod AS dims FROM pg_attribute WHERE attrelid='content_chunks'::regclass AND attname='embedding'");
+  const vector=(index:number)=>new Float32Array(Array.from({length:info.dims},(_,i)=>i===index?1:0));
+  const ids:number[]=[];
+  for(const [i,type] of ['note','project','project'].entries()){
+    const slug='vector-'+i;
+    const page=await engine.putPage(slug,{type,title:slug,compiled_truth:'证据文字',frontmatter:{private:i===2}},{sourceId});
+    ids.push(page.id);
+    await engine.upsertChunks(slug,[0,1,2,3].map(k=>({chunk_index:k,chunk_text:'证据'+k,chunk_source:'compiled_truth' as const,model:'isolated',embedding:vector(i===0?k:3)})),{sourceId});
+  }
+  expect(await storedEntityNeighbors(engine,ids[0],sourceId,['project'])).toEqual([{slug:'vector-1',source_id:sourceId}]);
+  expect(await engine.getLinks('vector-0',{sourceId})).toHaveLength(0);
+},120000);
+
+test('历史核验：识图扫描识别缺路径旧图，已完成、文件已变化和私有图片不误重试',async()=>{
+  const {findStaleOcrPaths}=await import('../src/commands/sync');
+  const {hashOcrSource,OCR_RECEIPT_VERSION,OCR_PROMPT_VERSION}=await import('../src/core/ocr');
+  const sourceId='review-ocr',root=join(home,'review-ocr');
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  mkdirSync(root,{recursive:true});
+  execFileSync('git',['init','-q'],{cwd:root});
+  const data=Buffer.from('isolated'),digest=hashOcrSource(data);
+  for(let i=0;i<6;i++){
+    const path='Test'+i+'.png';
+    writeFileSync(join(root,path),i===4?'changed':data);
+    const receipt={version:OCR_RECEIPT_VERSION,promptVersion:OCR_PROMPT_VERSION,sourceHash:digest,model:'isolated',status:i===1?'complete':i===2?'partial':'skipped',failed:i===2?1:0};
+    await engine.putPage(path.toLowerCase(),{type:'image',title:path,compiled_truth:'',source_path:i===2?path:null,content_hash:digest,frontmatter:{ocr_receipt:receipt,private:i===3}},{sourceId});
+  }
+  execFileSync('git',['add','.'],{cwd:root});
+  const {readHistoryCoverage}=await import('../src/core/pmbrain-adapters/verified-origins');
+  expect(await readHistoryCoverage(engine,sourceId)).toMatchObject({history_images:5,image_ocr_pending:4});
+  const check=()=>findStaleOcrPaths(engine,root,sourceId,'isolated',{added:[],modified:['Test5.png'],deleted:[],renamed:[]});
+  expect((await check()).sort()).toEqual(['Test0.png','Test2.png']);
+  const {loadQuickScanFingerprints,quickScanManifestKey}=await import('../src/product/tasks/quick-scan-index');
+  const files=Array.from({length:4},(_,i)=>'Test'+i+'.png');
+  const keys=files.map(name=>quickScanManifestKey(sourceId,root,name));
+  for (const [i,key] of keys.entries()) await engine.setConfig(key,JSON.stringify({hash:digest,fingerprint:'fixture',slug:files[i]!.toLowerCase(),pageHash:digest,chunks:0,chunkHash:'d41d8cd98f00b204e9800998ecf8427e'}));
+  for (const model of [undefined,'isolated','changed']) {
+    const plan=await loadQuickScanFingerprints(engine,sourceId,root,root,files.map(name=>join(root,name)),model);
+    expect(keys.map(key=>!!plan.get(key)?.refreshOcrReceipt)).toEqual([!!model,model==='changed',!!model,false]);
+  }
+},120000);
+
+test('综合完成后本轮即提取摘要中的明确双链，断点恢复、重复执行、失效目标不误连',async()=>{
+  const sourceId='deep-summary-proof', dir=join(home,sourceId);
+  mkdirSync(dir);
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,'{}'::jsonb)",[sourceId,dir]);
+  for(const i of [0,1,2,3,4,5,6,7]){
+    await engine.putPage('conversations/test-'+i,{title:'材料 '+i,type:'conversation',compiled_truth:'测试对话 '+i},{sourceId});
+  }
+  for(const size of [8,1,0]){
+    const slug='dream-cycle-summaries/2026-12-2'+size;
+    const targets=Array.from({length:size},(_,i)=>'conversations/test-'+i);
+    await engine.putPage(slug,{type:'note',title:'Dream cycle',compiled_truth:[...targets,'missing-proof','missing-proof'].map(t=>'- [['+t+']]').join('\n'),frontmatter:{dream_generated:true}},{sourceId});
+    for(let pass=0;pass<2;pass++){
+      await runCycle(engine,{brainDir:dir,sourceId,phases:['synthesize','extract'],completedPhases:[{
+        phase:'synthesize',status:'ok',summary:'',duration_ms:1,details:{summary_slug:slug,summary_written:true,written_slugs:targets}
+      }],changedSlugs:[],roundWork:{prioritySlugs:[],relationPending:0},includeHistoricalMarkdownCatchUp:true});
+      const rows=await engine.executeRaw<{slug:string}>('SELECT t.slug FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id WHERE f.slug=$1 AND f.source_id=$2 AND t.source_id=$2 ORDER BY t.slug',[slug,sourceId]);
+      expect(rows.map(x=>x.slug)).toEqual(targets);
+    }
+  }
+},120000);
+
+test('第五阶段写入后的项目只按本批当前出处修复，旧版、私有、跨库和无关项目不补链',async()=>{
+  const {repairCaptureRelations}=await import('../src/core/cycle/capture-entities');
+  const {createHash}=await import('node:crypto');
+  const hash=(v:string)=>createHash('sha256').update(v).digest('hex');
+  const sourceId='capture-current-proof';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const origin=await engine.putPage('历史资料/演练纪要',{type:'note',title:'材料',compiled_truth:'原始资料完成了演练。'},{sourceId});
+  const line='完成了演练。[Source: 历史资料/演练纪要]';
+  const proof={sourceId,pageId:String(origin.id),slug:origin.slug,bodyHash:hash(origin.compiled_truth),line:hash(line)};
+  const refs=[];
+  for(const [i,patch] of [{},{bodyHash:hash('过期')},{line:hash('过期')},{sourceId:'default'},{pageId:'-1'},{},{}].entries()){
+    const slug='projects/target-'+i;
+    await engine.putPage(slug,{type:'project',title:'未出现名称'+i,compiled_truth:line,frontmatter:{private:i===5,pmbrain_ingest_provenance:[{...proof,...patch}]}},{sourceId});
+    if(i!==6)refs.push({slug,sourceId});
+  }
+  const edges=()=>engine.executeRaw('SELECT f.slug AS f,t.slug AS t FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id WHERE (f.source_id=$1 OR t.source_id=$1) AND l.link_source=\'manual\' ORDER BY f.slug COLLATE "C"',[sourceId]);
+  for(let repeat=0;repeat<2;repeat++){
+    await repairCaptureRelations(engine,{sourceId,roundWork:{prioritySlugs:[]}},refs);
+    expect(await edges()).toEqual([{f:origin.slug,t:refs[0]!.slug},{f:refs[0]!.slug,t:origin.slug}].sort((a,b)=>a.f<b.f?-1:1));
+  }
+},120000);

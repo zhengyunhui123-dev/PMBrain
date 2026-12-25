@@ -217,6 +217,7 @@ const windowController: WindowController = new WindowController({
   getQuitting: () => quitting,
   getLogger: () => logger,
   sidecar: sidecarController,
+  warmupRuntime: () => runtimePreflightController.warmup(),
   hideStartupProgress,
   showNotification,
 });

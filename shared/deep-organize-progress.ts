@@ -1,5 +1,5 @@
-import { dreamPhaseDetail, phaseHasPendingWork, type DreamPhaseState } from './dream-phase-state';
-import type { MaintenanceRoundProgress } from './maintenance-progress';
+import { dreamPhaseDetail, phaseHasPendingWork, type DreamPhaseState } from './dream-phase-state.ts';
+import type { MaintenanceRoundProgress } from './maintenance-progress.ts';
 
 export const DEEP_ORGANIZE_STAGES = [
   { id: 'check', title: '检查知识库', detail: '核对页面格式与反向链接', phases: ['lint', 'backlinks'] },
@@ -34,6 +34,7 @@ export interface DeepStageResult {
   added?: number;
   modified?: number;
   failed?: number;
+  syncFailureExamples?: string[];
   knowledge?: number;
   newKnowledge?: number;
   maintainedKnowledge?: number;
@@ -128,7 +129,10 @@ export function deepOrganizeTotals(round: DeepRoundProgress) {
 
 const count = (phases: DeepPhaseSnapshot[], key: string) => phases.reduce((sum, phase) => sum + Number(phase.details?.[key] ?? 0), 0);
 
-export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnapshot[], scan?: DeepRoundProgress['scan']): DeepStageResult {
+export interface PriorRelationWork { fresh: number; older: number; links: number; created: string[]; maintained: string[] }
+
+export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnapshot[], scan?: DeepRoundProgress['scan'], priorRelations?: PriorRelationWork): DeepStageResult {
+  const prior = id === 'relations' ? priorRelations : undefined;
   const spec = DEEP_ORGANIZE_STAGES.find(stage => stage.id === id)!;
   const names = new Set<string>(spec.phases);
   const relevant = phases.filter(phase => names.has(String(phase.phase)));
@@ -144,18 +148,39 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   const modified = count(relevant, 'modified');
   const failedFiles = count(relevant, 'failedFiles');
   const knowledge = count(relevant, 'atoms_extracted');
-  const tracked = relevant.some(phase => typeof phase.details?.knowledge_created === 'number');
+  const tracked = !!(prior?.created.length || prior?.maintained.length) || relevant.some(phase => typeof phase.details?.knowledge_created === 'number');
   const refs = (key: string) => [...new Set(relevant.flatMap(phase => Array.isArray(phase.details?.[key]) ? phase.details[key] as string[] : []))];
-  const createdRefs = refs('knowledge_created_refs');
-  const maintainedRefs = refs('knowledge_maintained_refs').filter(ref => !createdRefs.includes(ref));
+  const createdRefs = [...new Set([...(prior?.created ?? []), ...refs('knowledge_created_refs')])];
+  const maintainedRefs = [...new Set([...(prior?.maintained ?? []), ...refs('knowledge_maintained_refs')])].filter(ref => !createdRefs.includes(ref));
   const newKnowledge = createdRefs.length || count(relevant, 'knowledge_created');
-  const maintainedKnowledge = maintainedRefs.length || (refs('knowledge_maintained_refs').length ? 0 : count(relevant, 'knowledge_maintained'));
+  const maintainedKnowledge = maintainedRefs.length || ((prior?.maintained.length || refs('knowledge_maintained_refs').length) ? 0 : count(relevant, 'knowledge_maintained'));
   const entities = count(relevant, 'entities_written');
   const captureLinks = count(relevant, 'relations_created');
-  const extractLinks = relevant.reduce((sum, phase) => sum + Math.max(Number(phase.details?.output_links_created ?? 0), Number(phase.details?.linksCreated ?? 0) + Number(phase.details?.edges_resolved ?? 0)), 0);
+  const extractLinks = (prior?.links ?? 0) + relevant.reduce((sum, phase) => sum + Math.max(Number(phase.details?.output_links_created ?? 0), Number(phase.details?.linksCreated ?? 0) + Number(phase.details?.edges_resolved ?? 0)), 0);
   const checked = count(relevant, 'pages_scanned');
   let result = explained ?? spec.detail;
   if (id === 'check') result = advisory ? `检查未完成：${advisory}` : `检查 ${checked} 个页面，修正 ${count(relevant, 'fixed')} 处，发现 ${count(relevant, 'gaps')} 条反向链接缺口`;
+  const audit = id === 'check' && relevant.some(p=>typeof p.details?.blocking_pages === 'number');
+  const checkDetail: string[] = [];
+  if (audit) {
+    const blocked = count(relevant,'blocking_pages');
+    const examples = refs('examples').slice(0,6);
+    const deferred = count(relevant,'deferred');
+    if (!advisory) result = `检查 ${checked} 页，需处理 ${blocked} 页，维护建议 ${count(relevant,'suggestions')} 条，反向链接缺口 ${count(relevant,'gaps')} 条`;
+    checkDetail.push(...examples);
+    if (blocked > examples.length) checkDetail.push(`另有 ${blocked-examples.length} 页需处理`);
+    const labels:Record<string,string> = {'missing-created':'缺创建日期','missing-title':'缺标题','missing-type':'缺类型','huge-page':'大页面','empty-section':'空章节','placeholder-date':'日期占位符','broken-citation':'引用未闭合','code-fence-wrap':'代码围栏','llm-preamble':'模型前言','scraper-junk':'疑似抓取杂项','frontmatter-empty':'空文件头'};
+    const suggestions = Object.entries(labels).flatMap(([key,label])=>{
+      const n = relevant.reduce((sum,p)=>sum+Number(p.details?.rules?.[key] ?? 0),0);
+      return n ? [label+' '+n] : [];
+    });
+    if (suggestions.length) checkDetail.push('维护建议包括'+suggestions.join('、'));
+    if (deferred) checkDetail.push(`${deferred} 页在本轮范围外或扫描时已变动`);
+    checkDetail.push(`只读检查，复用 ${count(relevant,'reused')} 页检查结果`);
+  } else if (id === 'check' && count(relevant,'issues') && !advisory) {
+    checkDetail.push(`旧版检查记录了 ${count(relevant,'issues')} 条格式提示，未保存逐项分类`);
+  }
+  const syncFailureExamples = id === 'sync' ? refs('syncFailureExamples').slice(0,6) : [];
   if (id === 'sync') result = `同步 ${added + modified}，新增 ${added}，更新 ${modified}`;
   if (id === 'relations' && !explained) {
     const synthesized = relevant.find(phase => phase.phase === 'synthesize');
@@ -168,26 +193,55 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   }
   if (id === 'concepts' && !explained) result = skipped ? (relevant.map(phase => phase.summary).find(Boolean) || spec.detail) : spec.detail;
   if (tracked && ['relations', 'knowledge', 'concepts'].includes(id)) result = `新建 ${newKnowledge} 个知识成果，维护 ${maintainedKnowledge} 个${extractLinks ? `，新增 ${extractLinks} 条关联` : ''}`;
-  if (id === 'review' && !explained) result = `孤立页面 ${count(relevant, 'total_orphans')}`;
+  const scans = relevant.filter(p=>p.phase==='orphans' && typeof p.details?.total_orphans==='number');
+  const classified = scans.length>0 && scans.every(p=>typeof p.details?.isolated_pages==='number');
+  if (id === 'review' && scans.length) {
+    result = '无入链 '+count(scans,'total_orphans')+' 页'+(classified?'，其中无连接 '+count(scans,'isolated_pages')+' 页':'');
+  }
   const roundWork = relevant.some(phase => typeof phase.details?.round_fresh_processed === 'number');
   const roundTimeReached = relevant.some(phase => phase.details?.round_time_reached === true);
   const synthesisWork = relevant.some(phase => typeof phase.details?.round_synthesis_fresh === 'number');
   const unit = id === 'concepts' ? '个概念' : '份资料';
+  const relationDetails = id === 'relations' ? [...new Set(relevant.map(dreamPhaseDetail).filter((v): v is string => !!v))] : [];
+  const missing = count(relevant, 'relationSkippedMissingTarget');
+  const unresolved = count(relevant, 'relationUnresolvedReferences');
+  if (id === 'relations' && (missing || unresolved)) relationDetails.push('缺少目标页的引用 '+missing+' 条，未解析引用 '+unresolved+' 条');
+  const conceptPhases = relevant.filter(phase => phase.phase === 'synthesize_concepts');
+  const unresolvedConcepts = conceptPhases.reduce((n,phase)=>n+(Array.isArray(phase.details?.unresolved_links)?phase.details.unresolved_links.length:0),0);
+  const unexamined = count(conceptPhases, 'concepts_unexamined');
+  const deferred = count(conceptPhases, 'concepts_budget_deferred');
+  const conceptFailures = conceptPhases.reduce((n,phase)=>n+(Array.isArray(phase.details?.failures)?phase.details.failures.length:0),0);
   const roundDetail = [
-    ...(roundWork ? [`本轮新增或变更处理 ${count(relevant, 'round_fresh_processed')} ${unit}，历史积压处理 ${count(relevant, 'round_older_processed')} ${unit}，待处理候选 ${count(relevant, 'round_remaining')}`] : []),
+    ...(count(relevant,'origin_checks_pending') ? ['来源待复核 '+count(relevant,'origin_checks_pending')+' 页'] : []),
+    ...(scans.some(p=>typeof p.details?.history_notes==='number') ? [
+      '无连接笔记 '+count(scans,'history_notes')+' 页，其中提及待检查 '+count(scans,'note_mentions_due')+' 页。无连接图片 '+count(scans,'history_images')+' 张，其中识图未完成 '+count(scans,'image_ocr_pending')+' 张'+(count(scans,'image_ocr_disabled')?'，有知识库未开启图片识别':'')
+    ] : []),
+    ...(classified ? ['检查范围内 '+count(scans,'total_linkable')+' 页，只有出链 '+count(scans,'outgoing_only')+' 页。常规统计范围外另有 '+count(scans,'excluded_isolated')+' 页无连接'] : []),
+    ...(unresolvedConcepts ? [unresolvedConcepts+' 个概念页有未解析链接'] : []),
+    ...(unexamined ? ['尚未检查 '+unexamined+' 个概念'] : []),
+    ...(deferred ? ['预算暂缓 '+deferred+' 个概念'] : []),
+    ...(conceptFailures ? ['综合失败或待核对 '+conceptFailures+' 个概念'] : []),
+    ...(prior ? [`续跑前已处理新增或变更 ${prior.fresh} 份、历史 ${prior.older} 份，新增 ${prior.links} 条关联`] : []),
+    ...(roundWork ? [`${prior ? '本次续跑' : '本轮'}新增或变更处理 ${count(relevant, 'round_fresh_processed')} ${unit}，历史积压处理 ${count(relevant, 'round_older_processed')} ${unit}，待处理候选 ${count(relevant, 'round_remaining')}`] : []),
+    ...(id === 'entities' && relevant.some(phase => typeof phase.details?.pages_not_submitted === 'number') && count(relevant,'pages_remaining') > 0
+      ? [`尚未提交 ${count(relevant,'pages_not_submitted')} 份，已提交未完成 ${count(relevant,'pages_submitted_incomplete')} 份`] : []),
+    ...(id === 'entities' && relevant.some(phase => phase.details?.budget_stop === 'cost')
+      ? ['已达到费用或预留额度，剩余资料留待继续'] : []),
     ...(id === 'entities' && count(relevant, 'chunks_failed') > 0
       ? [`${count(relevant, 'pages_failed')} 份资料有未通过的分块，共 ${count(relevant, 'chunks_failed')} 个分块失败`] : []),
+    ...(count(relevant, 'round_synthesis_timeouts') ? [`其中 ${count(relevant, 'round_synthesis_timeouts')} 份对话判断超时，保留待重试`] : []),
     ...(synthesisWork || count(relevant, 'round_synthesis_remaining') ? [`综合本轮对话 ${count(relevant, 'round_synthesis_fresh')} 份，历史对话 ${count(relevant, 'round_synthesis_older')} 份，待综合 ${count(relevant, 'round_synthesis_remaining')} 份`] : []),
     ...(roundTimeReached ? ['本阶段时间额度已用完，剩余留到下一轮'] : []),
   ];
   const detail = id === 'sync' && scan?.complete ? `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，失败 ${failedFiles}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` : explained && tracked ? `${spec.detail}；${explained}` : spec.detail;
   return {
     id, status, durationMs, result,
-    detail: [detail, ...roundDetail].join('。'),
+    ...(syncFailureExamples.length ? {syncFailureExamples} : {}),
+    detail: [...(checkDetail.length ? checkDetail : relationDetails.length ? [spec.detail, ...relationDetails] : [detail]), ...syncFailureExamples, ...roundDetail].join('。'),
     ...(id === 'sync' ? { imported: added + modified, added, modified, failed: failedFiles } : {}),
     ...(id === 'knowledge' ? { knowledge } : {}),
     ...(tracked ? { newKnowledge, maintainedKnowledge,
-      ...(relevant.some(phase => Array.isArray(phase.details?.knowledge_created_refs)) ? { knowledgeCreatedRefs: createdRefs, knowledgeMaintainedRefs: maintainedRefs } : {}) } : {}),
+      ...(prior || relevant.some(phase => Array.isArray(phase.details?.knowledge_created_refs)) ? { knowledgeCreatedRefs: createdRefs, knowledgeMaintainedRefs: maintainedRefs } : {}) } : {}),
     ...(id === 'entities' ? { entities, links: captureLinks, pendingReview: count(relevant, 'entities_pending_review'), itemFailed: count(relevant, 'entities_failed'), remaining: count(relevant, 'pages_remaining') } : {}),
     ...(['relations', 'knowledge', 'concepts'].includes(id) ? { links: extractLinks } : {}),
     ...(id === 'check' ? { checked, links: count(relevant, 'added') } : {}),
@@ -195,10 +249,19 @@ export function summarizeDeepStage(id: CurrentDeepStageId, phases: DeepPhaseSnap
   };
 }
 
-export function applyDeepSyncFileCounts(summary: DeepStageResult, scan: DeepRoundProgress['scan'], files?: { total: number; completed: number; failed: number; remaining: number }): DeepStageResult {
+export function applyDeepSyncFileCounts(summary: DeepStageResult, scan: DeepRoundProgress['scan'], files?: { total: number; completed: number; failed: number; remaining: number; added?: number; modified?: number; skipped?: number }): DeepStageResult {
   if (!files?.total || summary.id !== 'sync') return summary;
   const unlisted = Math.max(0, (summary.failed ?? 0) - files.failed);
   const failed = files.failed + unlisted;
   const status = summary.status === 'failed' ? 'failed' : failed || files.remaining ? 'partial' : summary.status;
-  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` };
+  const {added,modified,skipped}=files;
+  if (added != null && modified != null && skipped != null && files.completed >= skipped) {
+    const imported=files.completed-skipped;
+    if (added+modified===imported) {
+      summary={...summary,imported,added,modified,result:`同步 ${imported}，新增 ${added}，更新 ${modified}，跳过 ${skipped}`};
+    } else {
+      summary={...summary,imported,added:undefined,modified:undefined,result:`同步 ${imported}，跳过 ${skipped}（部分回执未区分新增和更新）`};
+    }
+  }
+  return { ...summary, status, failed, detail: `扫描 ${scan.total ?? scan.scanned}，未变化 ${scan.unchanged}，文件队列成功 ${files.completed}，失败 ${files.failed}${files.remaining ? `，待处理 ${files.remaining}` : ''}${unlisted ? `，同步阶段另有 ${unlisted} 份失败未进入文件队列` : ''}${scan.nextRound ? `，${scan.nextRound} 份变化留到下一轮` : ''}` + (summary.syncFailureExamples?.length ? '。'+summary.syncFailureExamples.join('。') : '') };
 }

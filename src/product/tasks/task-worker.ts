@@ -1,6 +1,6 @@
 import { libraryFolderSyncOptions } from '../../core/pmbrain-adapters/library-folder-policy.ts';
 import type { BrainEngine } from '../../core/engine.ts';
-import type { ProductTask, TaskWorkerMessage, MaintenanceCheckpoint } from './types.ts';
+import type { ProductTask, TaskWorkerCommand, MaintenanceCheckpoint } from './types.ts';
 import {DocumentOcrDeferred,validateDeferredDocument,cleanupDeferredDocument} from '../../core/pmbrain-adapters/deferred-document-ocr';
 import { loadConfig } from '../../core/config.ts';
 import { reloadLiveGateway } from '../../core/ai/reload-live-gateway.ts';
@@ -13,7 +13,7 @@ import { chooseCaptureModel, configuredCnyPrices } from '../../core/cycle/captur
 import { readEntityCaptureCostCap } from '../../core/cycle/entity-capture-budget.ts';
 import {runWithDreamBudget,checkDreamBudget} from './dream-budget';
 import {openTaskBudget,type TaskBudgetReply} from './task-budget';
-import {withTaskBudgetTracker} from '../../core/ai/gateway';
+import {getImageOcrModel, withTaskBudgetTracker} from '../../core/ai/gateway';
 import {DEFAULT_USD_TO_CNY} from '../../../shared/model-billing';
 import {isLocalConfiguredModel} from '../../../shared/model-services';
 import { splitProviderModelId } from '../../core/model-id.ts';
@@ -27,17 +27,19 @@ import { format } from 'node:util';
 import { stat } from 'node:fs/promises';
 import { setImmediate as yieldExecution, setTimeout as waitForBatch } from 'node:timers/promises';
 import type { VectorizationSchedule } from '../../../shared/background-vectorization';
-import {DocumentRuntime,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
-import { streamFileHash, assertImportFileSize, isOversizedImportError, resourceProtectionAbortsTask, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
+import {DocumentRuntime,SheetWindowDeferred,type DocumentResourceSample} from '../../core/document/resource-policy.ts';
+import { streamFileHash, assertImportFileSize, readSyncPath, matchesSyncFileStat } from './resource-guard.ts';
 import { relative, isAbsolute, join } from 'node:path';
 import { SyncFilesDeferred, isMissingSyncPath, type SyncFileRuntime } from '../../core/sync-file-runtime.ts';
 import {EntityCaptureWindowDeferred} from '../../core/pmbrain-adapters/entity-capture-window.ts';
 import {mergeCaptureWindow} from './capture-window.ts';
 import {runMaintenanceVectorization,mergeEmbeddingWindow,MaintenanceVectorizationDeferred,type MaintenanceVectorizationState} from './maintenance-vectorization.ts';
-import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
+import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { classifyErrorCode, isInfrastructureFailureCode } from '../../core/sync-failure-ledger.ts';
+import { summarizeSyncResults } from './sync-result.ts';
+import { LockUnavailableError } from '../../core/db-lock.ts';
 import { performSync } from '../../commands/sync.ts';
-import { readTaskCheckpoint, taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
+import { taskModelFingerprint, syncFileContentFingerprint, syncFileCompatibleFingerprints, retireAutomaticCapture } from './checkpoint.ts';
 import { DeepOutputReceipt } from './deep-output-receipt';
 import { planDeepRelations } from './deep-relation-work';
 import { loadAllowedSlugPrefixes } from '../../core/cycle/allowed-slug-prefixes';
@@ -53,81 +55,27 @@ import { DEEP_ORGANIZE_PHASE_HORIZON_MS } from './timeout.ts';
 import { classifyQuickScanHash, classifyQuickScanStat } from './quick-scan-index';
 import type { MaintenanceRoundProgress, MaintenanceStageId, MaintenanceStageResult } from '../../../shared/maintenance-progress';
 import {QuickVectorProgress} from './vector-progress';
-import {importOutcome} from '../../../shared/import-outcome';
+import { createImportSession } from './import-session.ts';
 
-let sequence = 0;
-const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-let abort = new AbortController();
-let ownerJobId: number | null = null;
-let ownerToken:string|undefined;
-const send = (message: TaskWorkerMessage) => parentPort!.postMessage(message);
-let importFile: string | undefined;
-let backgroundDocumentOcr=false;
-let constrained=false;
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { TaskWorkerChannel, type TaskWorkerSession } from './worker-channel.ts';
+
+const channel = new TaskWorkerChannel(message => parentPort!.postMessage(message));
+const activeSession = new AsyncLocalStorage<TaskWorkerSession>();
 const originalFetch = globalThis.fetch;
 globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+  const session = activeSession.getStore();
+  if (!session) return originalFetch(...args);
+  const { importFile, backgroundDocumentOcr, send } = session;
   const target = args[0] instanceof Request ? args[0].url : String(args[0]);
   if (importFile && /\/embeddings(?:\?|$)|:embedContent|:batchEmbedContents|\/api\/embed(?:\?|$)/.test(target)) send({ type: 'progress', event: { phase: 'import.vector', file: importFile } });
   const requestSignal=args[1]?.signal??(args[0] instanceof Request?args[0].signal:undefined);
-  return originalFetch(args[0],{...args[1],...(backgroundDocumentOcr?{keepalive:false}:{}),signal:AbortSignal.any([abort.signal,...(requestSignal?[requestSignal]:[])])});
+  return originalFetch(args[0],{...args[1],...(backgroundDocumentOcr?{keepalive:false}:{}),signal:AbortSignal.any([session.signal,...(requestSignal?[requestSignal]:[])])});
 }) as typeof fetch;
 
-function rpcValue(value: unknown): unknown {
-  if (value instanceof AbortSignal || typeof value === 'function') return undefined;
-  if (Array.isArray(value)) return value.map(rpcValue);
-  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, rpcValue(child)]));
-  }
-  return value;
-}
-
-function rpc(method: string, args: unknown[], scope?: number): Promise<unknown> {
-  abort.signal.throwIfAborted();
-  const id = ++sequence;
-  if (importFile && ['putPage', 'upsertChunks', 'updateChunkEmbedding', 'setPageAliases'].includes(method)) {
-    send({ type: 'progress', event: { phase: 'import.write', file: importFile } });
-    if (method === 'putPage') {
-      const page = args[1] as { title: string; type: string };
-      send({ type: 'progress', page: { slug: String(args[0]), title: page.title, type: page.type } });
-    }
-  }
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    send({ type: 'rpc', id, method, args: args.map(rpcValue), scope });
-  });
-}
-
-function proxyEngine(kind: BrainEngine['kind'], scope?: number): BrainEngine {
-  return new Proxy({ kind }, {
-    get(target, property) {
-      if (property === 'kind') return target.kind;
-      if (['then', '_db', '_sql'].includes(String(property))) return undefined;
-      if (property === 'db') return {
-        query: async (sql: string, args: unknown[] = []) => ({ rows: await rpc('executeRaw', [sql, args], scope) }),
-      };
-      if (property === 'sql') return (parts: TemplateStringsArray, ...args: unknown[]) => {
-        const sql = parts.reduce((text, part, index) => `${text}${index ? `$${index}` : ''}${part}`, '');
-        return rpc('executeRaw', [sql, args], scope);
-      };
-      if (property === 'transaction' || property === 'withReservedConnection') {
-        return async (fn: (engine: BrainEngine) => Promise<unknown>) => {
-          const child = await rpc(`${String(property)}.open`, [], scope) as number;
-          try {
-            const result = await fn(proxyEngine(kind, child));
-            await rpc('scope.close', [true], child);
-            return result;
-          } catch (error) {
-            if (!abort.signal.aborted) await rpc('scope.close', [false], child).catch(() => {});
-            throw error;
-          }
-        };
-      }
-      return (...args: unknown[]) => rpc(String(property), args, scope);
-    },
-  }) as BrainEngine;
-}
-
 const writeLog = (chunk: unknown) => {
+  const send = activeSession.getStore()?.send;
+  if (!send) return true;
   const text=String(chunk);
   for(const line of text.split('\n')){
     if(line.startsWith('[pmbrain large-document] ')){
@@ -144,7 +92,8 @@ for (const method of ['log', 'error', 'warn', 'info', 'debug'] as const) {
 }
 setCliOptions({ ...DEFAULT_CLI_OPTIONS, progressJson: true });
 
-async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { type: 'dream' }>['input'], progressPrefix:string[] = []) {
+async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, input: Extract<ProductTask, { type: 'dream' }>['input'], progressPrefix:string[] = []) {
+  const { send, rpc, ownerJobId } = session;
   const stagedFull = isStagedDeepOrganize(input);
   let deepOutput: DeepOutputReceipt | undefined;
   const checkpoint: MaintenanceCheckpoint = input.checkpoint ?? { phases: {}, reports: {} };
@@ -204,13 +153,17 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   let unchanged = 0;
   const roots = new Map<string, string>();
   const fileRuntime: SyncFileRuntime | undefined = usesSyncFileQueue(input) ? {
-    signal: abort.signal,
+    signal: session.signal,
     get collectOnly(){return syncPlan?.preparing;},
     listFiles: syncPlan ? async (root,discover)=>{
       const paths=await syncPlan.list(root,discover);
       if(syncPlan.preparing&&!syncPlan.current?.complete){
         const sourceRoot=(await fetchSource(engine,syncPlan.sourceId))?.local_path??'';
-        await syncPlan.loadFingerprints(engine,sourceRoot,root,paths);
+        let model: string | null | undefined;
+        if (stagedFull && paths.some(path => isImageFilePath(path))) {
+          try { model = getImageOcrModel(); } catch { model = null; }
+        }
+        await syncPlan.loadFingerprints(engine,sourceRoot,root,paths,model);
       }
       return paths;
     } : undefined,
@@ -228,7 +181,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         return result;
       }
       options={...options,desktopDeepSync:stagedFull,deferDocumentOcr:true,deferredOcrVectors:input.phase==='sync',deferredOcrMaintenanceOwnerId:input.phase==='sync'?undefined:ownerJobId??undefined};
-      abort.signal.throwIfAborted();
+      session.signal.throwIfAborted();
       if(capacityReached)return {slug:'',status:'skipped',chunks:0,deferred:true};
       const sourceId = options.sourceId ?? 'default';
       if (!roots.has(sourceId)) roots.set(sourceId, (await fetchSource(engine, sourceId))?.local_path ?? '');
@@ -265,22 +218,26 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         };
         if(oversized)return remember({...base,hash:`oversize:${snapshot.size}:${snapshot.mtimeMs}`},false);
         const stored=syncPlan!.stored(sourceRoot,relativePath);
+        if (stagedFull && options.documentOcr && isImageFilePath(relativePath) && stored?.refreshOcrReceipt) {
+          options = {...options,refreshOcrReceipt:true};
+          base.options = options;
+        }
         const statDecision=classifyQuickScanStat(stored,snapshot.size,snapshot.mtimeMs,fingerprint,compatible,snapshot.ctimeMs);
-        if(statDecision==='unchanged')return remember({...base,hash:stored!.hash},true);
+        if(statDecision==='unchanged' && !options.refreshOcrReceipt)return remember({...base,hash:stored!.hash},true);
         if(statDecision==='same-bytes')return remember({...base,hash:stored!.hash},false);
-        const hash=await streamFileHash(path,abort.signal).catch(error=>{
+        const hash=await streamFileHash(path,session.signal).catch(error=>{
           if(isMissingSyncPath(error))return null;
           throw error;
         });
         if(hash===null||!matchesSyncFileStat(base,await readSyncPath(path)))return nextRound();
         const hashed=classifyQuickScanHash(stored,hash,fingerprint,compatible,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
-        if(hashed.unchanged&&!stored?.repairRequired){
+        if(hashed.unchanged&&!stored?.repairRequired&&!options.refreshOcrReceipt){
           if(hashed.refresh)syncPlan!.noteRefresh(sourceRoot,relativePath,snapshot.size,snapshot.mtimeMs,snapshot.ctimeMs);
           return remember({...base,hash},true);
         }
         return remember({...base,hash},false);
       }
-      const hash = oversized?`oversize:${snapshot.size}:${snapshot.mtimeMs}`:await streamFileHash(path,abort.signal);
+      const hash = oversized?`oversize:${snapshot.size}:${snapshot.mtimeMs}`:await streamFileHash(path,session.signal);
       const file: import('./types').SyncFileInput = { path, relativePath, sourceRoot, originalPath,
         originalSize: snapshot.size, originalMtime: snapshot.mtimeMs, originalCtime: snapshot.ctimeMs, hash,
         quickMaintenance:input.preset==='quick',
@@ -397,28 +354,28 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
     afterSync: input.preset === 'quick' && !input.dryRun ? (sourceId: string, root: string, result: import('../../commands/sync.ts').SyncResult) => rpc('task.gitCommit', [sourceId, root, result]) : undefined,
     dryRun: input.dryRun, sourceId,
     captureEntitySlugs:input.slugs,
-    captureEntitiesConcurrency:()=>constrained||engine.kind==='pglite'&&captureModel?.ok&&isLocalConfiguredModel(captureModel.model,loadConfig()?.desktop?.model_services??[])?1:4,
+    captureEntitiesConcurrency:()=>session.constrained||engine.kind==='pglite'&&captureModel?.ok&&isLocalConfiguredModel(captureModel.model,loadConfig()?.desktop?.model_services??[])?1:4,
     privateQueueOwnerJobId: ownerJobId,
-    signal: abort.signal,
+    signal: session.signal,
     includeOffice: true,
     syncConcurrency: 1,
     synthInputFile: input.input,
     synthDate: input.date, synthFrom: input.from, synthTo: input.to,
     proposeTakesPageLimit: input.maxPages,
     embedPageLimit: input.maxPages,
-    embedBatchSize: constrained?32:100,
-    getEmbedBatchSize:()=>constrained?32:100,
+    embedBatchSize: session.constrained?32:100,
+    getEmbedBatchSize:()=>session.constrained?32:100,
     embedTimeBudgetMs: 10 * 60 * 1000,
     ...(input.preset === 'full' ? { deadlineAtMs: Date.now() + DEEP_ORGANIZE_PHASE_HORIZON_MS } : {}),
     embedRuntime:!input.dryRun?async(sourceId?:string)=>runMaintenanceVectorization(engine,sourceId,()=>rpc('task.maintenanceVectorizationState',[]) as Promise<MaintenanceVectorizationState>,{
-      pageLimit:input.maxPages,signal:abort.signal,
+      pageLimit:input.maxPages,signal:session.signal,
       onProgress:(schedule,slug,done,total)=>send({type:'progress',background:schedule,event:{phase:'embed',file:slug,stage:`${schedule.reason} · 当前资料 ${done}/${total} 段已保存`}}),
     }):undefined,
     proposeTakesRequireChunks: true,
     proposeTakesDrain: input.drainProposals,
     proposeTakesWindowMs: (input.windowSeconds ?? 3600) * 1000,
-    yieldBetweenPhases:async()=>{await yieldExecution();if(constrained)Bun.gc(false);},
-    yieldDuringPhase:async()=>{abort.signal.throwIfAborted();await yieldExecution();if(constrained)Bun.gc(false);},
+    yieldBetweenPhases:async()=>{await yieldExecution();if(session.constrained)Bun.gc(false);},
+    yieldDuringPhase:async()=>{session.signal.throwIfAborted();await yieldExecution();if(session.constrained)Bun.gc(false);},
   };
   const queueQuickVectors = async (report: import('../../core/cycle.ts').CycleReport, id: string) => {
     const sync = report.phases.find(phase => phase.phase === 'sync') as (import('../../core/cycle.ts').PhaseResult & { pagesAffected?: string[] }) | undefined;
@@ -445,7 +402,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
     const sources=ids.map(id=>{const source=available.find(source=>source.id===id);if(!source)throw new Error(`知识源 ${id} 已停用或不存在，不能继续本轮任务`);return source;});
     if(!sources.length)throw new Error('没有可同步的知识源');
     for(const source of sources){
-      abort.signal.throwIfAborted();quickPlan.sourceId=source.id;
+      session.signal.throwIfAborted();quickPlan.sourceId=source.id;
       await quickPlan.restore(source.id);
       if(quickPlan.current?.complete)continue;
       send({type:'progress',scope:{name:source.name,index:sources.indexOf(source),total:sources.length}});
@@ -478,7 +435,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
       let completed=0;
       for(const [index,source] of sources.entries()){
         if (legacyCompletedReports.has(source.id)) continue;
-        abort.signal.throwIfAborted();quickPlan.sourceId=source.id;
+        session.signal.throwIfAborted();quickPlan.sourceId=source.id;
         send({type:'progress',scope:{name:source.name,index,total:sources.length}});
         const before=Date.now();
         const options=await phaseOptions(source.id);
@@ -538,7 +495,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
     const startedAt = new Date();
     const sources = (await loadAllSources(engine)).filter(row => parseSourceConfig(row.config).syncEnabled !== false);
     for (const [index, source] of sources.entries()) {
-      abort.signal.throwIfAborted();
+      session.signal.throwIfAborted();
       if (checkpoint.reports[source.id]) {
         reports.push({ sourceId: source.id, report: checkpoint.reports[source.id] as unknown as import('../../core/cycle.ts').CycleReport });
         continue;
@@ -618,7 +575,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
     notifyDeep();
     for (const [stageIndex, stage] of DEEP_ORGANIZE_STAGES.entries()) {
       if (stageReady(stage)) continue;
-      abort.signal.throwIfAborted();
+      session.signal.throwIfAborted();
       const prior = deepRound.stage === stage.id ? deepRound.current : undefined;
       deepRound.stage = stage.id;
       deepRound.current = {
@@ -637,7 +594,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
         if (stage.id === 'sync') {
           syncPlan.preparing = true;
           for (const [index, source] of sources.entries()) {
-            abort.signal.throwIfAborted();
+            session.signal.throwIfAborted();
             syncPlan.sourceId = source.id;
             await syncPlan.restore(source.id);
             if (syncPlan.current?.complete) continue;
@@ -665,7 +622,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
           }
           syncPlan.preparing = false; pendingFiles = false; capacityReached = false;
           for (const [index, source] of sources.entries()) {
-            abort.signal.throwIfAborted();
+            session.signal.throwIfAborted();
             syncPlan.sourceId = source.id;
             if (!syncPlan.current?.complete) continue;
             send({ type: 'progress', scope: { name: source.name, index, total: sources.length } });
@@ -703,7 +660,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
           }
         } else if (stage.id !== 'sync') {
           for (const [index, source] of sources.entries()) {
-            abort.signal.throwIfAborted();
+            session.signal.throwIfAborted();
             syncPlan.sourceId = source.id;
             send({ type: 'progress', scope: { name: source.name, index, total: sources.length } });
             const options = await phaseOptions(source.id);
@@ -720,7 +677,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
               }
             }
             const relations = stage.id === 'relations'
-              ? await planDeepRelations(engine, source.id, prioritySlugs) : undefined;
+              ? await planDeepRelations(engine, source.id, prioritySlugs, 'all') : undefined;
             if (stage.id === 'entities') {
               const requested = await rpc('task.captureRequest', [source.id]) as string[] | undefined;
               if (requested) checkpoint.captureRequests = { ...checkpoint.captureRequests, [source.id]: requested };
@@ -763,7 +720,7 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
           }
         }
         const snapshots = sources.flatMap(source => (checkpoint.phases[source.id] ?? []).filter(phase => (stage.phases as readonly string[]).includes(phase.phase)));
-        let summary = summarizeDeepStage(stage.id, snapshots, deepRound.scan);
+        let summary = summarizeDeepStage(stage.id, snapshots, deepRound.scan, checkpoint.priorRelations);
         if (stage.id === 'sync') {
           const counts = await rpc('task.maintenanceFileCounts', []) as { total: number; completed: number; failed: number; remaining: number };
           summary = applyDeepSyncFileCounts(summary, deepRound.scan, counts);
@@ -817,13 +774,14 @@ async function runDreamTask(engine: BrainEngine, input: Extract<ProductTask, { t
   return report;
 }
 
-async function runSearchOptimize(engine: BrainEngine): Promise<void> {
+async function runSearchOptimize(session: TaskWorkerSession, engine: BrainEngine): Promise<void> {
+  const { send, rpc } = session;
   let stalePageAttempts = 0;
   let schedule: VectorizationSchedule | undefined;
   let lastBatchAt = 0;
   const windowEndsAt = Date.now() + 60000;
   for (;;) {
-    abort.signal.throwIfAborted();
+    session.signal.throwIfAborted();
     const state = await rpc('task.searchOptimizeState', []) as {
       paused?: boolean;
       done?: number;
@@ -879,13 +837,13 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
         slugs: [next.slug],
         sourceId: next.sourceId,
         batchSize: 32,
-        getBatchSize: () => Math.min(constrained ? 4 : 32, schedule?.batchSize || 4),
+        getBatchSize: () => Math.min(session.constrained ? 4 : 32, schedule?.batchSize || 4),
         writeBatchSize: engine.kind === 'pglite' ? 1 : 4,
         quiet: true,
-        signal: abort.signal,
+        signal: session.signal,
         pauseCheck: async () => {
           const delay = (schedule?.delayMs ?? 0) - (Date.now() - lastBatchAt);
-          if (delay > 0) await waitForBatch(delay, undefined, { signal: abort.signal });
+          if (delay > 0) await waitForBatch(delay, undefined, { signal: session.signal });
           const current = await rpc('task.searchOptimizeState', []) as { paused?: boolean; schedule?: VectorizationSchedule };
           schedule = current.schedule;
           return Boolean(current.paused || schedule?.mode === 'waiting' || Date.now() >= windowEndsAt);
@@ -896,8 +854,8 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
         },
       });
     } catch (error) {
-      if (abort.signal.aborted) {
-        const reason = abort.signal.reason;
+      if (session.signal.aborted) {
+        const reason = session.signal.reason;
         throw reason instanceof Error ? reason : new Error(typeof reason === 'string' ? reason : 'service_shutdown: 本地服务关闭');
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -913,8 +871,8 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
       throw error;
     }
     stalePageAttempts = 0;
-    if (abort.signal.aborted) {
-      const reason = abort.signal.reason;
+    if (session.signal.aborted) {
+      const reason = session.signal.reason;
       throw reason instanceof Error ? reason : new Error(typeof reason === 'string' ? reason : 'service_shutdown: 本地服务关闭');
     }
     if (embedded.incomplete) {
@@ -935,7 +893,8 @@ async function runSearchOptimize(engine: BrainEngine): Promise<void> {
   }
 }
 
-async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, { type: 'embed' }>['input']): Promise<void> {
+async function runQuickVector(session: TaskWorkerSession, engine: BrainEngine, input: Extract<ProductTask, { type: 'embed' }>['input']): Promise<void> {
+  const { send, rpc } = session;
   const sourceId = input.sourceId ?? 'default';
   const slugs = [...new Set(input.slugs ?? [])];
   const live = await engine.executeRaw<{ slug: string }>(`SELECT p.slug FROM pages p JOIN sources s ON s.id=p.source_id
@@ -945,7 +904,7 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
   const windowMs = Math.max(1, Math.min(1_800_000, input.windowMs ?? 1_800_000));
   const windowAbort = new AbortController();
   const timer = setTimeout(() => windowAbort.abort(new Error('本轮向量窗口已结束')), windowMs);
-  const signal = AbortSignal.any([abort.signal, windowAbort.signal]);
+  const signal = AbortSignal.any([session.signal, windowAbort.signal]);
   const preflightSession = new EmbedPreflightSession();
   let schedule: VectorizationSchedule | undefined;
   let lastBatchAt = 0;
@@ -967,7 +926,7 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
       await rpc('task.searchOptimizeForgetPage', [sourceId, slug]);
       const result = await runEmbedCore(engine, {
         slugs: [slug], sourceId, batchSize: 32, writeBatchSize: engine.kind === 'pglite' ? 1 : 4,
-        getBatchSize: () => Math.min(constrained ? 4 : 32, schedule?.batchSize || 4),
+        getBatchSize: () => Math.min(session.constrained ? 4 : 32, schedule?.batchSize || 4),
         preflightSession, quiet: true, signal,
         pauseCheck: async () => {
           const delay = (schedule?.delayMs ?? 0) - (Date.now() - lastBatchAt);
@@ -983,7 +942,7 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
       });
       embedded += result.embedded;
       if (result.incomplete || signal.aborted) {
-        if (abort.signal.aborted) throw abort.signal.reason;
+        if (session.signal.aborted) throw session.signal.reason;
         vectorSnapshot(slug);
         send({ type: 'deferred', phase: 'quick_vector' });
         return;
@@ -997,7 +956,7 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
       done++;
       vectorProgress.complete(slug);vectorSnapshot(slug);
     }
-    if (abort.signal.aborted) throw abort.signal.reason;
+    if (session.signal.aborted) throw session.signal.reason;
     if (windowAbort.signal.aborted) {
       vectorSnapshot();
       send({ type: 'deferred', phase: 'quick_vector' });
@@ -1006,7 +965,7 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
     vectorSnapshot(undefined,true);
     send({ type: 'result', result: { quickVector: true, status: 'ok', pages: done, embedded } });
   } catch (error) {
-    if (windowAbort.signal.aborted && !abort.signal.aborted) {
+    if (windowAbort.signal.aborted && !session.signal.aborted) {
       vectorSnapshot();
       send({ type: 'deferred', phase: 'quick_vector' });
       return;
@@ -1017,13 +976,15 @@ async function runQuickVector(engine: BrainEngine, input: Extract<ProductTask, {
   }
 }
 
-async function execute(task:ProductTask,kind:BrainEngine['kind'],skipBudget=false){
-  if(task.type!=='sync-file'||skipBudget)return executeTask(task,kind);
+async function execute(session: TaskWorkerSession, task:ProductTask,kind:BrainEngine['kind'],skipBudget=false){
+  const { rpc } = session;
+  if(task.type!=='sync-file'||skipBudget)return executeTask(session, task,kind);
   const tracker=await openTaskBudget(request=>rpc('task.budget',[request]) as Promise<TaskBudgetReply>);
-  return tracker?withTaskBudgetTracker(tracker,()=>executeTask(task,kind)):executeTask(task,kind);
+  return tracker?withTaskBudgetTracker(tracker,()=>executeTask(session, task,kind)):executeTask(session, task,kind);
 }
-async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
-  const rawEngine = proxyEngine(kind);
+async function executeTask(session: TaskWorkerSession, task: ProductTask, kind: BrainEngine['kind']) {
+  const { send, rpc, ownerJobId, ownerToken } = session;
+  const rawEngine = session.engine(kind);
   const engine = task.type==='sync-file'&&task.input.quickMaintenance
     ? await (await import('./quick-config-snapshot.ts')).loadQuickConfigSnapshot(rawEngine) : rawEngine;
   if (loadConfig()) await reloadLiveGateway(engine);
@@ -1037,20 +998,19 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     await new SyncFileQueue(engine).validate(input);
     const checkedPath = input.scanValidated ? input.path : input.originalPath ?? input.path;
     const snapshot = await stat(checkedPath);
-    importFile = input.relativePath;
-    send({type:'progress',event:{phase:'import.process',file:importFile}});
+    session.importFile = input.relativePath;
+    send({type:'progress',event:{phase:'import.process',file:session.importFile}});
     await rpc('task.inputFile', [{ path: checkedPath, size: snapshot.size, mtimeMs: snapshot.mtimeMs }]);
     try {
       const ocrOriginalPath = input.scanValidated && input.options.documentOcr ? null : input.originalPath ?? null;
-      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
-      abort.signal.throwIfAborted();
-      const page = imported.slug ? await engine.getPage(imported.slug, { sourceId: input.options.sourceId }) : null;
-      const manifest=page?await readDocumentChunkManifest(engine,page.id):undefined;
+      const imported = await importSyncFile(engine, input.path, input.relativePath, {...input.options,ocrOriginalPath},new DocumentRuntime({signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+      session.signal.throwIfAborted();
+      const manifest = imported.slug ? await readSyncPageManifest(engine, imported.slug, input.options.sourceId ?? 'default') : undefined;
       result = { slug: imported.slug, status: imported.error && imported.error !== 'unchanged' ? 'failed' : imported.status, chunks: imported.chunks,
-        error: imported.error, documentSummary: imported.documentSummary, largeDocument: imported.largeDocument,ocrPending:imported.ocrPending,ocrTaskId:imported.ocrTaskId,
-        pageHash: page?.content_hash, chunkHash:manifest?.chunk_hash, file: input.relativePath };
+        error: imported.error, writeKind: imported.writeKind, documentSummary: imported.documentSummary, largeDocument: imported.largeDocument,ocrPending:imported.ocrPending,ocrTaskId:imported.ocrTaskId,
+        pageHash: manifest?.content_hash, chunkHash:manifest?.chunk_hash, file: input.relativePath };
     } catch (error) {
-      abort.signal.throwIfAborted();
+      session.signal.throwIfAborted();
       const message = error instanceof Error ? error.message : String(error);
       if (isInfrastructureFailureCode(classifyErrorCode(message)) || /租约|Source|配置|处理期间已改变|快照已改变|SQL|constraint|database/i.test(message)) throw error;
       result = { slug: '', status: 'failed', chunks: 0, error: message, file: input.relativePath };
@@ -1069,7 +1029,7 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
         }
         await super.checkpoint(force);
       }
-    }({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>});
+    }({signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>});
     const work=async()=>{
     send({type:'progress',phases:['ocr'],event:{phase:'ocr',event:'start',stage:'后台补齐图片文字',file:expected.relativePath}});
     await runtime.checkpoint(true);
@@ -1088,8 +1048,8 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     const { runWorkbenchMemoryTask } = await import('../workbench/memory');
     const synthEnabled=await engine.getConfig('dream.synthesize.enabled');
     const synthConfigured=synthEnabled==='true'||synthEnabled!=='false'&&!!await engine.getConfig('dream.synthesize.session_corpus_dir');
-    result = await runWorkbenchMemoryTask(engine, task.input, abort.signal, { ownerJobId,ownerToken,organize:synthConfigured?async(path,sourceId)=>{
-      const report=await runDreamTask(engine,{phase:'synthesize',input:path,sourceId,checkpoint:task.input.knowledgeCheckpoint});
+    result = await runWorkbenchMemoryTask(engine, task.input, session.signal, { ownerJobId,ownerToken,organize:synthConfigured?async(path,sourceId)=>{
+      const report=await runDreamTask(session, engine,{phase:'synthesize',input:path,sourceId,checkpoint:task.input.knowledgeCheckpoint});
       const failure=maintenanceFailure(report);
       if(failure)throw new Error(failure);
       if(report.reason==='cycle_already_running')throw new Error('当前 Source 正在整理，记忆事实已保留，请稍后继续整理');
@@ -1102,18 +1062,7 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
     const filePhases = ['collect', 'process', 'write'];
     send({ type: 'progress', phases: filePhases });
     send({ type: 'progress', event: { phase: 'import.collect' } });
-    const completedPaths: string[] = [];
-    if (input.resumeCheckpointId) {
-      for (const file of await readTaskCheckpoint(input.resumeCheckpointId, true)) {
-        if (file.completed !== true || file.modelFingerprint !== taskModelFingerprint()) continue;
-        const current = await stat(String(file.absolutePath)).catch(() => null);
-        if (current?.size === file.size && typeof file.hash==='string' && await streamFileHash(String(file.absolutePath),abort.signal)===file.hash) {
-          completedPaths.push(String(file.path));
-        }
-      }
-    }
-    let vectorsPending = false;
-    let fileSnapshot: Record<string, unknown> = {};
+    const files = await createImportSession(input, session);
     const imported = await runStructuredImport(engine, {
       path: input.path, noEmbed: true, fresh: true, jsonOutput: true, reportFiles: true,
       includeOffice: input.includeOffice !== false,
@@ -1123,44 +1072,23 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
       structuredDocuments: input.structuredDocuments,
     }, {
       sourceId: input.sourceId,
-      documentRuntime:new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}),
-      runtime: {
-        signal: abort.signal,
-        completedPaths,
-        beforeFile: async path => {
-          importFile = path;
-          send({ type: 'progress', event: { phase: 'import.process', file: path } });
-          const file = await stat(path);
-          const rawFileHash = await streamFileHash(path, abort.signal);
-          fileSnapshot = { absolutePath: path, size: file.size, mtimeMs: file.mtimeMs, hash: rawFileHash, modelFingerprint: taskModelFingerprint() };
-          try {
-            await rpc('task.inputFile', [{ path, size: file.size, mtimeMs: file.mtimeMs }]);
-          } catch (error) {
-            if (!isOversizedImportError(error)) throw error;
-            return error instanceof Error ? error.message : String(error);
-          }
-          return { rawFileHash };
-        },
-        onFile: async progress => {
-          const outcome=importOutcome(progress);
-          if(outcome)send({type:'import-counts',value:{processed:outcome.processed,imported:Math.max(0,outcome.processed-outcome.failed-outcome.partial-outcome.unchanged),unchanged:outcome.unchanged,failed:outcome.failed,partial:outcome.partial}});
-          send({ type: 'progress', event: { phase: 'import.files', done: Number(progress.processed) } });
-          importFile = undefined;
-          const slug = progress.slug;
-          if (vectorsRequested && progress.vectorize === true && typeof slug === 'string' && slug && !slug.includes(':')) vectorsPending = true;
-          await rpc('task.checkpoint', [{ ...progress, ...fileSnapshot }]);
-        },
-      },
+      documentRuntime:new DocumentRuntime({signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}),
+      runtime: files.runtime,
     });
-    result = { ...imported, resumedFiles: completedPaths.length };
-    if (vectorsPending) result.vectorsPending = true;
+    result = files.finish(imported);
   } else if (task.type === 'dream') {
-    result = await runWithDreamBudget(task.input,async()=>({...await runDreamTask(engine,task.input)}),request=>rpc('task.budget',[request]) as Promise<TaskBudgetReply>);
+    result = await runWithDreamBudget(task.input,async()=>({...await runDreamTask(session, engine,task.input)}),request=>rpc('task.budget',[request]) as Promise<TaskBudgetReply>);
   } else if (task.type === 'sync') {
     const results = [];
     const gateway = await import('../../core/ai/gateway.ts');
     const { imageOcrSwitchOn, IMAGE_OCR_ENABLED_KEY } = await import('../../core/pmbrain-adapters/image-ocr-policy.ts');
     const imageOcr = imageOcrSwitchOn(await engine.getConfig(IMAGE_OCR_ENABLED_KEY)) && gateway.isOcrEnabled();
+    let nextQueueCheck=0;
+    const afterSheetBatch=async()=>{
+      if(Date.now()<nextQueueCheck)return;
+      nextQueueCheck=Date.now()+1000;
+      if(await rpc('task.sheetYield',[]))throw new SheetWindowDeferred();
+    };
     const requested = task.input.sourceId;
     for (const source of await loadAllSources(engine)) {
       const sourceConfig = parseSourceConfig(source.config);
@@ -1168,10 +1096,11 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
       const libraryFolder = sourceConfig.library_auto_sync === true;
       if (libraryFolder && !(await readSyncPath(source.local_path))?.isDirectory()) throw new Error('资料文件夹已不可用。');
       const queueVectors = !libraryFolder || Boolean(gateway.getConfiguredEmbeddingModel());
-      abort.signal.throwIfAborted();
+      session.signal.throwIfAborted();
+      send({type:'progress',event:{phase:'sync',event:'start',stage:'正在检查资料目录',totalKnown:false}});
       results.push(await performSync(engine, {
         sourceId: source.id, repoPath: source.local_path!,
-        concurrency: 1, signal: abort.signal, noEmbed:true,
+        concurrency: 1, signal: session.signal, noEmbed:true,
         ...(libraryFolder ? { localPathOnly: true, noPull: true, noExtract: true, ...libraryFolderSyncOptions(sourceConfig) } : {
           strategy: sourceConfig.strategy as SyncStrategy | undefined,
           includeOffice: sourceConfig.includeOffice === true,
@@ -1179,11 +1108,13 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
         }),
         documentOcr: imageOcr,
         fileRuntime:{
+          isolateDocumentLimits: true,
+          deferWhenBusy: true,
           canReconcileMissing: libraryFolder ? async () => false : undefined,
-          signal:abort.signal,
+          signal:session.signal,
           importFile:async(path,relativePath,options)=>{
             const local=relative(source.local_path!,path);
-            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({signal:abort.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
+            const imported=await importSyncFile(engine,path,relativePath,{...options,imageSourcePath:libraryFolder?relativePath:undefined,deferDocumentOcr:true,deferredOcrVectors:queueVectors,ocrOriginalPath:local.startsWith('..')||isAbsolute(local)?null:path},new DocumentRuntime({afterSheetBatch,signal:session.signal,sample:()=>rpc('task.documentResources',[]) as Promise<DocumentResourceSample>}));
             if(queueVectors&&!imported.ocrPending&&imported.slug&&(['imported','partial'].includes(imported.status)||imported.status==='skipped'&&!imported.error)){
               const [pending]=await engine.executeRaw('SELECT 1 FROM pages p JOIN content_chunks c ON c.page_id=p.id WHERE p.source_id=$1 AND p.slug=$2 AND p.deleted_at IS NULL AND c.embedding IS NULL LIMIT 1',[source.id,imported.slug]);
               if(pending)await rpc('task.searchOptimize',[source.id,[imported.slug]]);
@@ -1194,14 +1125,14 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
         },
       }));
     }
-    result = { results, errors: results.filter(row => ['blocked_by_failures', 'partial'].includes(row.status)).length };
+    result = summarizeSyncResults(results);
   } else if (task.type === 'assistant') {
     throw new Error('助手任务由工作台执行器处理');
   } else if (task.input.quickVector === true) {
-    await runQuickVector(engine, task.input);
+    await runQuickVector(session, engine, task.input);
     return;
   } else if (task.input.searchOptimize === true) {
-    await runSearchOptimize(engine);
+    await runSearchOptimize(session, engine);
     return;
   } else {
     const embed=task.input;
@@ -1211,12 +1142,12 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
       forceReembed: embed.forceReembed,
       catchUp: embed.catchUp,
       batchSize: 100,
-      getBatchSize:()=>constrained?32:100,
-      signal: abort.signal,
+      getBatchSize:()=>session.constrained?32:100,
+      signal: session.signal,
     });
     result = { ...embedded, catchUp: embed.catchUp === true, forceReembed: embed.forceReembed === true, ...(embedded.error ? { failures: [{ error: embedded.error }] } : {}) };
   }
-  abort.signal.throwIfAborted();
+  session.signal.throwIfAborted();
   if((task.type==='dream'&&task.input.preset!=='quick')||task.type==='sync'){
     const scope = task.type === 'sync' ? task.input.sourceId ?? null : task.input.allSources ? null : task.input.sourceId ?? 'default';
     const pending=await engine.executeRaw<{id:number;remaining:number}>(`SELECT (frontmatter->>'document_ocr_task_id')::int id,COALESCE((frontmatter->>'document_ocr_failed')::int,0)+COALESCE((frontmatter->>'document_ocr_skipped')::int,0) remaining FROM pages WHERE deleted_at IS NULL AND ($1::text IS NULL OR source_id=$1) AND frontmatter->>'document_ocr_deferred'='true' AND frontmatter ? 'document_ocr_task_id'`,[scope]);
@@ -1234,36 +1165,32 @@ async function executeTask(task: ProductTask, kind: BrainEngine['kind']) {
   }
 }
 
-parentPort!.on('message', message => {
-  if(message.type==='resource-pressure'){
-    constrained=message.constrained===true;
-    if(constrained)Bun.gc(false);
-  }else if (message.type === 'reply') {
-    const waiter = pending.get(message.id);
-    pending.delete(message.id);
-    if (message.error) {
-      if(resourceProtectionAbortsTask(message.error))abort.abort(new Error(message.error));
-      waiter?.reject(new Error(message.error));
-    }
-    else waiter?.resolve(message.value);
+parentPort!.on('message', (message: TaskWorkerCommand) => {
+  if (message.type === 'resource-pressure') {
+    channel.adjust(message.constrained);
+    if (message.constrained) Bun.gc(false);
+  } else if (message.type === 'reply') {
+    channel.reply(message);
   } else if (message.type === 'cancel') {
-    const reason=typeof message.reason==='string'?message.reason:'user_stop: 任务已取消';
-    abort.abort(new Error(reason));
-    for (const waiter of pending.values()) waiter.reject(new Error(reason));
-    pending.clear();
+    channel.cancel(message.reason ?? 'user_stop: 任务已取消');
   } else if (message.type === 'start') {
-    ownerJobId = Number.isSafeInteger(message.ownerJobId) ? message.ownerJobId : null;
-    ownerToken=typeof message.ownerToken==='string'?message.ownerToken:undefined;
-    constrained=message.constrained===true;
-    abort = new AbortController();
-    importFile = undefined;
-    backgroundDocumentOcr=message.task.type==='import'&&!!message.task.input.ocrOnly;
-    void execute(message.task, message.kind, message.skipBudget === true).catch(error => {
+    const session = channel.start({
+      ownerJobId: message.ownerJobId,
+      ownerToken: message.ownerToken,
+      constrained: message.constrained,
+      backgroundDocumentOcr: message.task.type === 'import' && !!message.task.input.ocrOnly,
+    });
+    const { send } = session;
+    void activeSession.run(session, () => execute(session, message.task, message.kind, message.skipBudget)).catch(error => {
+      if(message.task.type==='sync'&&error instanceof LockUnavailableError&&error.lockId.startsWith('gbrain-sync:')){
+        send({type:'deferred',phase:'sync_lock'});return;
+      }
+      if(error instanceof SheetWindowDeferred){send({type:'deferred',phase:'sheet_window'});return;}
       if(error instanceof DocumentOcrDeferred){send({type:'deferred',phase:message.task.type==='dream'?'maintenance_ocr':'document_ocr'});return;}
       if(error instanceof MaintenanceVectorizationDeferred){send({type:'deferred',phase:'maintenance_embed'});return;}
       if(error instanceof EntityCaptureWindowDeferred){send({type:'deferred',phase:'capture_entities'});return;}
       if (error instanceof SyncFilesDeferred) { send({ type: 'deferred' }); return; }
       send({ type: 'error', error: error instanceof Error ? error.message : String(error) });
-    });
+    }).finally(() => channel.finish(session));
   }
 });

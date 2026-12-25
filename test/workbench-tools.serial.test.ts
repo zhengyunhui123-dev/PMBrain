@@ -18,6 +18,36 @@ const question = { id: 'q', text: '核对项目预算', role: 'user' as const, s
 const hit = { source_id: 'a', slug: 'project', title: '项目预算', snippet: '初步预算' };
 const search = async () => ({ results: [hit] } as any);
 
+test('空检索后正常回答保留正文，显示未使用知识库', async () => {
+  let requests = 0;
+  const reply = '项目里程碑是用来检验关键进展的节点。';
+  __setChatTransportForTests(async () => ++requests === 1 ? call('knowledge_search', { query: '里程碑' }) : text(reply));
+  const answer = knowledgeWorkbenchAnswer({} as PGLiteEngine, { search: async () => ({ results: [] }) as never, answer: chat, loop: toolLoop });
+  const result = await answer({ messages: [{ ...question, text: '什么是项目里程碑？' }], model: 'service-test:chat', knowledge: true, signal: AbortSignal.timeout(5000), progress: () => {} });
+  expect(result).toMatchObject({ text: reply, knowledge: 'none', citations: [] });
+  expect(requests).toBe(2);
+});
+
+test('预检索为空且模型直接回答，至多提示一次检索后交付原回答', async () => {
+  let requests = 0;
+  const reply = '先列目标，再为每个目标设定可以核对的里程碑。';
+  __setChatTransportForTests(async () => { requests++; return text(reply); });
+  const answer = knowledgeWorkbenchAnswer({} as PGLiteEngine, { search: async () => ({ results: [] }) as never, answer: chat, loop: toolLoop });
+  const result = await answer({ messages: [{ ...question, text: '怎么设定里程碑？' }], model: 'service-test:chat', knowledge: true, signal: AbortSignal.timeout(5000), progress: () => {} });
+  expect(result).toMatchObject({ text: reply, knowledge: 'none', citations: [] });
+  expect(requests).toBe(2);
+});
+
+test('明确要求通用说明时直接回答，不把历史资料当成引用', async () => {
+  let searches = 0;
+  const reply = '项目里程碑是用来检验关键进展的节点。';
+  __setChatTransportForTests(async () => text(reply));
+  const answer = knowledgeWorkbenchAnswer({ getPage: async () => null } as unknown as PGLiteEngine, { search: async () => { searches++; return search(); }, answer: chat, loop: toolLoop });
+  const result = await answer({ messages: [{ ...question, text: '不用查知识库，解释一下什么是里程碑。' }], priorCitations: [{ sourceId: 'a', slug: 'project', title: '项目资料', snippet: '旧处理结果' }], model: 'service-test:chat', knowledge: true, signal: AbortSignal.timeout(5000), progress: () => {} });
+  expect(result).toMatchObject({ text: reply, knowledge: 'off', citations: [] });
+  expect(searches).toBe(0);
+});
+
 test('历史工具读到的资料继续进入来源表，旧回答的错引不覆盖本轮来源编号', async () => {
   const citations = [
     { sourceId: 'a', slug: 'memory/fact-1', kind: 'memory' as const, factId: 1, title: '清单偏好', snippet: '先写合计再写明细' },

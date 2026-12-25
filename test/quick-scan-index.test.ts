@@ -129,3 +129,17 @@ test('扫描过程只把清单追加到本地，结束才保存到库；中断�
   expect(resumed.sources.default.complete).toBe(false);
   expect(saves).toBe(1);
 }));
+
+test('深度目录清单重验同字节图片，回执缺失、部分完成和模型变化不能被缓存吞掉', async () => {
+  const {OCR_RECEIPT_VERSION:version,OCR_PROMPT_VERSION:promptVersion}=await import('../src/core/ocr');
+  const key=quickScanManifestKey('default',home,'a.png');
+  for(const model of [undefined,'a','b'])for(const status of ['complete','partial','skipped',null])for(const failed of [0,1]){
+    const receipt=status?{status,failed,model:'a',sourceHash:'abc',version,promptVersion}:null;
+    const engine={async executeRaw(sql:string){return sql.includes('FROM config')?
+      [{key,value:JSON.stringify(manifest({pageHash:'abc',chunkHash:'x'}))}]:
+      [{slug:'note',content_hash:'abc',chunks:1,chunk_hash:'x',ocr_eligible:true,receipt}];
+    }} as unknown as BrainEngine;
+    const stored=(await loadQuickScanFingerprints(engine,'default',home,home,[join(home,'a.png')],model)).get(key);
+    expect(!!stored?.refreshOcrReceipt).toBe(model!==undefined&&(model!=='a'||status!=='complete'||failed>0));
+  }
+});

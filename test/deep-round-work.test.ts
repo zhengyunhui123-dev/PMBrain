@@ -1,3 +1,5 @@
+import {taskCanRetry} from '../admin/src/product/task-presentation';
+import { toRun } from '../src/product/tasks/run-presentation';
 import { expect, test } from 'bun:test';
 import { mixRoundWork } from '../src/core/pmbrain-adapters/deep-round-work';
 import { maintenanceFailure } from '../src/product/tasks/maintenance-orchestration';
@@ -36,4 +38,24 @@ test('先前有成果不能掩盖后续数据库故障或网络故障', () => {
   }
   const phase = { phase: 'capture_entities', status: 'warn', details: { stop_reason: 'failure', pages_processed: 1, page_failures: [{ reason: 'timeout exceeded' }, { reason: 'connection terminated unexpectedly' }] } };
   expect(maintenanceFailure({ status: 'partial', phases: [phase] })).not.toBeNull();
+});
+
+test('深度整理混合解析失败按持久化的单页结果判断，整批无成果不能报完成', () => {
+  const details = { isolated_output_failures:true, fatal_failure:false, stop_reason:'parse', pages_processed:51, pages_remaining:1742,
+    page_failures:['parse','ingest_validation','truncated'].map(kind=>({kind,reason:'ingest_provider_parse'})) };
+  const failure = (extra:object) => maintenanceFailure({status:'partial',phases:[{phase:'capture_entities',status:'warn',details:{...details,...extra}}]});
+  expect(failure({})).toBeNull();
+  const result={status:'partial',phases:[{phase:'lint',status:'warn',details:{dryRun:true}},{phase:'capture_entities',status:'warn',details:{...details,pages_failed:36}}]};
+  const run=toRun({id:28026,status:'failed',data:{kind:'dream_full',task:{type:'dream',input:{preset:'full'}}},result,
+    progress:{product:{name:'AI 深度整理',deep:{stage:'done',stages:[]},steps:[{id:'entities',label:'识别实体',phases:['capture_entities'],status:'failed'}],metrics:[],errorReason:'旧错误'}},
+    created_at:new Date(),updated_at:new Date(),finished_at:new Date(),error_text:'实体摄入失败：ingest_provider_parse: invalid JSON'} as any);
+  expect(run.status).toBe('completed');
+  expect(run.result).toMatchObject({status:'partial'});
+  expect(taskCanRetry({...run})).toBe(true);
+  expect(taskCanRetry({...run,result:undefined})).toBe(true);
+  expect(run.error).toBeNull();
+  expect(run.product?.stage).toContain('部分完成');
+  expect(run.product?.steps.find(step=>step.phases.includes('capture_entities'))?.detail).toContain('失败 36 页');
+  for(const extra of [{pages_processed:0},{fatal_failure:true},{isolated_output_failures:false},{page_failures:[...details.page_failures,{kind:'network'}]}])
+    expect(failure(extra)).not.toBeNull();
 });

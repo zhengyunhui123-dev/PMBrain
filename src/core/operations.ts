@@ -448,33 +448,6 @@ function stampRetrievalDiagnostics(
   }
 }
 
-function maybeCaptureSearch(
-  ctx: OperationContext,
-  queryText: string,
-  results: SearchResult[],
-  latency_ms: number,
-  vectorEnabled: boolean,
-  meta?: HybridSearchMeta | null,
-): void {
-  if (!isEvalCaptureEnabled(ctx.config)) return;
-  void captureEvalCandidate(
-    ctx.engine,
-    {
-      tool_name: 'search',
-      query: queryText,
-      results,
-      meta: meta ?? { vector_enabled: vectorEnabled, detail_resolved: null, expansion_applied: false },
-      latency_ms,
-      remote: ctx.remote ?? false,
-      expand_enabled: false,
-      detail: null,
-      job_id: ctx.jobId ?? null,
-      subagent_id: ctx.subagentId ?? null,
-    },
-    { scrub_pii: isEvalScrubEnabled(ctx.config) },
-  );
-}
-
 // --- Page CRUD ---
 
 const get_page: Operation = {

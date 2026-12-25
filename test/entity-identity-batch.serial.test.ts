@@ -13,6 +13,9 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { PostgresEngine } from '../src/core/postgres-engine.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { ToolCtx, ToolDef } from '../src/core/minions/types.ts';
+import { decideCapturedIdentity, loadIngestCandidates, refreshIngestCandidates } from '../src/core/pmbrain-adapters/entity-identity-decision.ts';
+import { captureReceiptProof, reuseCaptureReceipt } from '../src/core/pmbrain-adapters/entity-capture-receipts.ts';
+import { runReindexAliases } from '../src/commands/reindex-aliases.ts';
 import { parseMarkdown } from '../src/core/markdown.ts';
 import { entityIngestTools, type EntityIngestContext } from '../src/core/pmbrain-adapters/entity-ingest-workflow.ts';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
@@ -88,7 +91,7 @@ test('一个名称冲突不会挡住同批的正常人物，也不会按相近�
   const original = engine.executeRaw;
   let fullReads = 0;
   engine.executeRaw = (async function (this: BrainEngine, sql: string, params?: unknown[]) {
-    if (sql.includes('jsonb_agg') && (sql.includes('p.type = ANY') || sql.includes('p.type=ANY'))) fullReads += 1;
+    if (sql.includes('page_aliases') && sql.includes('p.type = ANY') && Array.isArray(params?.[2]) && params[2].length === 0) fullReads += 1;
     return original.call(this, sql, params);
   }) as BrainEngine['executeRaw'];
   try {
@@ -191,3 +194,113 @@ test('普通保存错误留在当前实体，数据库和权限错误仍然停�
     expect(await engine.getPage('projects/second')).toBeNull();
   }
 });
+
+test('单独重建、替换或移除别名后身份判断与重新加载一致，跨来源不混用', async () => {
+  await engine.executeRaw("INSERT INTO sources(id,name) VALUES ('scope','测试一'),('outside','测试二') ON CONFLICT DO NOTHING");
+  const slug = 'projects/scope-test';
+  const title = '澄江总平台';
+  const alias = '星流代号';
+  const sources = ['scope', 'default'];
+  for (const sourceId of [...sources,'outside']) {
+    await engine.putPage(slug, { type: 'project', title, compiled_truth: '测试内容', frontmatter: { aliases: [alias] } }, { sourceId });
+    await engine.setPageAliases(slug, sourceId, ['旧代号']);
+  }
+  const decide = (pages: Awaited<ReturnType<typeof loadIngestCandidates>>) => decideCapturedIdentity({
+    title: alias, type: 'project', slug: 'projects/proposed', sourceId: 'scope', pageExists: false, pages, chunkBody: alias,
+  });
+  let pages = await loadIngestCandidates(engine, sources);
+  expect(decide(pages).decision).toBe('create');
+  const refresh = async () => {
+    const next = await refreshIngestCandidates(engine, pages, sources);
+    const full = await loadIngestCandidates(engine, sources);
+    expect(decide(next)).toEqual(decide(full));
+    expect(next.map(page => page.knowledge_revision).sort()).toEqual(full.map(page => page.knowledge_revision).sort());
+    pages = next;
+  };
+  const unchanged = pages;
+  await runReindexAliases(engine, ['--source','outside']);
+  await refresh();
+  expect(pages).toBe(unchanged);
+  await runReindexAliases(engine, ['--source','default']);
+  await refresh();
+  expect(decide(pages)).toMatchObject({ decision: 'reuse', source_id: 'default' });
+  await runReindexAliases(engine, ['--source','scope']);
+  await refresh();
+  expect(decide(pages)).toMatchObject({ decision: 'reuse', source_id: 'scope' });
+  await engine.executeRaw('UPDATE page_aliases SET alias_text=$1 WHERE slug=$2 AND source_id=$3', ['别的称呼',slug,'scope']);
+  await refresh();
+  expect(decide(pages)).toMatchObject({ decision: 'reuse', source_id: 'default' });
+  await engine.setPageAliases(slug, 'scope', []);
+  await refresh();
+  expect(decide(pages)).toMatchObject({ decision: 'reuse', source_id: 'scope' });
+  await engine.softDeletePage(slug, { sourceId: 'scope' });
+  await refresh();
+  expect(decide(pages)).toMatchObject({ decision: 'reuse', source_id: 'default' });
+}, 60000);
+
+test('只复核已有回执和无实体批次不读取候选目录', async () => {
+  const job = await prepare();
+  const emptyJob = await prepare();
+  const input = { entities: [{ slug: person, content: personContent },
+    { slug: 'projects/catalog', content: '---\ntitle: 目录链接\ntype: project\n---\n目录链接只汇总链接。[Source: notes/meeting]' }], relations: [] };
+  const first = await runBatch(input, job);
+  expect(JSON.parse(first.result.receipt).entities).toHaveLength(2);
+  const counted = Object.create(engine) as BrainEngine;
+  let transactions = 0;
+  counted.transaction = run => {
+    transactions++;
+    return engine.transaction(run);
+  };
+  const original = engine.executeRaw;
+  let loads = 0;
+  engine.executeRaw = (async function (this: BrainEngine, sql: string, params?: unknown[]) {
+    if (sql.includes('page_aliases') && sql.includes('SELECT') && !sql.includes('p.slug=ANY($2::text[])')) loads++;
+    return original.call(this, sql, params);
+  }) as BrainEngine['executeRaw'];
+  try {
+    const resumed = await first.tool.execute(input, { ...first.ctx, engine: counted }) as { receipt: string };
+    expect(transactions).toBe(1);
+    expect(resumed.receipt).toBe(first.result.receipt);
+    const empty = await runBatch({ entities: [], relations: [], no_entities: true }, emptyJob);
+    expect(JSON.parse(empty.result.receipt).no_entities).toBe(true);
+    expect(loads).toBe(0);
+    await engine.executeRaw(`UPDATE subagent_tool_executions SET output=jsonb_set(output,'{completed,1,proof}','[]'::jsonb)
+      WHERE job_id=$1 AND gbrain_tool_use_id::text=$2`, [job,first.ctx.toolUseId]);
+    await expectRejection(first.tool.execute(input, first.ctx),'ingest revision conflict');
+  } finally { engine.executeRaw = original; }
+});
+
+test('多实体回执批量读取，按输入顺序核对来源、修订和证据', async () => {
+  await prepare();
+  const refs = Array.from({ length: 16 }, (_, i) => ({ slug: 'people/receipt-' + (15-i), sourceId: 'default' }));
+  for (const ref of refs) await engine.putPage(ref.slug, { type: 'person', title: ref.slug, compiled_truth: '原有事实', frontmatter: {} });
+  const counted = Object.create(engine) as BrainEngine;
+  let reads = 0;
+  const instrument = (tx: BrainEngine) => new Proxy(tx, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      if (!['executeRaw', 'getPage'].includes(String(key))) return value;
+      return (...args: unknown[]) => { reads++; return value.apply(target, args); };
+    },
+  });
+  counted.transaction = run => engine.transaction(tx => run(instrument(tx)));
+  const proof = await captureReceiptProof(instrument(counted), context, refs);
+  expect(proof.map(row => row.slug)).toEqual(refs.map(row => row.slug));
+  const created = reads;
+  reads = 0;
+  const receipt = { capture_proof: proof, ingest_entities: refs };
+  expect((await reuseCaptureReceipt(counted, context, receipt))?.entities).toEqual(refs);
+  console.log('RECEIPT_READS', engine.kind, created, reads);
+  expect(created).toBe(1);
+  expect(reads).toBeLessThanOrEqual(3);
+  const extra = { slug: 'people/receipt-16', sourceId: 'default' };
+  await engine.putPage(extra.slug, { type: 'person', title: extra.slug, compiled_truth: '批次末尾', frontmatter: {} });
+  const larger = { capture_proof: await captureReceiptProof(engine,context,[extra,...refs,extra]), ingest_entities: [extra,...refs,extra] };
+  reads = 0;
+  expect((await reuseCaptureReceipt(counted,context,larger))?.entities).toEqual(larger.ingest_entities);
+  expect(reads).toBe(3);
+  await engine.putPage(extra.slug, { type: 'person', title: extra.slug, compiled_truth: '已修改', frontmatter: {} });
+  expect(await reuseCaptureReceipt(engine, context, larger)).toBeNull();
+  await engine.putPage(refs[4].slug, { type: 'person', title: refs[4].slug, compiled_truth: '已修改', frontmatter: {} });
+  expect(await reuseCaptureReceipt(engine, context, receipt)).toBeNull();
+}, 60000);

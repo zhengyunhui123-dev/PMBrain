@@ -234,22 +234,24 @@ interface RepairRow {
   source_path: string | null;
 }
 
-async function loadBatch(engine: BrainEngine, sourceId: string | undefined, cursorKey: string, predicate: string, slugs?: string[]): Promise<{ rows: RepairRow[]; cursor: number }> {
+async function* repairBatches(engine: BrainEngine, sourceId: string | undefined, cursorKey: string, predicate: string, slugs?: string[]): AsyncGenerator<RepairRow[]> {
   const stored = slugs ? 0 : Number(await engine.getConfig(cursorKey));
   const cursor = Number.isFinite(stored) && stored > 0 ? stored : 0;
-  const rows = await engine.executeRaw<RepairRow>(
-    `SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, source_path
-       FROM pages
-      WHERE deleted_at IS NULL
-        AND id > $1
-        AND ($2::text IS NULL OR source_id = $2)
-        AND ($3::text[] IS NULL OR slug = ANY($3))
-        AND ${predicate}
-      ORDER BY id
-      LIMIT ${slugs ? Math.max(1, slugs.length) : BATCH}`,
-    [cursor, sourceId ?? null, slugs ?? null],
-  );
-  return { rows, cursor };
+  for (let offset=0; offset < (slugs?.length ?? 1); offset+=BATCH) {
+    const rows = await engine.executeRaw<RepairRow>(
+      `SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, source_path
+         FROM pages
+        WHERE deleted_at IS NULL
+          AND id > $1
+          AND ($2::text IS NULL OR source_id = $2)
+          AND ($3::text[] IS NULL OR slug = ANY($3))
+          AND ${predicate}
+        ORDER BY id
+        LIMIT ${BATCH}`,
+      [cursor, sourceId ?? null, slugs?.slice(offset, offset + BATCH) ?? null],
+    );
+    yield rows;
+  }
 }
 
 async function advance(engine: BrainEngine, cursorKey: string, rows: RepairRow[], dryRun: boolean): Promise<void> {
@@ -290,48 +292,53 @@ export async function runPhaseFenceRepair(
     if (!repairEnabled(await engine.getConfig('fences.repair.enabled'))) {
       return { phase: 'fence_repair', status: 'skipped', duration_ms: 0, summary: '事实栏修复已关闭', details: { reason: 'disabled' } };
     }
-    const { rows } = await loadBatch(
+    const batches = repairBatches(
       engine,
       opts.sourceId,
       'fences.repair.cursor_id',
       opts.slugs ? 'true' : `(compiled_truth LIKE '%gbrain:facts:%' OR compiled_truth LIKE '%gbrain:takes:%')`,
-      opts.slugs,
+      opts.slugs ? [...new Set(opts.slugs)] : undefined,
     );
     let merged = 0;
     let closed = 0;
     let written = 0;
     let refused = 0;
     let fileBacked = 0;
-    for (const row of rows) {
-      opts.signal?.throwIfAborted();
-      try {
-      if (row.source_path) {
-        fileBacked += 1;
-        continue;
+    let scanned = 0;
+    for await (const rows of batches) {
+      scanned += rows.length;
+      for (const row of rows) {
+        opts.signal?.throwIfAborted();
+        try {
+          if (row.source_path) {
+            fileBacked += 1;
+            continue;
+          }
+          const repaired = repairFenceBody(row.compiled_truth ?? '');
+          if (repaired.refused) {
+            refused += 1;
+            continue;
+          }
+          merged += repaired.merged;
+          closed += repaired.closed;
+          if (!repaired.changed) continue;
+          if (opts.dryRun) {
+            written += 1;
+            continue;
+          }
+          if (await writePage(engine, row, repaired.body, frontmatterOf(row.frontmatter))) written += 1;
+        } finally { await opts.onPage?.(row.slug); }
       }
-      const repaired = repairFenceBody(row.compiled_truth ?? '');
-      if (repaired.refused) {
-        refused += 1;
-        continue;
-      }
-      merged += repaired.merged;
-      closed += repaired.closed;
-      if (!repaired.changed) continue;
-      if (opts.dryRun) {
-        written += 1;
-        continue;
-      }
-      if (await writePage(engine, row, repaired.body, frontmatterOf(row.frontmatter))) written += 1;
-      } finally { await opts.onPage?.(row.slug); }
+      if (!opts.slugs) await advance(engine, 'fences.repair.cursor_id', rows, opts.dryRun === true);
     }
-    if (!opts.slugs) await advance(engine, 'fences.repair.cursor_id', rows, opts.dryRun === true);
-    const status = refused > 0 ? 'warn' : rows.length === 0 ? 'skipped' : 'ok';
+
+    const status = refused > 0 ? 'warn' : scanned === 0 ? 'skipped' : 'ok';
     return {
       phase: 'fence_repair',
       status,
       duration_ms: Date.now() - started,
-      summary: rows.length === 0 ? '没有需要整理的事实栏' : `检查了 ${rows.length} 页，合并 ${merged} 处，补上表格边界 ${closed} 处`,
-      details: { reason: rows.length === 0 ? 'no_work' : 'checked', scanned: rows.length, merged, closed, written, refused, file_backed: fileBacked, dry_run: opts.dryRun === true },
+      summary: scanned === 0 ? '没有需要整理的事实栏' : `检查了 ${scanned} 页，合并 ${merged} 处，补上表格边界 ${closed} 处`,
+      details: { reason: scanned === 0 ? 'no_work' : 'checked', scanned, merged, closed, written, refused, file_backed: fileBacked, dry_run: opts.dryRun === true },
     };
   } catch (error) {
     return {
@@ -353,44 +360,49 @@ export async function runPhaseContentRepair(
     if (!repairEnabled(await engine.getConfig('fences.repair.enabled'))) {
       return { phase: 'content_repair', status: 'skipped', duration_ms: 0, summary: '内容修复已关闭', details: { reason: 'disabled' } };
     }
-    const { rows } = await loadBatch(
+    const batches = repairBatches(
       engine,
       opts.sourceId,
       'fences.repair.slug_cursor_id',
       opts.slugs ? 'true' : `frontmatter ? 'slug'`,
-      opts.slugs,
+      opts.slugs ? [...new Set(opts.slugs)] : undefined,
     );
     let removed = 0;
     let fileBacked = 0;
-    for (const row of rows) {
-      opts.signal?.throwIfAborted();
-      try {
-      const frontmatter = frontmatterOf(row.frontmatter);
-      if (row.source_path) {
-        fileBacked += 1;
-        continue;
+    let scanned = 0;
+    for await (const rows of batches) {
+      scanned += rows.length;
+      for (const row of rows) {
+        opts.signal?.throwIfAborted();
+        try {
+          const frontmatter = frontmatterOf(row.frontmatter);
+          if (row.source_path) {
+            fileBacked += 1;
+            continue;
+          }
+          const declared = frontmatter.slug;
+          if (typeof declared !== 'string') continue;
+          const named = await engine.executeRaw<{ type: string; title: string }>(
+            `SELECT type, title FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
+            [row.source_id, declared],
+          );
+          if (straySlugAction(declared, row, named[0] ?? null) !== 'remove') continue;
+          const next = { ...frontmatter };
+          delete next.slug;
+          removed += 1;
+          if (opts.dryRun) continue;
+          await writePage(engine, row, row.compiled_truth ?? '', next);
+        } finally { await opts.onPage?.(row.slug); }
       }
-      const declared = frontmatter.slug;
-      if (typeof declared !== 'string') continue;
-      const named = await engine.executeRaw<{ type: string; title: string }>(
-        `SELECT type, title FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
-        [row.source_id, declared],
-      );
-      if (straySlugAction(declared, row, named[0] ?? null) !== 'remove') continue;
-      const next = { ...frontmatter };
-      delete next.slug;
-      removed += 1;
-      if (opts.dryRun) continue;
-      await writePage(engine, row, row.compiled_truth ?? '', next);
-      } finally { await opts.onPage?.(row.slug); }
+      if (!opts.slugs) await advance(engine, 'fences.repair.slug_cursor_id', rows, opts.dryRun === true);
     }
-    if (!opts.slugs) await advance(engine, 'fences.repair.slug_cursor_id', rows, opts.dryRun === true);
+
     return {
       phase: 'content_repair',
-      status: rows.length === 0 ? 'skipped' : 'ok',
+      status: scanned === 0 ? 'skipped' : 'ok',
       duration_ms: Date.now() - started,
-      summary: rows.length === 0 ? '没有需要核对的页面标记' : `核对了 ${rows.length} 页的页面标记，去掉 ${removed} 个指错的标记`,
-      details: { reason: rows.length === 0 ? 'no_work' : 'checked', scanned: rows.length, removed, file_backed: fileBacked, dry_run: opts.dryRun === true },
+      summary: scanned === 0 ? '没有需要核对的页面标记' : `核对了 ${scanned} 页的页面标记，去掉 ${removed} 个指错的标记`,
+      details: { reason: scanned === 0 ? 'no_work' : 'checked', scanned, removed, file_backed: fileBacked, dry_run: opts.dryRun === true },
     };
   } catch (error) {
     return {

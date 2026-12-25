@@ -653,6 +653,7 @@ test('费用到上限后停止新的模型请求，已完成结果保留，任�
   let calls = 0;
   const result = await runPhaseCaptureEntities(engine, {
     sourceId: 'vault',
+    roundWork:{prioritySlugs:[]},
     budget: {
       maxPages: 10,
       costCapCny: 0.01,
@@ -675,6 +676,7 @@ test('费用到上限后停止新的模型请求，已完成结果保留，任�
   expect(result.details.pages_remaining).toBe(2);
   expect(result.details.cost_cny).toBe(0.02);
   expect(result.details.cost_cap_cny).toBe(0.01);
+  expect(result.details).toMatchObject({pages_submitted_incomplete:0,pages_not_submitted:2});
   const people = await engine.executeRaw<{ n: number }>(
     `SELECT count(*)::int AS n FROM pages WHERE slug = 'people/first-only'`,
   );
@@ -1044,3 +1046,25 @@ test('同一件事写到每个实体的时间线，叠起来的当前状态只�
   expect(new Set(rows.map(row => row.summary)).size).toBe(1);
   expect(rows.every(row => row.source === 'vault:notes/move')).toBe(true);
 }, 60_000);
+
+test('深度实体跨过120分块后继续到本轮结束，再跑复用全部回执',async()=>{
+  const {runCycle}=await import('../src/core/cycle.ts');
+  await engine.transaction(async tx=>{
+    for(let i=0;i<123;i++)await tx.putPage('notes/round-'+i,{type:'note',title:'验收资料'+i,compiled_truth:'第'+i+'份独立的日常工作记录，检查实体跨批执行和回执。'},{sourceId:'vault'});
+  });
+  const calls:string[]=[];
+  const run=async()=> (await runCycle(engine,{
+    brainDir:null,sourceId:'vault',phases:['capture_entities'],quickEntitiesOnly:true,
+    roundWork:{prioritySlugs:['notes/round-122']},captureEntityBudget:{ollama:true},captureEntitiesConcurrency:()=>4,
+    captureEntitiesHandler:async ctx=>{
+      calls.push((ctx.data.ingest_context as {slug:string}).slug);
+      return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
+    },
+  })).phases.find(p=>p.phase==='capture_entities')!;
+  const first=await run();
+  expect(first.details).toMatchObject({pages_processed:123,round_fresh_processed:1,round_older_processed:122,round_remaining:0,chunks_submitted:123});
+  expect(new Set(calls).size).toBe(123);
+  const second=await run();
+  expect(second.details).toMatchObject({pages_remaining:0,chunks_submitted:0});
+  expect(calls).toHaveLength(123);
+},300000);

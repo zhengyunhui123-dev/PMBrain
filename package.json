@@ -71,6 +71,7 @@
     "test:slow": "bash scripts/run-slow-tests.sh",
     "test:heavy": "bash scripts/run-heavy.sh",
     "test:profile": "bash scripts/profile-tests.sh",
+    "test:deep-properties": "bun test test/deep-organize.property.test.ts test/model-contract.property.serial.test.ts && bun test test/cycle-link-manifest.test.ts test/deep-organize-progress.test.ts && bun test test/task-stop-control.serial.test.ts",
     "test:serial": "bash scripts/run-serial-tests.sh",
     "ci:local": "bash scripts/ci-local.sh",
     "ci:local:diff": "bash scripts/ci-local.sh --diff",
@@ -164,5 +165,5 @@
     "bun": ">=1.3.10"
   },
   "license": "MIT",
-  "version": "1.6.32"
+  "version": "1.6.63"
 }

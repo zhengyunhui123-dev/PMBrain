@@ -3,7 +3,7 @@ import {chatOutputLimit} from '../../core/ai/gateway';
 import {defaultMaxOutputTokens} from '../../core/ai/model-compatibility';
 import {classifyChatError} from '../../core/ai/errors';
 import {classifyProductError} from '../errors';
-import {contextBudget,estimateTokens,summaryInputBudget} from './context';
+import {contextBudget,estimateTokens,summaryInputBudget,exceedsTokenBudget} from './context';
 import type {WorkbenchSummarizer} from './service';
 
 export class ContextBudgetError extends Error {
@@ -30,7 +30,7 @@ function fitText(text:string,limit:number,build:(part:string)=>unknown):string{
   const fixed=estimateTokens(JSON.stringify(build('')));
   let length=Math.min(text.length,Math.max(0,Math.floor(limit-fixed)));
   let part=text.slice(0,length);
-  while(length>0&&estimateTokens(JSON.stringify(build(part)))>limit){length=Math.floor(length*.8);part=text.slice(0,length);}
+  while(length>0&&exceedsTokenBudget(JSON.stringify(build(part)),limit)){length=Math.floor(length*.8);part=text.slice(0,length);}
   if(length>0&&/[\uD800-\uDBFF]/.test(text[length-1]!))part=part.slice(0,-1);
   return part;
 }
@@ -48,7 +48,7 @@ export function trimToolOutput(value:unknown,limit:number):unknown{
         if(!raw||typeof raw!=='object')continue;
         const row={...raw as Record<string,unknown>,snippet:''};
         rows.push(row);
-        if(estimateTokens(JSON.stringify(build()))>limit){rows.pop();break;}
+        if(exceedsTokenBudget(JSON.stringify(build()),limit)){rows.pop();break;}
         row.snippet=fitText(String((raw as any).snippet??''),limit,part=>({...build(),results:[...rows.slice(0,-1),{...row,snippet:part}]}));
       }
       if(estimateTokens(JSON.stringify(build()))<=limit)return build();

@@ -52,3 +52,17 @@ test('原生记忆失败不切换备用模型，旧调用的备用链继续生�
   let failure:unknown;try{await chat({model:'custom-openai:primary',messages:[{role:'user',content:'test'}],allowFallback:false});}catch(error){failure=error;}expect(String(failure)).toContain('ECONNRESET');expect(calls).not.toContain('custom-openai:backup');
   const legacy=await chat({model:'custom-openai:primary',messages:[{role:'user',content:'test'}]});expect(legacy.model).toBe('custom-openai:backup');
 });
+
+test('短期安排在转述中丢失相对日期仍按原话到期，同轮的长期决定不受影响', async () => {
+  const captured = new Date(2026, 11, 2, 9);
+  const turnText = '我今天下午去杭州出差。我决定以后每周五安排一次项目复盘。';
+  const text = JSON.stringify({ facts: [
+    { fact: '用户去杭州出差', evidence: '我今天下午去杭州出差', kind: 'event', transient: false, notability: 'high' },
+    { fact: '用户以后每周五安排一次项目复盘', evidence: '我决定以后每周五安排一次项目复盘', kind: 'commitment', transient: false, notability: 'high' },
+  ] });
+  __setChatTransportForTests(async () => ({text,model:'fixture',providerId:'fixture',blocks:[{type:'text',text}],usage:{input_tokens:10,output_tokens:10,cache_read_tokens:0,cache_creation_tokens:0},stopReason:'end'}));
+  const facts = await extractFactsFromTurn({ turnText, source: 'fixture', validFrom: captured, transientTtl: '3d', ambient: { mode: 'all' }, throwOnError: true });
+  expect(facts).toHaveLength(2);
+  expect(facts[0].valid_until?.getTime()).toBe(new Date(2026, 11, 3).getTime());
+  expect(facts[1].valid_until).toBeUndefined();
+});

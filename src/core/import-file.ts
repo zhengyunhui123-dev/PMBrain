@@ -211,6 +211,7 @@ export interface ParentSectionInput {
 }
 
 export interface ImportResult {
+  writeKind?: 'added' | 'modified';
   slug: string;
   status: 'imported' | 'partial' | 'skipped' | 'error';
   chunks: number;
@@ -281,6 +282,7 @@ export async function importFromContent(
      * the version bump.
      */
     forceRechunk?: boolean;
+    desktopDeepSync?: boolean;
     checkOnly?: boolean;
     /**
      * v0.39.0.0 T1.5: active schema pack for type inference. When set, parseMarkdown
@@ -309,6 +311,17 @@ export async function importFromContent(
     documentRuntime?:DocumentRuntime;
   } = {},
   trustedStructuredToken?: symbol,
+): Promise<ImportResult> {
+  return importParsedContent(engine, slug, content, opts, trustedStructuredToken);
+}
+
+async function importParsedContent(
+  engine: BrainEngine,
+  slug: string,
+  content: string,
+  opts: NonNullable<Parameters<typeof importFromContent>[3]>,
+  trustedStructuredToken?: symbol,
+  file?: { path: string; parsed: ReturnType<typeof parseMarkdown> },
 ): Promise<ImportResult> {
   slug = validateSlug(slug);
 
@@ -344,7 +357,7 @@ export async function importFromContent(
     };
   }
 
-  const parsed = parseMarkdown(content, slug + '.md', { activePack: opts.activePack });
+  const parsed = file?.path === slug + '.md' ? file.parsed : parseMarkdown(content, slug + '.md', { activePack: opts.activePack });
   if (opts.remote === true && parsed.frontmatter) {
     delete parsed.frontmatter[QUARANTINE_KEY];
     delete parsed.frontmatter[CONTENT_FLAG_KEY];
@@ -373,11 +386,6 @@ export async function importFromContent(
   //     empty; the existing `tx.deleteChunks` at the empty-chunks
   //     branch fires to purge old chunks (D9 transition invariant).
   //
-  // Effective config: env > file > DB > defaults. The DB-plane lift
-  // adds ~4 SQL round-trips per import (one per content_sanity.* key);
-  // acceptable for the per-page cost since the gate runs at most once
-  // per ingest. Power-users with 10K-file syncs who care about this
-  // overhead can set the keys via env vars instead and skip the DB read.
   let pageQuarantined = false;
   let pageFlagged = false;
   let pageFlagReason: 'markup_heavy' | 'oversized' | undefined;
@@ -564,12 +572,18 @@ export async function importFromContent(
   const checkMetadata=opts.checkOnly?(await engine.executeRaw<{id:number;content_hash:string;chunker_version:number;chunks:number}>(
     `SELECT p.id,p.content_hash,p.chunker_version,(SELECT count(*)::int FROM content_chunks c WHERE c.page_id=p.id) AS chunks
      FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`,[slug,sourceId??'default']))[0]:undefined;
-  const existing = opts.checkOnly?(checkMetadata as unknown as Awaited<ReturnType<BrainEngine['getPage']>>??null):await engine.getPage(slug, sourceId ? { sourceId } : undefined);
-  const existingVersion = existing?.content_hash === hash
-    ? (checkMetadata ?? (await engine.executeRaw<{chunker_version:number}>(
+  const identity = sourceId && !opts.checkOnly && !opts.forceRechunk && !trustedLargeDocument
+    && opts.source_kind !== 'document_file' && engine.getPageIdentity
+    ? await engine.getPageIdentity(slug, { sourceId }) : undefined;
+  const unchangedIdentity = identity?.content_hash === hash && identity.chunker_version != null && identity.chunker_version >= 0;
+  const existing = opts.checkOnly || identity === null || unchangedIdentity
+    ? null : await engine.getPage(slug, sourceId ? { sourceId } : undefined);
+  const current = checkMetadata ?? (unchangedIdentity ? identity : existing);
+  const existingVersion = current?.content_hash === hash
+    ? (checkMetadata ?? (unchangedIdentity ? identity : undefined) ?? (await engine.executeRaw<{chunker_version:number}>(
       'SELECT chunker_version FROM pages WHERE slug=$1 AND source_id=$2 AND deleted_at IS NULL',[slug,sourceId??'default']))[0])?.chunker_version
     : undefined;
-  const contentUnchanged = existing?.content_hash === hash && (existingVersion === undefined || existingVersion >= 0) && !opts.forceRechunk;
+  const contentUnchanged = current?.content_hash === hash && (existingVersion === undefined || existingVersion >= 0) && !opts.forceRechunk;
   if (opts.checkOnly && !contentUnchanged) {
     return { slug, status: 'skipped', chunks: 0, error: '同步检查：需要处理', parsedPage, contentHash: hash };
   }
@@ -1201,6 +1215,7 @@ export async function importFromContent(
     slug,
     status: 'imported',
     chunks: chunks.length,
+    ...(opts.desktopDeepSync ? { writeKind: current ? 'modified' as const : 'added' as const } : {}),
     parsedPage,
     ...(trustedLargeDocument && largeProgress ? { largeDocument: largeProgress } : {}),
     ...(pageQuarantined ? { quarantined: true } : {}),
@@ -1257,6 +1272,7 @@ export async function importFromFile(
   filePath: string,
   relativePath: string,
   opts: {
+    onRawFileHash?: (hash: string) => void;
     noEmbed?: boolean;
     inferFrontmatter?: boolean;
     sourceId?: string;
@@ -1285,6 +1301,7 @@ export async function importFromFile(
   let content: string;
   if (opts.desktopDeepSync && !isCodeFilePath(relativePath)) {
     const bytes = readFileSync(filePath);
+    opts.onRawFileHash?.(createHash('sha256').update(bytes).digest('hex'));
     const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le'
       : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : undefined;
     try {
@@ -1293,6 +1310,10 @@ export async function importFromFile(
       return { slug: '', status: 'skipped', chunks: 0, error: '文件编码无效，未导入原文' };
     }
     if (content.includes('\x00')) return { slug: '', status: 'skipped', chunks: 0, error: 'Content contains null bytes，文件含空字节，未导入原文' };
+  } else if (opts.onRawFileHash) {
+    const bytes = readFileSync(filePath);
+    opts.onRawFileHash(createHash('sha256').update(bytes).digest('hex'));
+    content = bytes.toString('utf-8');
   } else content = readFileSync(filePath, 'utf-8');
 
   // Route code files through the code import path
@@ -1392,11 +1413,11 @@ export async function importFromFile(
       });
     }
   }
-  return importFromContent(engine, resolvedSlug, content, {
+  return importParsedContent(engine, resolvedSlug, content, {
     ...opts,
     filename: fileBasename,
     sourcePath: relativePath,
-  });
+  }, undefined, { path: relativePath, parsed });
 }
 
 /**
@@ -1843,6 +1864,7 @@ export async function extractImageOcrText(
 }
 
 export interface ImportImageOptions {
+  onRawFileHash?: (hash: string) => void;
   deferDocumentOcr?:boolean;
   ocrOriginalPath?:string|null;
   deferredOcrVectors?:boolean;
@@ -1863,6 +1885,7 @@ export interface ImportImageOptions {
   sourceId?: string;
   /** Explicit per-import opt-in for OCR; still requires an available vision model. */
   forceOcr?: boolean;
+  desktopDeepSync?: boolean;
   forceOcrRefresh?: boolean;
 }
 
@@ -1904,12 +1927,15 @@ export async function importImageFile(
   const imageSlug = relativePath.replace(/[\\\/]/g, '/').toLowerCase();
   const buf = readFileSync(filePath);
   const hash = createHash('sha256').update(buf).digest('hex');
+  opts.onRawFileHash?.(hash);
 
   const existing = await engine.getPage(imageSlug, { sourceId: opts.sourceId });
-  if (opts.sourcePath && existing?.content_hash === hash) {
-    await engine.executeRaw('UPDATE pages SET source_path = $2 WHERE id = $1 AND source_path IS NULL AND content_hash = $3', [existing.id, opts.sourcePath, hash]);
+  if (existing?.content_hash === hash && !existing.source_path) {
+    await engine.executeRaw('UPDATE pages SET source_path = $2 WHERE id = $1 AND source_path IS NULL AND content_hash = $3', [existing.id, opts.sourcePath ?? relativePath.replace(/\\/g,'/'), hash]);
   }
-  const preserveExisting=!!opts.validate&&existing?.content_hash===hash;
+  const sameImage = !!existing && existing.content_hash === hash;
+  const sourcePath = opts.sourcePath ?? (sameImage ? null : relativePath.replace(/\\/g,'/'));
+  const preserveExisting=sameImage && (!!opts.validate || !!existing.compiled_truth || !!existing.timeline);
   const chunkManifest=preserveExisting?await (await import('./document/chunk-manifest.ts')).readDocumentChunkManifest(engine,existing!.id):null;
   const gateway = await import('./ai/gateway.ts');
   const ocrRequested = opts.forceOcr ?? gateway.isOcrEnabled();
@@ -1917,7 +1943,7 @@ export async function importImageFile(
   const finishDeferred=async(result:ImportResult)=>{
     if(!deferOcr)return result;
     const {queueDocumentOcr}=await import('./pmbrain-adapters/deferred-document-ocr.ts');
-    return queueDocumentOcr(engine,filePath,relativePath,hash,result,{...opts,image:true,runtime:opts.runtime??new DocumentRuntime()});
+    return queueDocumentOcr(engine,filePath,relativePath,hash,result,{...opts,image:true,ocrModel,runtime:opts.runtime??new DocumentRuntime()});
   };
   let ocrModel: string | null = null;
   if (ocrRequested) {
@@ -1925,7 +1951,7 @@ export async function importImageFile(
   }
   const existingReceipt = existing?.frontmatter?.ocr_receipt as OcrReceipt | undefined;
   if(deferOcr&&existing?.content_hash===hash&&!opts.forceOcrRefresh){
-    if(existingReceipt?.status==='complete')return {slug:imageSlug,status:'skipped',chunks:0};
+    if(!shouldRefreshOcrReceipt(existingReceipt,hash,ocrModel))return {slug:imageSlug,status:'skipped',chunks:0};
     await engine.executeRaw("UPDATE pages SET frontmatter=frontmatter||jsonb_build_object('raw_sha256',$2::text,'document_ocr_deferred',true,'document_ocr_skipped',1,'document_ocr_failed',0) WHERE id=$1",[existing.id,hash]);
     return finishDeferred({slug:imageSlug,status:'skipped',chunks:0});
   }
@@ -1954,7 +1980,8 @@ export async function importImageFile(
   // OCR opt-in (cherry-1). Runs through the per-process limiter so 100
   // images first-import doesn't serialize into 200s of OCR latency.
   const ocrResult = await _ocrLimiter(() => extractImageOcrResult(engine, decoded.buf, decoded.mime, { enabled: deferOcr?false:opts.forceOcr }));
-  const ocrText = ocrResult.text;
+  const ocrText = preserveExisting && ocrResult.text && ('\n\n'+existing!.compiled_truth+'\n\n').includes('\n\n'+ocrResult.text+'\n\n')
+    ? '' : ocrResult.text;
   const receipt: OcrReceipt = {
     version: OCR_RECEIPT_VERSION,
     promptVersion: OCR_PROMPT_VERSION,
@@ -1990,7 +2017,7 @@ export async function importImageFile(
 
   const filename = basename(relativePath);
   const frontmatter: Record<string, unknown> = {
-    ...(preserveExisting?existing!.frontmatter:{}),
+    ...(sameImage?existing!.frontmatter:{}),
     type: 'image',
     title: preserveExisting?existing!.frontmatter.title??existing!.title:filename,
     mime_type: decoded.mime,
@@ -1998,7 +2025,7 @@ export async function importImageFile(
     ...exif,
     ocr_receipt: receipt,
     raw_sha256:hash,
-    ...(preserveExisting&&ocrResult.status==='success'?{document_ocr_deferred:false,document_ocr_failed:0,document_ocr_skipped:0}:{}),
+    ...(sameImage&&ocrResult.status==='success'?{document_ocr_deferred:false,document_ocr_failed:0,document_ocr_skipped:0}:{}),
     ...(deferOcr||opts.validate&&ocrResult.status!=='success'?{document_ocr_deferred:true,document_ocr_skipped:ocrResult.status==='skipped'?1:0,document_ocr_failed:ocrResult.status==='failed'?1:0}:{}),
   };
 
@@ -2039,7 +2066,7 @@ export async function importImageFile(
     page: {
       type: 'image',
       page_kind: 'image',
-      source_path: opts.sourcePath ?? null,
+      source_path: sourcePath,
       title: preserveExisting?existing!.title:filename,
       compiled_truth: preserveExisting?[existing!.compiled_truth,ocrText].filter(Boolean).join('\n\n'):ocrText || '',
       timeline: preserveExisting?existing!.timeline:'',
@@ -2060,7 +2087,7 @@ export async function importImageFile(
       await opts.validate?.(tx);
       if(preserveExisting&&ocrText){
         const [last]=await tx.executeRaw<{index:number}>('SELECT COALESCE(max(chunk_index),-1)::int AS index FROM content_chunks WHERE page_id=$1',[existing!.id]);
-        await tx.upsertChunks(imageSlug,[{chunk_index:last.index+1,chunk_text:ocrText,chunk_source:'compiled_truth',modality:'text'}],{sourceId:opts.sourceId,replaceExisting:false});
+        await tx.upsertChunks(imageSlug,[{...chunks[0]!,chunk_index:last.index+1}],{sourceId:opts.sourceId,replaceExisting:false});
       }
       // Cherry-3: path-proximity auto-link to a sibling text page. The first
       // matching candidate gets an image_of edge. Best-effort — addLink
@@ -2090,6 +2117,7 @@ export async function importImageFile(
   return finishDeferred({
     slug: imageSlug,
     status: 'imported',
+    ...(opts.desktopDeepSync ? { writeKind: existing ? 'modified' as const : 'added' as const } : {}),
     chunks: chunks.length,
     documentSummary: {
       parser: 'pmbrain-image-ocr-v1',

@@ -4,7 +4,7 @@ import { extractCandidates } from '../context/entity-salience.ts';
 import { resolveEntitiesToPointers } from '../context/retrieval-reflex.ts';
 import { extractFactsFromTurn, getFactsExtractionModel, isFactsExtractionEnabled, type ExtractInput, type ExtractedFact } from './extract.ts';
 import { gateAmbientMemoryTurn } from './ambient-policy.ts';
-import { ambientQueryTopics, findAmbientFacts } from './ambient-recall.ts';
+import { ambientQueryTopics, conflictsWithProject, findAmbientFacts } from './ambient-recall.ts';
 import { resolveWritebackConfig } from './writeback-config.ts';
 import { writeSingleFact } from './write-single.ts';
 import { FactWithdrawnError, MemoryRuleError } from './withdrawal.ts';
@@ -41,6 +41,7 @@ export function ambientKnownFacts(rows: FactRow[]): NonNullable<ExtractInput['kn
 
 function mayReplace(target: FactRow, fact: ExtractedFact, visibility: 'world' | 'private'): boolean {
   if (target.visibility !== visibility || !!target.entity_slug !== !!fact.entity_slug) return false;
+  if (conflictsWithProject(ambientQueryTopics(fact.fact), target.fact)) return false;
   if (target.kind === fact.kind) {
     return !!target.valid_until === !!fact.valid_until || !!target.entity_slug && ['commitment', 'event', 'fact'].includes(fact.kind);
   }

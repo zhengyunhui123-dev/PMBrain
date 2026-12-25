@@ -6,11 +6,13 @@ import * as XLSX from 'xlsx';
 import {XMLParser} from 'fast-xml-parser';
 import {DocumentZip,xmlElements} from '../zip-reader.ts';
 import {DocumentRuntime} from '../resource-policy.ts';
-import {asArray,objectXmlParser,orderedXmlParser,orderedText} from './ooxml.ts';
+import {asArray,orderedText} from './ooxml.ts';
 import {cleanCell} from '../normalize.ts';
 import type {DocumentSection,StructuredDocument} from '../types.ts';
 
-const cellsParser=new XMLParser({ignoreAttributes:false,attributeNamePrefix:'',trimValues:false,parseTagValue:false,removeNSPrefix:true});
+const sheetOptions={ignoreAttributes:false,attributeNamePrefix:'',trimValues:false,parseTagValue:false,removeNSPrefix:true};
+const cellsParser=new XMLParser(sheetOptions);
+const sheetTextParser=new XMLParser({...sheetOptions,preserveOrder:true});
 
 export async function parseDelimitedStream(path:string,runtime=new DocumentRuntime()):Promise<StructuredDocument>{
   await runtime.checkpoint(true);const sections:DocumentSection[]=[];let row:string[]=[],cell='',quoted=false,pendingQuote=false,cr=false,number=0,start=0,rows:string[][]=[],characters=0,bytes=0,first=true;
@@ -44,38 +46,7 @@ export async function parseDelimitedStream(path:string,runtime=new DocumentRunti
 }
 
 export async function parseSpreadsheetStream(path:string,runtime=new DocumentRuntime()):Promise<StructuredDocument>{
-  const zip=await DocumentZip.open(path,runtime),directory=await mkdtemp(join(tmpdir(),'pmbrain-sheet-strings-'));
-  let strings:Awaited<ReturnType<typeof open>>|undefined,index:typeof strings;
-  try{
-    const book=objectXmlParser.parse(await zip.text('xl/workbook.xml')) as any;
-    const relationships=zip.has('xl/_rels/workbook.xml.rels')?objectXmlParser.parse(await zip.text('xl/_rels/workbook.xml.rels')) as any:{};
-    const targets=new Map<string,string>(asArray(relationships.Relationships?.Relationship).map((rel:any)=>[String(rel.Id),String(rel.Target)]));
-    const sheets=asArray(book.workbook?.sheets?.sheet) as any[];
-    if(!sheets.length)throw new Error('Excel 文件中没有工作表');
-    const formats=new Map<number,string>();let styles:number[]=[];
-    if(zip.has('xl/styles.xml')){
-      const style=objectXmlParser.parse(await zip.text('xl/styles.xml')) as any;
-      for(const format of asArray(style.styleSheet?.numFmts?.numFmt) as any[])formats.set(Number(format.numFmtId),String(format.formatCode));
-      styles=(asArray(style.styleSheet?.cellXfs?.xf) as any[]).map(style=>Number(style.numFmtId??0));
-    }
-    const date1904=String(book.workbook?.workbookPr?.date1904??'false');
-    let stringCount=0,stringBytes=0;
-    if(zip.has('xl/sharedStrings.xml')){
-      strings=await open(join(directory,'values'),'wx+',0o600);index=await open(join(directory,'index'),'wx+',0o600);
-      for await(const item of xmlElements(zip,'xl/sharedStrings.xml',new Set(['si']))){
-        const text=orderedText(orderedXmlParser.parse(item.xml)),bytes=Buffer.from(text),record=Buffer.alloc(12);
-        record.writeBigUInt64LE(BigInt(stringBytes));record.writeUInt32LE(bytes.length,8);
-        await strings.writeFile(bytes);await index.writeFile(record);stringBytes+=bytes.length;stringCount++;
-      }
-    }
-    const cached=new Map<number,string>();
-    const shared=async(id:number)=>{
-      if(cached.has(id))return cached.get(id)!;
-      if(!strings||!index||!Number.isInteger(id)||id<0||id>=stringCount)throw new Error('Excel 共享字符串引用无效');
-      const record=Buffer.alloc(12);await index.read(record,0,12,id*12);const bytes=Buffer.alloc(record.readUInt32LE(8));
-      await strings.read(bytes,0,bytes.length,Number(record.readBigUInt64LE(0)));const text=bytes.toString('utf8');
-      if(cached.size>=128)cached.delete(cached.keys().next().value!);cached.set(id,text);return text;
-    };
+  return withWorkbook(path,runtime,false,async({zip,sheets,targets,formats,styles,date1904,shared})=>{
     const sections:DocumentSection[]=[];let tables=0,totalBytes=0;
     for(const [sheetIndex,sheet] of sheets.entries()){
       await runtime.checkpoint(true);
@@ -83,7 +54,7 @@ export async function parseSpreadsheetStream(path:string,runtime=new DocumentRun
       const name=raw.startsWith('/')?raw.slice(1):posix.normalize(posix.join('xl',raw));
       if(!name.startsWith('xl/')||!zip.has(name))throw new Error(`Excel 工作表位置无效：${raw}`);
       const merges:Array<{s:{r:number;c:number};e:{r:number;c:number};value?:string}>=[];
-      for await(const item of xmlElements(zip,name,new Set(['mergeCell']))){
+      for await(const item of xmlElements(zip,name,new Set(['mergeCell']),true)){
         const value=cellsParser.parse(item.xml).mergeCell,range=XLSX.utils.decode_range(String(value.ref));
         if(range.e.r-range.s.r>100000||range.e.c>16383||merges.length>=100000)throw new Error('资源保护：Excel 合并区域超过处理额度');merges.push(range);
       }
@@ -106,13 +77,13 @@ export async function parseSpreadsheetStream(path:string,runtime=new DocumentRun
         if(!rows.length)start=number;rows.push(row);last=number;width=Math.max(width,row.length);characters+=size;
       };
       let previous=-1;
-      for await(const item of xmlElements(zip,name,new Set(['row']))){
+      for await(const item of xmlElements(zip,name,new Set(['row']),true)){
         const row=cellsParser.parse(item.xml).row,number=Number(row.r??previous+2)-1;
         if(!Number.isInteger(number)||number<=previous||number>=1048576)throw new Error('Excel 行号无效');
         if(number>previous+1){if(active.some(merge=>merge.value&&merge.e.r>previous)){for(let r=previous+1;r<number;r++){push([],r);await runtime.checkpoint();}}else flush();}
         const values:string[]=[];
         const inline=new Map<string,string>();
-        if(asArray(row.c).some((cell:any)=>cell.t==='inlineStr'))for(const node of orderedXmlParser.parse(item.xml)[0]?.row??[]){if(node.c)inline.set(String(node[':@']?.r??''),orderedText(node.c));}
+        if(asArray(row.c).some((cell:any)=>cell.t==='inlineStr'))for(const node of sheetTextParser.parse(item.xml)[0]?.row??[]){if(node.c)inline.set(String(node[':@']?.r??''),orderedText(node.c));}
         for(const cell of asArray(row.c) as any[]){
           const column=cell.r?XLSX.utils.decode_cell(String(cell.r)).c:values.length;if(column>16383)throw new Error('Excel 列号超出范围');
           let value=cell.v??'';
@@ -131,6 +102,45 @@ export async function parseSpreadsheetStream(path:string,runtime=new DocumentRun
       flush();
     }
     return {title:basename(path,extname(path)),format:'xlsx',sections,metadata:{parser:'pmbrain-spreadsheet-v3',structured:true,local:true,sheetCount:sheets.length,tableCount:tables,imageCount:0,ocrUsed:false}};
+  });
+}
+
+export async function withWorkbook<T>(path:string,runtime:DocumentRuntime,large:boolean,read:(book:{
+  zip:DocumentZip;sheets:any[];targets:Map<string,string>;formats:Map<number,string>;styles:number[];date1904:string;shared:(id:number)=>Promise<string>;
+})=>Promise<T>):Promise<T>{
+  const zip=await DocumentZip.open(path,runtime,large),directory=await mkdtemp(join(tmpdir(),'pmbrain-sheet-strings-'));
+  let strings:Awaited<ReturnType<typeof open>>|undefined,index:typeof strings;
+  try{
+    const book=cellsParser.parse(await zip.text('xl/workbook.xml')) as any;
+    const relationships=zip.has('xl/_rels/workbook.xml.rels')?cellsParser.parse(await zip.text('xl/_rels/workbook.xml.rels')) as any:{};
+    const targets=new Map<string,string>(asArray(relationships.Relationships?.Relationship).map((rel:any)=>[String(rel.Id),String(rel.Target)]));
+    const sheets=asArray(book.workbook?.sheets?.sheet) as any[];
+    if(!sheets.length)throw new Error('Excel 文件中没有工作表');
+    const formats=new Map<number,string>();let styles:number[]=[];
+    if(zip.has('xl/styles.xml')){
+      const style=cellsParser.parse(await zip.text('xl/styles.xml')) as any;
+      for(const format of asArray(style.styleSheet?.numFmts?.numFmt) as any[])formats.set(Number(format.numFmtId),String(format.formatCode));
+      styles=(asArray(style.styleSheet?.cellXfs?.xf) as any[]).map(style=>Number(style.numFmtId??0));
+    }
+    const date1904=String(book.workbook?.workbookPr?.date1904??'false');
+    let stringCount=0,stringBytes=0;
+    if(zip.has('xl/sharedStrings.xml')){
+      strings=await open(join(directory,'values'),'wx+',0o600);index=await open(join(directory,'index'),'wx+',0o600);
+      for await(const item of xmlElements(zip,'xl/sharedStrings.xml',new Set(['si']),true)){
+        const text=orderedText(sheetTextParser.parse(item.xml)),bytes=Buffer.from(text),record=Buffer.alloc(12);
+        record.writeBigUInt64LE(BigInt(stringBytes));record.writeUInt32LE(bytes.length,8);
+        await strings.writeFile(bytes);await index.writeFile(record);stringBytes+=bytes.length;stringCount++;
+      }
+    }
+    const cached=new Map<number,string>();
+    const shared=async(id:number)=>{
+      if(cached.has(id))return cached.get(id)!;
+      if(!strings||!index||!Number.isInteger(id)||id<0||id>=stringCount)throw new Error('Excel 共享字符串引用无效');
+      const record=Buffer.alloc(12);await index.read(record,0,12,id*12);const bytes=Buffer.alloc(record.readUInt32LE(8));
+      await strings.read(bytes,0,bytes.length,Number(record.readBigUInt64LE(0)));const text=bytes.toString('utf8');
+      if(cached.size>=128)cached.delete(cached.keys().next().value!);cached.set(id,text);return text;
+    };
+    return await read({zip,sheets,targets,formats,styles,date1904,shared});
   }finally{
     await strings?.close();await index?.close();await zip.close();
     if(!resolve(directory).startsWith(resolve(tmpdir())+sep)||!basename(directory).startsWith('pmbrain-sheet-strings-'))throw new Error('临时字符串目录校验失败');

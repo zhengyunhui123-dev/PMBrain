@@ -630,7 +630,7 @@ export function loadConfig(): GBrainConfig | null {
  * size the schema and must be stable across engine connect.
  */
 export async function loadConfigWithEngine(
-  engine: { getConfig(key: string): Promise<string | null | undefined> },
+  engine: { getConfig(key: string): Promise<string | null | undefined> } & Partial<Pick<import('./engine.ts').BrainEngine, 'executeRaw' | 'kind'>>,
   base?: GBrainConfig | null,
 ): Promise<GBrainConfig | null> {
   // Codex /ship finding #3: when there's no file config AND no env DB URL,
@@ -649,18 +649,27 @@ export async function loadConfigWithEngine(
   // DB-plane reads. Quiet failures — if the config table doesn't exist yet
   // (pre-v36 brain mid-migration), treat as null and let file/env defaults
   // win. The migration runner reads file/env directly anyway.
-  async function dbBool(key: string): Promise<boolean | undefined> {
-    try {
-      const v = await engine.getConfig(key);
-      if (v === undefined || v === null || v === '') return undefined;
-      return v === 'true';
-    } catch {
-      return undefined;
-    }
+  const keys = [
+    'embedding_multimodal', 'embedding_multimodal_model', 'embedding_image_ocr', 'embedding_image_ocr_model',
+    'ocr_enabled', 'ocr_model', 'embedding_columns', 'search_embedding_column',
+    'content_sanity.bytes_warn', 'content_sanity.bytes_block', 'content_sanity.junk_patterns_enabled',
+    'content_sanity.disabled', 'content_sanity.junk_disposition', 'content_sanity.max_markup_ratio',
+    'content_sanity.prose_check_enabled', 'dream.synthesize.session_corpus_dir', 'dream.synthesize.meeting_transcripts_dir',
+    'dream.synthesize.verdict_model', 'dream.synthesize.max_prompt_tokens', 'dream.synthesize.max_chunks_per_transcript',
+    'dream.patterns.lookback_days', 'dream.patterns.min_evidence',
+  ] as const;
+  type Key = typeof keys[number];
+  const rows = engine.executeRaw && (engine.kind === 'pglite' || engine.kind === 'postgres')
+    ? await engine.executeRaw<{key: string; value: string}>('SELECT key,value FROM config WHERE key=ANY($1::text[])', [keys]).catch(() => undefined)
+    : undefined;
+  const values = rows && new Map(rows.map(row => [row.key, row.value]));
+  async function dbBool(key: Key): Promise<boolean | undefined> {
+    const value = await dbStr(key);
+    return value === undefined ? undefined : value === 'true';
   }
-  async function dbStr(key: string): Promise<string | undefined> {
+  async function dbStr(key: Key): Promise<string | undefined> {
     try {
-      const v = await engine.getConfig(key);
+      const v = values ? values.get(key) : await engine.getConfig(key);
       if (v === undefined || v === null || v === '') return undefined;
       return v;
     } catch {
@@ -720,7 +729,7 @@ export async function loadConfigWithEngine(
   // key; DB fills the gaps. The container object is constructed only if
   // at least one source provides a value, mirroring the env-merge logic
   // in loadConfig().
-  async function dbInt(key: string): Promise<number | undefined> {
+  async function dbInt(key: Key): Promise<number | undefined> {
     const v = await dbStr(key);
     if (v === undefined) return undefined;
     const n = parseInt(v, 10);

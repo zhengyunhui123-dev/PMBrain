@@ -7,10 +7,9 @@ import { getAccurateRss } from '../../core/minions/worker.ts';
 import { MAX_FILE_SIZE, MAX_IMAGE_BYTES, isImageFilePath } from '../../core/import-file.ts';
 import {officeFileSizeLimit} from '../../core/document/resource-policy.ts';
 import { isOfficeFilePath } from '../../core/sync.ts';
-import { isMissingSyncPath } from '../../core/sync-file-runtime.ts';
+import { isMissingSyncPath, type SyncFileStat } from '../../core/sync-file-runtime.ts';
 import { freemem, totalmem } from 'node:os';
 import { memoryPressure } from '../../../shared/memory-budget.ts';
-import type { SyncFileInput } from './types.ts';
 
 export const PRODUCT_QUEUE_CAPACITY=128;
 export const SYNC_QUEUE_CAPACITY=10000;
@@ -34,7 +33,7 @@ export function assertImportFileSize(path:string,size:number){
 }
 
 export interface TaskResourceOptions {
-  background?: import('./background-vectorization').BackgroundVectorizationOptions;
+  background?: import('./background-vectorization.ts').BackgroundVectorizationOptions;
   memoryBytes?:()=>number;
   availableMemoryBytes?:()=>number;
   totalMemoryBytes?:()=>number;
@@ -118,7 +117,7 @@ export async function readSyncPath(path: string): Promise<Stats | null> {
   });
 }
 
-export function matchesSyncFileStat(file: SyncFileInput, stat: Stats | null): stat is Stats {
+export function matchesSyncFileStat(file: SyncFileStat, stat: Stats | null): stat is Stats {
   return stat?.isFile() === true && stat.size === file.originalSize && stat.mtimeMs === file.originalMtime
     && (file.originalCtime === undefined || stat.ctimeMs === file.originalCtime);
 }

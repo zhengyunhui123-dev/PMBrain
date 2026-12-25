@@ -20,6 +20,13 @@ export async function loadQuickConfigSnapshot(engine:BrainEngine):Promise<BrainE
   return new Proxy(engine,{
     get(target,property){
       if(property==='getConfig')return async(key:string)=>known.has(key)?values.get(key)??null:target.getConfig(key);
+      if(property==='executeRaw')return async(sql:string,args?:unknown[])=>{
+        const requested=args?.[0];
+        if(sql==='SELECT key,value FROM config WHERE key=ANY($1::text[])' && Array.isArray(requested) && requested.every(key=>known.has(key))) {
+          return requested.filter(key=>values.has(key)).map(key=>({key,value:values.get(key)}));
+        }
+        return target.executeRaw(sql,args);
+      };
       const value=Reflect.get(target,property,target);
       return typeof value==='function'?value.bind(target):value;
     },

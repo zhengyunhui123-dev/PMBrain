@@ -5,7 +5,7 @@ import {setTimeout as waitForCleanup} from 'node:timers/promises';
 import type { BrainEngine } from '../../core/engine.ts';
 import { MinionQueue } from '../../core/minions/queue.ts';
 import { gbrainPath, loadConfig } from '../../core/config.ts';
-import type { SyncFileInput } from './types.ts';
+import { PRODUCT_TASK_NAME, PRODUCT_TASK_QUEUE, type SyncFileInput } from './types.ts';
 import type { ImportResult } from '../../core/import-file.ts';
 import { rowToMinionJob, type MinionJob } from '../../core/minions/types.ts';
 import { importFile, isImageFilePath } from '../../core/import-file.ts';
@@ -13,7 +13,7 @@ import { isCodeFilePath, isOfficeFilePath } from '../../core/sync.ts';
 import { isSessionExportPath } from '../../core/conversation-parser/session-import.ts';
 import { syncFileContentFingerprint } from './checkpoint.ts';
 import { TaskResourceGuard, SYNC_QUEUE_CAPACITY, streamFileHash, copyFileSnapshot, assertImportFileSize, isSyncCapacityError, matchesSyncFileStat, readSyncPath, SyncSnapshotSourceChanged } from './resource-guard.ts';
-import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
+import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { syncFileManifestKey } from '../../core/sync-file-identity.ts';
 import type { DeepRunTiming } from '../../../shared/deep-organize-progress.ts';
 export { syncFileManifestKey } from '../../core/sync-file-identity.ts';
@@ -114,7 +114,7 @@ export class SyncFileQueue {
     if(!file.scanValidated && job?.data.importReceiptRetried !== true){
     const rawManifest=await this.engine.getConfig(syncFileManifestKey(file));
     const manifest=rawManifest?JSON.parse(rawManifest) as SyncFileManifest:null;
-    if(manifest?.hash===file.hash && (manifest.fingerprint===file.fingerprint || file.compatibleFingerprints?.includes(manifest.fingerprint)) && !file.options.forceRechunk){
+    if(manifest?.hash===file.hash && (manifest.fingerprint===file.fingerprint || file.compatibleFingerprints?.includes(manifest.fingerprint)) && !file.options.forceRechunk && !file.options.refreshOcrReceipt){
       const page=await this.completePage(manifest.slug,file,manifest.contentMatched===true);
       if(page?.content_hash===manifest.pageHash && (manifest.chunks!==page.chunks || manifest.chunkHash!==page.chunkHash))file.options={...file.options,forceRechunk:true};
       if(page?.content_hash===manifest.pageHash && manifest.chunks===page.chunks && manifest.chunkHash===page.chunkHash){
@@ -293,6 +293,21 @@ export class SyncFileQueue {
     });
   }
 
+  async deferUntilParent(sessionId: number, childId: number, token: string): Promise<'changed' | 'held' | 'stale'> {
+    return this.engine.transaction(async tx => {
+      const parents = await tx.executeRaw(`SELECT id FROM minion_jobs
+        WHERE id=$1 AND queue=$2 AND name=$3 AND status IN ('waiting','delayed')
+          AND data->'task'->>'type'='dream' FOR UPDATE`, [sessionId, PRODUCT_TASK_QUEUE, PRODUCT_TASK_NAME]);
+      if (!parents.length) return 'changed';
+      const held = await tx.executeRaw(`UPDATE minion_jobs SET status='delayed', delay_until=now()+interval '1 day',
+        lock_token=NULL, lock_until=NULL, timeout_at=NULL, attempts_started=GREATEST(attempts_started-1,0), updated_at=now()
+        WHERE id=$1 AND queue=$2 AND name=$3 AND status='active' AND lock_token=$4 AND lock_until>now()
+          AND data->>'sessionId'=$5 AND (parent_job_id IS NULL OR parent_job_id=$6) RETURNING id`,
+      [childId, SYNC_FILE_QUEUE, SYNC_FILE_TASK, token, String(sessionId), sessionId]);
+      return held.length ? 'held' : 'stale';
+    });
+  }
+
   async release(sessionId: number, token: string) {
     await this.engine.transaction(async tx => {
       const rows = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id = $1 AND status = 'active' AND lock_token = $2 FOR UPDATE`, [sessionId, token]);
@@ -326,13 +341,16 @@ export class SyncFileQueue {
   }
 
   async counts(sessionId: number) {
-    const rows = await this.engine.executeRaw<{ total: string; completed: string; failed: string }>(
+    const rows = await this.engine.executeRaw<{ total: string; completed: string; failed: string; added: string; modified: string; skipped: string }>(
       `SELECT count(*)::text AS total,
        count(*) FILTER (WHERE status = 'completed' AND result->>'status' IN ('imported','skipped'))::text AS completed,
+       count(*) FILTER (WHERE status='completed' AND result->>'status'='imported' AND result->>'writeKind'='added')::text AS added,
+       count(*) FILTER (WHERE status='completed' AND result->>'status'='imported' AND result->>'writeKind'='modified')::text AS modified,
+       count(*) FILTER (WHERE status='completed' AND result->>'status'='skipped')::text AS skipped,
        count(*) FILTER (WHERE status IN ('dead','failed') OR result->>'status' IN ('failed','partial','error'))::text AS failed
        FROM minion_jobs WHERE queue = $1 AND parent_job_id = $2 AND data->>'superseded' IS DISTINCT FROM 'true'`, [SYNC_FILE_QUEUE, sessionId]);
-    const { total, completed, failed } = rows[0];
-    return { total: Number(total), completed: Number(completed), failed: Number(failed), remaining: Number(total) - Number(completed) - Number(failed) };
+    const { total, completed, failed, added, modified, skipped } = rows[0];
+    return { added:Number(added),modified:Number(modified),skipped:Number(skipped),total: Number(total), completed: Number(completed), failed: Number(failed), remaining: Number(total) - Number(completed) - Number(failed) };
   }
 
   private async retireUnchanged(job:MinionJob|undefined){
@@ -348,19 +366,15 @@ export class SyncFileQueue {
   }
 
   private async completePage(slug:string,file:SyncFileInput,contentMatched=false){
-    const page=await this.engine.executeRaw<{id:number;content_hash:string;source_path:string|null;chunker_version:number;hasBody:boolean}>(
-      `SELECT id,content_hash,source_path,chunker_version,length(compiled_truth)>0 AS "hasBody"
-       FROM pages p WHERE slug=$1 AND source_id=$2 AND deleted_at IS NULL`,[slug,file.options.sourceId??'default']);
-    const row=page[0];
+    const row = await readSyncPageManifest(this.engine, slug, file.options.sourceId ?? 'default');
     if(!row || row.chunker_version<0 || !(contentMatched || row.source_path?.replace(/\\/g,'/')===file.relativePath.replace(/\\/g,'/')))return null;
-    const manifest=await readDocumentChunkManifest(this.engine,row.id);
-    if(row.hasBody&&!manifest.chunks)return null;
+    if(row.hasBody&&!row.chunks)return null;
     if(isOfficeFilePath(file.relativePath)){
       if(!file.scanValidated&&(await lstat(file.path)).isSymbolicLink())return null;
       const checked=await (await import('../../core/office-import.ts')).readStoredOfficeImport(this.engine,file.relativePath,file.hash,file.options,slug);
       if(!checked)return null;
     }
-    return {...row,chunks:manifest.chunks,chunkHash:manifest.chunk_hash};
+    return {...row,chunkHash:row.chunk_hash};
   }
 
   async remember(file:SyncFileInput,result:ImportResult & {pageHash?:string}){
@@ -518,19 +532,25 @@ export class SyncFileQueue {
 
   private async removeSnapshot(sessionId:number,value:string){
     const path=this.snapshotPath(sessionId,value);
-    for(let attempt=0;attempt<4;attempt++){
-    try{
-    const info=await stat(path).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
-    if(info){
-      const removed=await unlink(path).then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
-      if(removed)this.resources.snapshotRemoved(info.size);
-    }
-    await rmdir(dirname(path)).catch(error=>{if(!['ENOENT','ENOTEMPTY'].includes(error.code))throw error;});
-    return;
-    }catch(error){
-      if(!['EPERM','EACCES'].includes((error as NodeJS.ErrnoException).code??'')||attempt===3)throw error;
+    await retrySnapshotCleanup(async () => {
+      const info=await stat(path).catch(error=>{if(error.code==='ENOENT')return null;throw error;});
+      if(info){
+        const removed=await unlink(path).then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;});
+        if(removed)this.resources.snapshotRemoved(info.size);
+      }
+      await rmdir(dirname(path)).catch(error=>{if(!['ENOENT','ENOTEMPTY'].includes(error.code))throw error;});
+    });
+  }
+}
+
+export async function retrySnapshotCleanup(cleanup: () => Promise<void>) {
+  for (let attempt=0; attempt<4; attempt++) {
+    try {
+      await cleanup();
+      return;
+    } catch (error) {
+      if (!['EPERM','EACCES','EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '') || attempt===3) throw error;
       await waitForCleanup(25*(attempt+1));
-    }
     }
   }
 }
@@ -550,7 +570,7 @@ export async function validateSyncFileSnapshot(file: SyncFileInput,hashFile:(pat
   }
 }
 
-export interface SyncFileManifest {hash:string;fingerprint:string;slug:string;pageHash:string;size?:number;mtime?:number;ctime?:number;chunks?:number;chunkHash?:string;contentMatched?:boolean;repairRequired?:boolean;}
+export interface SyncFileManifest {hash:string;fingerprint:string;slug:string;pageHash:string;size?:number;mtime?:number;ctime?:number;chunks?:number;chunkHash?:string;contentMatched?:boolean;repairRequired?:boolean;refreshOcrReceipt?:boolean;}
 export function syncFileManifest(file:SyncFileInput,slug:string,pageHash:string,chunks?:number,contentMatched=false,chunkHash?:string):SyncFileManifest {
   return {hash:file.hash,fingerprint:file.fingerprint,slug,pageHash,size:file.originalSize,mtime:file.originalMtime,ctime:file.originalCtime,chunks,...(chunkHash?{chunkHash}:{}),...(contentMatched?{contentMatched:true}:{})};
 }

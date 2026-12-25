@@ -1,3 +1,7 @@
+import { isValidSourceId } from '../source-id.ts';
+import { slugifyPath } from '../sync.ts';
+import { loadIngestCandidates } from './entity-identity-decision.ts';
+import { currentMemoryPageSql } from './memory-projections.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -123,20 +127,43 @@ function evidenceFor(body:string,names:string[]):string|null {
   return null;
 }
 
-async function resolveEntity(engine:BrainEngine,context:EntityIngestContext,reference:string):Promise<EntityRef>{
-  const pages=await loadLinkPageMetadata(engine);
-  const resolver=makeIndexedLinkResolver(pages,context.sourceId);
-  const resolved=await resolver.resolveTarget!(reference);
-  if(!resolved)throw new UnrecoverableError(`ingest unresolved target: ${reference} (source ${context.sourceId})`);
-  if(![context.sourceId,'default'].includes(resolved.sourceId!))throw new UnrecoverableError(`ingest source boundary: ${reference}`);
-  const page=await engine.getPage(resolved.slug,{sourceId:resolved.sourceId});
-  if(!page||!['person','company','organization','entity','project','concept'].includes(page.type))throw new UnrecoverableError(`ingest target is not an entity: ${reference}`);
-  if(context.quickEntitiesOnly&&!['person','company','organization','project'].includes(page.type))throw new UnrecoverableError(`ingest invalid quick entity type: ${reference}`);
-  const indexed=pages.find(candidate=>candidate.slug===page.slug&&candidate.source_id===resolved.sourceId);
-  const aliases=[page.frontmatter.aliases,indexed?.aliases].flatMap(value=>Array.isArray(value)?value.filter((x):x is string=>typeof x==='string'):[]);
-  const evidence=evidenceFor(context.chunkBody,[page.title,...aliases]);
-  if(!evidence)throw new UnrecoverableError(`ingest entity evidence missing: ${reference}`);
-  return {slug:page.slug,sourceId:resolved.sourceId!,title:page.title,type:page.type,evidence,names:[page.title,...aliases]};
+async function entityLookup(engine: BrainEngine, context: EntityIngestContext, references: string[]) {
+  const paths = new Set<string>();
+  let names = false;
+  const sources = [...new Set([context.sourceId, 'default'])];
+  for (const ref of references) {
+    const colon = ref.indexOf(':');
+    if (colon !== -1 && isValidSourceId(ref.slice(0, colon))) {
+      if (!sources.includes(ref.slice(0, colon))) throw new UnrecoverableError(`ingest source boundary: ${ref}`);
+      paths.add(ref.slice(colon + 1));
+    } else if (ref.includes('/')) {
+      paths.add(ref.trim());
+      paths.add(slugifyPath(ref.trim()));
+    } else names = true;
+  }
+  const pages = references.length ? await engine.executeRaw<LinkPageMetadata & { declared: unknown }>(
+    `SELECT p.slug,p.source_id,p.type,p.title,p.knowledge_revision::text AS knowledge_revision,
+            p.frontmatter->'aliases' AS declared,
+            COALESCE((SELECT jsonb_agg(COALESCE(a.alias_text,a.alias_norm)) FROM page_aliases a
+                      WHERE a.source_id=p.source_id AND a.slug=p.slug), p.frontmatter->'aliases') AS aliases
+       FROM pages p WHERE p.deleted_at IS NULL AND p.source_id=ANY($1::text[])
+         ${names ? '' : 'AND p.slug=ANY($2::text[])'}
+         ${names || [...paths].some(slug=>slug.startsWith('conversations/pmbrain/')) ? `AND ${currentMemoryPageSql('p')}` : ''}`,
+    names ? [sources] : [sources, [...paths]]) : [];
+  const resolver = makeIndexedLinkResolver(pages, context.sourceId);
+  const indexed = new Map(pages.map(page => [`${page.source_id}:${page.slug}`,page]));
+  return async (reference: string): Promise<EntityRef> => {
+    const resolved = await resolver.resolveTarget!(reference);
+    if (!resolved) throw new UnrecoverableError(`ingest unresolved target: ${reference} (source ${context.sourceId})`);
+    const page = indexed.get(`${resolved.sourceId}:${resolved.slug}`);
+    if (!page || !['person','company','organization','entity','project','concept'].includes(page.type)) throw new UnrecoverableError(`ingest target is not an entity: ${reference}`);
+    if (context.quickEntitiesOnly && !['person','company','organization','project'].includes(page.type)) throw new UnrecoverableError(`ingest invalid quick entity type: ${reference}`);
+    const aliases = [page.declared,page.aliases].flatMap(value=>Array.isArray(value)?value.filter((x):x is string=>typeof x==='string'):[]);
+    const names = [page.title,...aliases];
+    const evidence = evidenceFor(context.chunkBody, names);
+    if (!evidence) throw new UnrecoverableError(`ingest entity evidence missing: ${reference}`);
+    return {slug:page.slug,sourceId:page.source_id,title:page.title,type:page.type,evidence,names};
+  };
 }
 
 async function relationEvidence(engine:BrainEngine,context:EntityIngestContext,relation:IngestRelation,from:EntityRef,to:EntityRef):Promise<void> {
@@ -203,10 +230,7 @@ export async function validateIngestWrite(engine:BrainEngine,context:EntityInges
     if(!evidence)throw new UnrecoverableError(`ingest entity evidence missing: ${slug}; title '${title}' or an established alias is not present in this source chunk. Keep the supported identity or omit this unsupported capture; do not invent an alias. Do not repeat this unchanged write.`);
     if(!content.includes('[Source:')||!content.includes(context.slug))throw new UnrecoverableError(`ingest provenance missing: ${slug}`);
     if(!['person','company','organization','entity','project','concept'].includes(String(input.type??metadata.type??existing?.type??parsed.type)))throw new UnrecoverableError(`ingest invalid entity type: ${slug}`);
-    const pages=Array.isArray(context.candidatePages)?context.candidatePages:await engine.executeRaw<LinkPageMetadata>(`SELECT p.slug,p.source_id,p.type,p.title,p.knowledge_revision::text AS knowledge_revision,
-      COALESCE((SELECT jsonb_agg(COALESCE(a.alias_text,a.alias_norm)) FROM page_aliases a WHERE a.slug=p.slug AND a.source_id=p.source_id),p.frontmatter->'aliases') AS aliases
-      FROM pages p WHERE p.deleted_at IS NULL AND p.source_id=ANY($1::text[]) AND p.type=ANY($2::text[]) ORDER BY p.source_id,p.slug`,
-      [[...new Set([context.sourceId,'default'])],['person','company','organization','entity','project','concept']]);
+    const pages = context.candidatePages ?? await loadIngestCandidates(engine,[context.sourceId,'default']);
     const compatibleType=(type:string)=>!context.quickEntitiesOnly||type===entityType||['company','organization'].includes(type)&&['company','organization'].includes(entityType);
     const matching=pages.filter(p=>['person','company','organization','entity','project','concept'].includes(p.type)&&compatibleType(p.type)&&[p.title,...(Array.isArray(p.aliases)?p.aliases:[])].some(name=>typeof name==='string'&&identityName(name)===identityName(title))&&[context.sourceId,'default'].includes(p.source_id));
     const local=matching.filter(p=>p.source_id===context.sourceId);
@@ -230,7 +254,9 @@ export async function validateIngestWrite(engine:BrainEngine,context:EntityInges
       if(variants.length&&!confirmedNew)throw new UnrecoverableError(`ingest verify existing entity before creating a name variant: ${variants.map(p=>`${p.source_id}:${p.slug} (${p.title})`).join(', ')}. Read these pages and reuse only a confirmed identity. New project aliases require an explicit same-entity declaration in the original source. No automatic fuzzy merge is permitted.`);
     }
   }else if(name==='add_timeline_entry'){
-    await resolveEntity(engine,context,String(input.slug??''));
+    const reference = String(input.slug??'');
+    const resolve = await entityLookup(engine, context, [reference]);
+    await resolve(reference);
     if(!String(input.source??'').includes(context.slug))throw new UnrecoverableError('ingest timeline provenance missing');
     const date=String(input.date??'');
     const parts=date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -272,10 +298,8 @@ export function entityIngestTools(tools:ToolDef[],context:EntityIngestContext):T
       const input=raw as Record<string,unknown>;const query=String(input.query??'').trim();
       if(query.length<2)return [];
       const terms=[...new Set(query.split(/[,，、\n]/).map(name=>surfaceName(name.toLowerCase())).filter(name=>name.length>=2))];
-      const pages=await loadLinkPageMetadata(ctx.engine);
-      return pages.filter(page=>['person','company','organization','entity','project','concept'].includes(page.type)
-        &&[context.sourceId,'default'].includes(page.source_id)
-        &&[page.title,...(Array.isArray(page.aliases)?page.aliases:[])].some(name=>typeof name==='string'&&terms.some(term=>surfaceName(name.toLowerCase()).includes(term)||term.includes(surfaceName(name.toLowerCase())))))
+      const pages = await loadIngestCandidates(ctx.engine,[context.sourceId,'default']);
+      return pages.filter(page=>[page.title,...(Array.isArray(page.aliases)?page.aliases:[])].some(name=>typeof name==='string'&&terms.some(term=>surfaceName(name.toLowerCase()).includes(term)||term.includes(surfaceName(name.toLowerCase())))))
         .sort((a,b)=>Number(b.source_id===context.sourceId)-Number(a.source_id===context.sourceId)).slice(0,40)
         .map(page=>({slug:`${page.source_id}:${page.slug}`,title:page.title,type:page.type,source_id:page.source_id,aliases:page.aliases}));
     }};
@@ -287,8 +311,9 @@ export function entityIngestTools(tools:ToolDef[],context:EntityIngestContext):T
       if(name==='put_page'&&unchanged(input))return {status:'unchanged',slug:input.slug,ingest_links_created:0,instruction:'Already persisted for this unchanged source chunk. Include in the final receipt and move to unfinished entities.'};
       if(name==='add_link'){
         try{
-        const from=await resolveEntity(ctx.engine,context,String(input.from??''));
-        const to=await resolveEntity(ctx.engine,context,String(input.to??''));
+        const resolve = await entityLookup(ctx.engine,context,[String(input.from??''),String(input.to??'')]);
+        const from=await resolve(String(input.from??''));
+        const to=await resolve(String(input.to??''));
         const relation={from:String(input.from),to:String(input.to),link_type:String(input.link_type??'mentions'),evidence:String(input.context??'')};
         await relationEvidence(ctx.engine,context,relation,from,to);
         return await ctx.engine.transaction(async tx=>{
@@ -403,31 +428,32 @@ export async function captureToolCompletion(blocks: readonly ChatBlock[]): Promi
   return result.status === 'ready' && typeof result.receipt === 'string' ? result.receipt : null;
 }
 
-async function checkReceiptTargets(engine: BrainEngine, context: EntityIngestContext, text: string, required: string[]): Promise<void> {
-  const receipt = parseReceipt(text);
-  const entities = await Promise.all([...new Set(receipt.entities)].map(reference => resolveEntity(engine, context, reference)));
+async function resolveReceipt(engine: BrainEngine, context: EntityIngestContext, receipt: IngestReceipt, required: string[], includeRelations: boolean) {
+  const refs = [...new Set(receipt.entities)];
+  const resolve = await entityLookup(engine, context, includeRelations ? [...refs,...receipt.relations.flatMap(row=>[row.from,row.to])] : refs);
+  const entities = await Promise.all(refs.map(resolve));
+  const byRef = new Map(refs.map((ref,i)=>[ref,entities[i]]));
   const identities = new Set(entities.map(entity => `${entity.sourceId}:${entity.slug}`));
   for (const reference of required) {
     const qualified = reference.includes(':') ? reference : `${context.sourceId}:${reference}`;
     if (!identities.has(qualified)) throw new UnrecoverableError(`ingest receipt omits written entity: ${reference}`);
   }
+  return { entities, resolve: async (ref: string) => byRef.get(ref) ?? resolve(ref) };
+}
+
+async function checkReceiptTargets(engine: BrainEngine, context: EntityIngestContext, text: string, required: string[]): Promise<void> {
+  await resolveReceipt(engine, context, parseReceipt(text), required, false);
 }
 
 export async function finalizeEntityIngest(engine:BrainEngine,context:EntityIngestContext,text:string,requiredWrites:string[]=[]){
   const receipt=parseReceipt(text);
-  const entities=await Promise.all([...new Set(receipt.entities)].map(ref=>resolveEntity(engine,context,ref)));
-  const byRef=new Map([...new Set(receipt.entities)].map((ref,i)=>[ref,entities[i]]));
-  const identities=new Set(entities.map(entity=>`${entity.sourceId}:${entity.slug}`));
-  for(const reference of requiredWrites){
-    const qualified=reference.includes(':')?reference:`${context.sourceId}:${reference}`;
-    if(!identities.has(qualified))throw new UnrecoverableError(`ingest receipt omits written entity: ${reference}`);
-  }
+  const { entities, resolve } = await resolveReceipt(engine, context, receipt, requiredWrites, true);
   const relations=[];
   const unresolved:Array<{sourcePage:string;sourceId:string;target:string;field:string;reason:string}>=[];
   for(const relation of receipt.relations){
     try{
-    const from=byRef.get(relation.from)??await resolveEntity(engine,context,relation.from);
-    const to=byRef.get(relation.to)??await resolveEntity(engine,context,relation.to);
+    const from=await resolve(relation.from);
+    const to=await resolve(relation.to);
     await relationEvidence(engine,context,relation,from,to);relations.push({relation,from,to});
     }catch(error){
       if(!(error instanceof UnrecoverableError)||error.message.includes('source boundary'))throw error;
@@ -443,22 +469,36 @@ export async function finalizeEntityIngest(engine:BrainEngine,context:EntityInge
     if(!source||source.deleted_at||source.compiled_truth!==context.body)throw new UnrecoverableError('ingest source changed; retry current document');
     await checkSourceIdentity(tx,context,source.id);
     const created=rows.length?await tx.addLinksBatch(rows):0;
-    for(const row of rows){
-      const stored=await tx.executeRaw(`SELECT l.id FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id
-        WHERE f.slug=$1 AND f.source_id=$2 AND t.slug=$3 AND t.source_id=$4 AND l.link_type=$5 AND l.origin_field=$6 AND l.origin_page_id=$7`,
-        [row.from_slug,row.from_source_id,row.to_slug,row.to_source_id,row.link_type,row.origin_field,source.id]);
-      if(stored.length!==1)throw new UnrecoverableError(`ingest relationship readback failed: ${row.from_slug} -> ${row.to_slug}`);
+    if (rows.length) {
+      const [invalid] = await tx.executeRaw<{ from_slug: string; to_slug: string }>(
+        `SELECT expected.from_slug,expected.to_slug
+           FROM jsonb_to_recordset($1::jsonb) AS expected(idx int,from_slug text,from_source_id text,to_slug text,to_source_id text,link_type text,origin_field text)
+           LEFT JOIN pages f ON f.source_id=expected.from_source_id AND f.slug=expected.from_slug
+           LEFT JOIN pages t ON t.source_id=expected.to_source_id AND t.slug=expected.to_slug
+           LEFT JOIN links l ON l.from_page_id=f.id AND l.to_page_id=t.id AND l.link_type=expected.link_type
+                            AND l.origin_field=expected.origin_field AND l.origin_page_id=$2
+          GROUP BY expected.idx,expected.from_slug,expected.to_slug
+         HAVING count(l.id)<>1 ORDER BY expected.idx LIMIT 1`,
+        [rows.map(({from_slug,from_source_id,to_slug,to_source_id,link_type,origin_field},idx) =>
+          ({idx,from_slug,from_source_id,to_slug,to_source_id,link_type,origin_field})), source.id]);
+      if (invalid) throw new UnrecoverableError(`ingest relationship readback failed: ${invalid.from_slug} -> ${invalid.to_slug}`);
     }
     return created;
   });
-  const metadata=await loadLinkPageMetadata(engine);
+  const metadata=entities.length ? await loadLinkPageMetadata(engine) : [];
+  const targets = new Set(metadata.map(page => `${page.source_id}:${page.slug}`));
+  const resolvers = new Map<string, ReturnType<typeof makeIndexedLinkResolver>>();
+  const packs = new Map<string, Awaited<ReturnType<typeof loadExtractionPack>>>();
+  const lineGrammar = entities.length ? await lineGrammarOptions(engine) : undefined;
   for(const entity of entities){
     const page=await engine.getPage(entity.slug,{sourceId:entity.sourceId});
     if(!page)throw new UnrecoverableError(`ingest page readback failed: ${entity.slug}`);
-    const extracted=await extractPageLinks(page.slug,`${page.compiled_truth}\n${page.timeline}`,page.frontmatter,page.type,makeIndexedLinkResolver(metadata,entity.sourceId),{
-      pack:await loadExtractionPack(engine,entity.sourceId),lineGrammar:await lineGrammarOptions(engine)});
+    if (!resolvers.has(entity.sourceId)) resolvers.set(entity.sourceId,makeIndexedLinkResolver(metadata,entity.sourceId));
+    if (!packs.has(entity.sourceId)) packs.set(entity.sourceId,await loadExtractionPack(engine,entity.sourceId));
+    const extracted=await extractPageLinks(page.slug,`${page.compiled_truth}\n${page.timeline}`,page.frontmatter,page.type,resolvers.get(entity.sourceId)!,{
+      pack:packs.get(entity.sourceId),lineGrammar});
     for(const ref of extracted.unresolved)unresolved.push({sourcePage:page.slug,sourceId:entity.sourceId,target:ref.name,field:ref.field,reason:ref.reason??'missing_target'});
-    for(const ref of extracted.candidates)if(!metadata.some(p=>p.slug===ref.targetSlug&&p.source_id===(ref.targetSourceId??entity.sourceId)))unresolved.push({sourcePage:page.slug,sourceId:entity.sourceId,target:ref.targetSlug,field:ref.linkSource??'markdown',reason:'missing_target'});
+    for(const ref of extracted.candidates)if(!targets.has(`${ref.targetSourceId??entity.sourceId}:${ref.targetSlug}`))unresolved.push({sourcePage:page.slug,sourceId:entity.sourceId,target:ref.targetSlug,field:ref.linkSource??'markdown',reason:'missing_target'});
   }
   return {verified:true,entities,linksCreated,unresolved};
 }
@@ -583,7 +623,7 @@ export function ingestAbortKind(signal:AbortSignal):'timeout'|'service_shutdown'
   return 'aborted';
 }
 
-export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data:SubagentHandlerData,system:string,messages:unknown,tools:unknown,compact=false,maxTokens=Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity,data.usage_limits?.output??Infinity),recovery=false):Promise<number>{
+export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data:SubagentHandlerData,system:string,messages:unknown,tools:unknown,compact=false,maxTokens=Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity,data.usage_limits?.output??Infinity),recovery:boolean|'repair'=false):Promise<number>{
   if(!data.usage_limits)return maxTokens;
   const repeated=await engine.executeRaw(`SELECT tool_name FROM subagent_tool_executions WHERE job_id=$1 AND status='failed'
     AND tool_name IN ('brain_put_page','brain_add_link','brain_add_timeline_entry','brain_capture_entities') GROUP BY tool_name,input HAVING count(*)>=2 LIMIT 1`,[jobId]);
@@ -593,7 +633,7 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
     COALESCE(max(CASE WHEN role='assistant' AND (tokens_in IS NULL OR tokens_out IS NULL) THEN 1 ELSE 0 END),0)::int missing FROM subagent_messages WHERE job_id=$1`,[jobId]);
   const input=used?.input??0,output=used?.output??0;
   if(used?.missing&&limits.cost_cny!=null&&((limits.input_price??0)>0||(limits.output_price??0)>0)){
-    if(recovery)return 0;
+    if(recovery===true)return 0;
     throw new UnrecoverableError('ingest_budget_cost: provider usage unavailable; unfinished document is resumable');
   }
   const [prior]=await engine.executeRaw<{tokens_in:number;added_bytes:number}>(`SELECT m.tokens_in,
@@ -602,7 +642,7 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
   const [first]=compact?await engine.executeRaw<{prefix:number}>('SELECT (tokens_in+COALESCE(tokens_cache_read,0)+COALESCE(tokens_cache_create,0))::int prefix FROM subagent_messages WHERE job_id=$1 AND tokens_in IS NOT NULL ORDER BY message_idx LIMIT 1',[jobId]):[];
   const reservation=compact&&first?first.prefix+Math.max(0,Buffer.byteLength(JSON.stringify(messages),'utf8')-Buffer.byteLength(data.prompt,'utf8'))+2048
     :prior&&!compact?prior.tokens_in+prior.added_bytes+2048:Buffer.byteLength(system+JSON.stringify(messages)+JSON.stringify(tools),'utf8')+2048;
-  if(recovery){
+  if(recovery===true){
     const finalCap=compact?0:Math.min(defaultMaxOutputTokens(data.model),data.model_output_limit??Infinity);
     const inputReserve=compact?reservation:reservation*2;
     if(input+inputReserve>limits.input)return 0;
@@ -613,6 +653,9 @@ export async function checkIngestCallBudget(engine:BrainEngine,jobId:number,data
       if(limits.output_price>0)cap=Math.min(cap,Math.floor(remaining*1_000_000/limits.output_price));
     }
     return Math.max(0,cap);
+  }
+  if(recovery==='repair' && data.ingest_context?.single_pass && data.ingest_context.repair_single_pass && output<limits.output) {
+    maxTokens=Math.min(maxTokens,limits.output-output);
   }
   if(input+reservation>limits.input||output+maxTokens>limits.output)throw new UnrecoverableError('ingest_budget_tokens: document token limit; unfinished document is resumable');
   if(limits.cost_cny!=null&&limits.input_price!=null&&limits.output_price!=null){

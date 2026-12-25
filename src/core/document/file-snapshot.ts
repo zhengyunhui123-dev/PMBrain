@@ -1,5 +1,6 @@
 import {open,stat,lstat} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {MAX_STREAMED_OFFICE_BYTES} from '../../../shared/document-limits.ts';
 import {DocumentRuntime} from './resource-policy.ts';
 
 export async function documentFileHash(path:string,runtime:DocumentRuntime){
@@ -12,7 +13,7 @@ export async function snapshotDocument(source:string,target:string,runtime:Docum
   const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(64*1024);let size=0;
   try{
     for(;;){runtime.signal?.throwIfAborted();const {bytesRead}=await input.read(buffer,0,buffer.length,null);if(!bytesRead)break;size+=bytesRead;
-      if(size>runtime.plan.maxFileBytes)throw new Error('资源保护：文件在读取期间超过本机处理额度');
+      if(size>(/\.xls[xm]$/i.test(source)?MAX_STREAMED_OFFICE_BYTES:runtime.plan.maxFileBytes))throw new Error('资源保护：文件在读取期间超过本机处理额度');
       hash.update(buffer.subarray(0,bytesRead));let offset=0;while(offset<bytesRead)offset+=(await output.write(buffer,offset,bytesRead-offset,null)).bytesWritten;
       await runtime.checkpoint();
     }

@@ -131,8 +131,10 @@ export async function replaceDerivedLinks(
         FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id
         LEFT JOIN pages o ON o.id=l.origin_page_id
         WHERE (l.link_source=ANY($2::text[]) OR ($3::boolean AND l.link_source IS NULL))
+          AND NOT ($4::boolean AND l.link_source IS NOT DISTINCT FROM 'frontmatter' AND l.origin_field IS NOT DISTINCT FROM 'source_slug'
+            AND l.link_type IN ('derives_from','evidence_of'))
           AND (l.origin_page_id=$1 OR (l.origin_page_id IS NULL AND l.from_page_id=$1
-            AND (l.link_source IN ('markdown','wikilink-resolved') OR l.link_source IS NULL)))`, [id, producers, opts.includeLegacyNullProducer !== false]);
+            AND (l.link_source IN ('markdown','wikilink-resolved') OR l.link_source IS NULL)))`, [id, producers, opts.includeLegacyNullProducer !== false,snapshot.page.type==='atom']);
       const identity = (row: Pick<LinkBatchInput, 'from_source_id' | 'from_slug' | 'to_source_id' | 'to_slug' | 'link_type'>
         & { link_source?: string | null; origin_slug?: string | null }) => JSON.stringify([row.from_source_id, row.from_slug,
         row.to_source_id, row.to_slug, row.link_type ?? '', row.link_source ?? 'markdown', row.origin_slug ?? null]);
@@ -157,8 +159,10 @@ export async function replaceDerivedLinks(
       return { created, removed: obsolete.length };
     }
     const removed = await tx.executeRaw(`DELETE FROM links WHERE link_source=ANY($2::text[])
+      AND NOT ($3::boolean AND link_source='frontmatter' AND origin_field IS NOT DISTINCT FROM 'source_slug'
+        AND link_type IN ('derives_from','evidence_of'))
       AND (origin_page_id=$1 OR (origin_page_id IS NULL AND from_page_id=$1
-        AND link_source IN ('markdown','wikilink-resolved'))) RETURNING id`, [id, producers]);
+        AND link_source IN ('markdown','wikilink-resolved'))) RETURNING id`, [id, producers,snapshot.page.type==='atom']);
     const created = await tx.addLinksBatch(rows, { auditSite: 'addLinksBatch' });
     if (created !== rows.length) throw new Error('Derived link replacement did not persist every candidate');
     return { created, removed: removed.length };

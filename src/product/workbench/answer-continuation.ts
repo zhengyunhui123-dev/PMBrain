@@ -1,4 +1,4 @@
-import { estimateTokens, FALLBACK_CONTEXT_TOKENS } from './context';
+import { exceedsTokenBudget, FALLBACK_CONTEXT_TOKENS } from './context';
 
 export const MAX_ANSWER_PARTS = 8;
 export const CONTINUE_ANSWER_PROMPT = '请从中断处接着写完。先接上未完成的句子和段落，随后写齐剩下的部分。只输出新增正文，避免重写已完成的内容。';
@@ -16,7 +16,7 @@ export function skipsUnfinishedParagraph(text: string, part: string): boolean {
 export function answerContinuationContext(text: string, window = FALLBACK_CONTEXT_TOKENS): string {
   const budget = Math.min(768, Math.floor(window / 8));
   let tail = text.slice(-budget * 4);
-  while (tail.length && estimateTokens(tail) > budget) tail = tail.slice(Math.ceil(tail.length * .2));
+  while (tail.length && exceedsTokenBudget(tail, budget)) tail = tail.slice(Math.ceil(tail.length * .2));
   if (tail === text) return tail;
   const sections = [...text.slice(0, text.length - tail.length).matchAll(/^#{1,6}\s+(.+)$/gm)]
     .slice(-6).map(match => match[1]!.slice(0, 48));

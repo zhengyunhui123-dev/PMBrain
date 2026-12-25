@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import {afterAll,beforeAll,beforeEach,describe,expect,test} from 'bun:test';
 import type {BrainEngine} from '../src/core/engine.ts';
 import {mentionBrain,resetMentionBrain} from './helpers/mention-brain.ts';
@@ -149,3 +150,20 @@ describe('upstream producer-scoped relationship replacement through the PMBrain 
       expect((await graph()).map(row => row.origin_slug)).toEqual(['sessions/other']);
     });
 });
+
+test('重复重建只清理通用派生关系，保留知识点两条来源关系', async () => {
+  const slug = 'atoms/proof';
+  await seed('notes/source', 'note', '依据');
+  await seed(slug, 'atom', '知识点', {source_slug:'notes/source'});
+  const common = {from_source_id:sourceId, to_source_id:sourceId, origin_source_id:sourceId,
+    origin_slug:slug, link_source:'frontmatter', origin_field:'source_slug'};
+  await engine.addLinksBatch([
+    {...common, from_slug:slug, to_slug:'notes/source', link_type:'derives_from'},
+    {...common, from_slug:'notes/source', to_slug:slug, link_type:'evidence_of'},
+  ]);
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.constantFrom('owner','reference','other'), async (preserveExisting,field) => {
+    await engine.addLinksBatch([{...common, from_slug:slug, to_slug:'notes/source', origin_field:field, link_type:'mentions'}]);
+    await replaceDerivedLinks(engine, await origin(slug), [], {preserveExisting});
+    expect((await graph()).map(row=>row.link_type).sort()).toEqual(['derives_from','evidence_of']);
+  }), {seed:166007, numRuns:12});
+}, 60000);

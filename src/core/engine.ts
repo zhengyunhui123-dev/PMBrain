@@ -125,7 +125,7 @@ export interface BatchOpts {
   linkAudit?: import('./pmbrain-adapters/task-relations.ts').LinkAudit;
 }
 
-export type PageIdentity = Pick<Page, 'id' | 'source_id' | 'slug' | 'content_hash' | 'updated_at' | 'deleted_at'>;
+export type PageIdentity = Pick<Page, 'id' | 'source_id' | 'slug' | 'content_hash' | 'updated_at' | 'deleted_at'> & { chunker_version?: number };
 
 export interface ChunkReadOpts {
   sourceId?: string;
@@ -969,6 +969,7 @@ export interface BrainEngine {
 
   // Search
   searchKeyword(query: string, opts?: SearchOpts): Promise<SearchResult[]>;
+  searchKeywordBatch?(queries: string[], opts?: SearchOpts): Promise<SearchResult[][]>;
   /**
    * fix/title-retrieval-arm (D1): page-grain title candidate arm.
    *
@@ -1297,7 +1298,7 @@ export interface BrainEngine {
   findOrphanPages(opts?: {
     sourceId?: string;
     sourceIds?: string[];
-  }): Promise<Array<{ slug: string; title: string; domain: string | null }>>;
+  }): Promise<Array<{ slug: string; title: string; domain: string | null; has_outgoing?: boolean }>>;
 
   // Tags
   /**

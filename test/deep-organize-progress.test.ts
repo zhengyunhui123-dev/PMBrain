@@ -1,8 +1,9 @@
+import fc from 'fast-check';
 import { expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
 import { DeepOrganizeProgress } from '../admin/src/product/DeepOrganizeProgress';
 import { TaskProductProgressSchema } from '../shared/contracts/common';
-import { DEEP_ORGANIZE_STAGES, deepOrganizeOutcome, deepOrganizePercent, deepOrganizeTotals, isStagedDeepOrganize, summarizeDeepStage, type DeepRoundProgress } from '../shared/deep-organize-progress';
+import { applyDeepSyncFileCounts, DEEP_ORGANIZE_STAGES, deepOrganizeOutcome, deepOrganizePercent, deepOrganizeTotals, isStagedDeepOrganize, summarizeDeepStage, type DeepRoundProgress } from '../shared/deep-organize-progress';
 
 test('综合页、知识点、模式概念都按真实新建和维护累计，关联单独计数', () => {
   const stages = [
@@ -129,4 +130,88 @@ test('本轮结束后分开显示成功、待核对、失败和尚未处理，�
   expect(html).not.toContain('等待开始');
   expect(html).toContain('已完成阶段 · 6 / 7');
   expect(html).toContain('86%');
+});
+
+test('内容综合显示本阶段检索活动，不把请求次数当作已完成资料',()=>{
+  fc.assert(fc.property(fc.nat(100000),fc.boolean(),fc.constantFrom('searchKeyword','searchKeywordBatch'),(requests,running,operation)=>{
+    const html=renderToStaticMarkup(createElement(DeepOrganizeProgress,{link:false,run:{
+      id:'task-1',kind:'dream_full',status:running?'running':'cancelled',startedAt:new Date().toISOString(),
+      product:{deep:{stage:'relations',current:{result:DEEP_ORGANIZE_STAGES[2].detail},stages:[],scan:{complete:true,scanned:33,unchanged:20}},
+        activity:{kind:'database',operation},phaseProgress:{id:'synthesize'},database:{stages:{synthesize:{requests}}}}
+    }}));
+    expect(html.includes('正在检索相关资料')).toBe(running);
+    if(running)expect(html).toContain('本阶段已执行 '+requests+' 次数据库请求');
+  }),{numRuns:18,seed:148});
+});
+
+test('内容综合只有本轮全部完成才进入冷却，剩余及失败均保留下一轮机会',async()=>{
+  const {recordSynthesisCompletion}=await import('../src/core/cycle/synthesize.ts');
+  for(const submitted of [0,1,6,8])for(const remaining of [0,1,96])for(const completed of new Set([0,submitted,Math.max(0,submitted-1)])){
+    const writes:string[]=[];
+    await recordSynthesisCompletion({setConfig:async(key:string)=>{writes.push(key);}},submitted,completed,remaining);
+    expect(writes).toEqual(submitted>0&&submitted===completed&&!remaining?['dream.synthesize.last_completion_ts']:[]);
+  }
+});
+
+test('综合冷却不遮盖事实保护、关系缺口及未处理资料',()=>{
+  const result=summarizeDeepStage('relations',[
+    {phase:'synthesize',status:'skipped',details:{reason:'cooldown_active',cooldown_until:'2026-12-23T16:57:21.625Z'}},
+    {phase:'extract',status:'warn',details:{relationSkippedMissingTarget:167,relationUnresolvedReferences:9,round_remaining:1449,round_fresh_processed:24,round_older_processed:6}},
+    {phase:'extract_facts',status:'warn',details:{legacyRowsPending:7,pagesScanned:2}},
+  ]);
+  expect(result.status).toBe('partial');
+  for(const term of ['冷却','旧版事实','167','9','1449'])expect(result.detail).toContain(term);
+});
+
+test('实体阶段分别报告未提交、已提交未完成以及费用限制，不把积压都算成失败',()=>{
+  const stage=summarizeDeepStage('entities',[{phase:'capture_entities',status:'warn',details:{
+    round_remaining:1708,pages_remaining:1708,pages_submitted:63,pages_processed:54,pages_failed:8,chunks_failed:9,
+    pages_not_submitted:1699,pages_submitted_incomplete:9,budget_stop:'cost',
+  }}]);
+  expect(stage.status).toBe('partial');
+  for(const part of ['尚未提交 1699 份','已提交未完成 9 份','费用','8 份资料'])expect(stage.detail).toContain(part);
+});
+
+test('模式证据不足时仍显示真实概念积压、预算和失败，完成时不报错',()=>{
+  fc.assert(fc.property(fc.nat(40),fc.nat(20),fc.nat(3),(unexamined,budget,failed)=>{
+    const remaining=unexamined+budget+failed;
+    const unresolved=failed%2;
+    const stage=summarizeDeepStage('concepts',[
+      {phase:'patterns',status:'skipped',details:{reason:'insufficient_evidence'}},
+      {phase:'synthesize_concepts',status:remaining?'warn':'ok',details:{knowledge_created:1,round_fresh_processed:1,unresolved_links:Array(unresolved).fill({slug:'x'}),
+        concepts_remaining:remaining,round_remaining:remaining,concepts_unexamined:unexamined,concepts_budget_deferred:budget,
+        failures:Array.from({length:failed},()=>({concept:'x',error:'invalid'}))}},
+    ]);
+    expect(stage.status).toBe(remaining?'partial':'completed');
+    expect(stage.detail).toContain('未生成模式');
+    if(unresolved)expect(stage.detail).toContain('1 个概念页有未解析链接');
+    if(unexamined)expect(stage.detail).toContain('尚未检查 '+unexamined+' 个');
+    if(budget)expect(stage.detail).toContain('预算暂缓 '+budget+' 个');
+    if(failed)expect(stage.detail).toContain('综合失败或待核对 '+failed+' 个');
+  }),{seed:1659,numRuns:45});
+});
+
+test('完成检查分别列入链缺口、双向无连接与排除范围，旧记录不推断无连接数量',()=>{
+  fc.assert(fc.property(fc.nat(120),fc.nat(90),fc.nat(20),(isolated,out,excluded)=>{
+    const details={total_orphans:isolated+out,isolated_pages:isolated,outgoing_only:out,excluded_isolated:excluded,total_pages:500,total_linkable:400};
+    const stage=summarizeDeepStage('review',[{phase:'orphans',status:'ok',details}]);
+    expect(stage.result).toContain('无入链 '+(isolated+out));
+    expect(stage.result).toContain('无连接 '+isolated);
+    expect(stage.detail).toContain('只有出链 '+out);
+    expect(stage.detail).toContain('另有 '+excluded);
+  }),{seed:1660,numRuns:36});
+  expect(summarizeDeepStage('review',[{phase:'orphans',status:'ok',details:{total_orphans:359}}]).result).toBe('无入链 359 页');
+});
+
+test('目录同步按持久化回执区分新增、更新与跳过，重放不会重复累计', () => {
+  fc.assert(fc.property(fc.nat(500),fc.nat(500),fc.nat(500),(added,modified,skipped)=>{
+    const imported=added+modified, total=imported+skipped;
+    if(!total)return;
+    const summary=summarizeDeepStage('sync',[{phase:'sync',status:'ok',details:{added:imported,modified:0}}]);
+    const scan={scanned:total,unchanged:0,complete:true};
+    const counts={total,completed:total,remaining:0,failed:0,added,modified,skipped};
+    const stage=applyDeepSyncFileCounts(summary,scan,counts);
+    expect(stage).toMatchObject({added,modified,imported,result:`同步 ${imported}，新增 ${added}，更新 ${modified}，跳过 ${skipped}`});
+    expect(applyDeepSyncFileCounts(stage,scan,counts)).toEqual(stage);
+  }),{seed:28811,examples:[[0,164,1]]});
 });

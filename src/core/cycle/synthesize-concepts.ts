@@ -292,7 +292,16 @@ export async function runPhaseSynthesizeConcepts(
               SELECT 1 FROM pages origin WHERE origin.source_id=pages.source_id AND origin.slug=pages.frontmatter->>'source_slug'
                 AND origin.deleted_at IS NULL AND COALESCE(origin.frontmatter->>'visibility','world')<>'private'
                 AND COALESCE(origin.frontmatter->>'private','false')<>'true'
-                AND (pages.frontmatter->>'source_hash' IS NULL OR substring(origin.content_hash from 1 for 16)=pages.frontmatter->>'source_hash')
+                AND (pages.frontmatter->>'source_hash' IS NULL OR substring(origin.content_hash from 1 for 16)=pages.frontmatter->>'source_hash'
+                  OR (pages.frontmatter->>'source_hash' ~ '^[a-f0-9]{16}:w(0|[1-9][0-9]*)$'
+                    AND left(pages.frontmatter->>'source_hash',16)=left(origin.content_hash,16)
+                    AND pages.frontmatter->>'source_quote_verified'='true'
+                    AND length(trim(pages.frontmatter->>'source_quote'))>0
+                    AND strpos(origin.compiled_truth,pages.frontmatter->>'source_quote')>0
+                    AND EXISTS (SELECT 1 FROM links evidence WHERE evidence.from_page_id=pages.id
+                      AND evidence.to_page_id=origin.id AND evidence.origin_page_id=pages.id
+                      AND evidence.link_type='derives_from' AND evidence.link_source='frontmatter'
+                      AND evidence.origin_field='source_slug')))
             ) OR EXISTS (
               SELECT 1 FROM links l JOIN pages origin ON origin.id=l.to_page_id
               WHERE l.from_page_id=pages.id AND l.link_type='derives_from' AND l.link_source='concept-provenance'
@@ -323,21 +332,34 @@ export async function runPhaseSynthesizeConcepts(
     }
   }
   let existingConceptTitles: string[] = [];
+  const localSlugs = new Map<string, Set<string>>();
   if (opts._atoms === undefined) {
     try {
-      const titles = await engine.executeRaw<{ title: string | null }>(
-        `SELECT title FROM pages WHERE type = 'concept' AND deleted_at IS NULL AND ($1::text IS NULL OR source_id = $1 OR source_id = 'default')`,
+      const titles = await engine.executeRaw<{ title: string | null; slug: string; source_id: string }>(
+        `SELECT title, slug, source_id FROM pages WHERE type = 'concept' AND deleted_at IS NULL AND ($1::text IS NULL OR source_id = $1 OR source_id = 'default')`,
         [opts.sourceId ?? null],
       );
+      for (const row of titles) {
+        if (row.source_id !== (opts.sourceId ?? 'default') || !row.slug.startsWith('concepts/')) continue;
+        const key = conceptLabelKey(row.slug.slice('concepts/'.length));
+        if (!key || key !== conceptLabelKey(row.title ?? '')) continue;
+        const matches = localSlugs.get(key) ?? new Set<string>();
+        matches.add(row.slug);
+        localSlugs.set(key, matches);
+      }
       existingConceptTitles = titles.map(row => row.title ?? '').filter(title => title.trim().length > 0);
     } catch { /* keep the labels already on the atoms */ }
   }
   const canonicalConcepts = collapseConceptLabels(atoms.flatMap(atom => atom.concept_refs), existingConceptTitles);
-  for (const atom of atoms) atom.concept_refs = atom.concept_refs.map(label => canonicalConcepts.get(label) ?? label);
-  for (const concept of [...touchedConcepts]) {
-    const canonical = canonicalConcepts.get(concept);
-    if (canonical) touchedConcepts.add(canonical);
-  }
+  const resolveLabel = (label: string) => {
+    const canonical = canonicalConcepts.get(label) ?? label;
+    const matches = localSlugs.get(conceptLabelKey(canonical));
+    if (matches?.has('concepts/'+label)) return label;
+    if (matches?.size === 1) return [...matches][0]!.slice('concepts/'.length);
+    return canonical;
+  };
+  for (const atom of atoms) atom.concept_refs = [...new Set(atom.concept_refs.map(resolveLabel))];
+  for (const concept of [...touchedConcepts]) touchedConcepts.add(resolveLabel(concept));
 
   if (atoms.length === 0) {
     const conceptsPending = !opts.dryRun && opts._atoms === undefined
@@ -434,7 +456,7 @@ export async function runPhaseSynthesizeConcepts(
   const tierCounts = { T1: 0, T2: 0, T3: 0, T4: 0 };
   let cachedConcepts=0;
   let llmConcepts=0,deterministicConcepts=0,deferredConcepts=0;
-  let freshProcessed = 0, attempted = 0, examined = 0;
+  let freshProcessed = 0, examined = 0;
   let roundTimeReached = false;
   const isFresh = (group: AtomGroup) => group.atomRefs.some(ref => freshAtoms.has(`${ref.source_id}:${ref.slug}`));
   const orderedGroups = opts.roundWork ? (await import('../pmbrain-adapters/deep-round-work.ts')).orderRoundWork(atomGroups, isFresh, atomGroups.length) : atomGroups;
@@ -462,8 +484,9 @@ export async function runPhaseSynthesizeConcepts(
 
   for (const group of orderedGroups) {
     throwIfAborted(opts.signal, '[dream] synthesize_concepts');
-    if (opts.roundWork && (attempted >= 10 || Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity))) {
-      roundTimeReached = Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity);
+    await maybeYield();
+    if (opts.roundWork && Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity)) {
+      roundTimeReached = true;
       break;
     }
     examined++;
@@ -488,7 +511,6 @@ export async function runPhaseSynthesizeConcepts(
       if(!opts.dryRun&&await holdFailedConceptRewrite(engine,outputSourceId,outputSlug,baseline,'concept_retry_held')){conceptsPending++;conceptsRewriteHeld++;}
       continue;
     }
-    attempted++;
     tierCounts[group.tier]++;
     let narrative: string;
     let complete=true;
@@ -698,16 +720,8 @@ export async function runPhaseSynthesizeConcepts(
       console.error(`[synthesize_concepts] receipt write failed: ${(err as Error).message}`);
     }
   }
-  if (!opts.dryRun) {
-    await upsertExtractRollup(engine, {
-      kind: 'concepts',
-      source_id: opts.sourceId ?? 'default',
-      cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0,
-    });
-  }
-
+  const unexamined = orderedGroups.length - examined;
+  const remaining = unexamined + deferredConcepts + failures.length;
   let unresolvedLinks: Array<{ slug: string; targets: string[] }> = [];
   let unlinkedPages: string[] = [];
   if (!opts.dryRun && conceptSlugs.length) {
@@ -717,8 +731,17 @@ export async function runPhaseSynthesizeConcepts(
       unlinkedPages = audit.unlinked;
     } catch { /* a link check must not discard concept pages already written */ }
   }
-  const unexamined = orderedGroups.length - examined;
-  const conceptStatus = failures.length > 0 || deferredConcepts > 0 || unexamined > 0 || unresolvedLinks.length > 0 ? 'warn' : 'ok';
+  const conceptStatus = remaining > 0 || unresolvedLinks.length > 0 ? 'warn' : 'ok';
+  if (!opts.dryRun) {
+    await upsertExtractRollup(engine, {
+      kind: 'concepts',
+      source_id: opts.sourceId ?? 'default',
+      cost_delta: estimatedSpendUsd,
+      round_completed_delta: conceptStatus === 'ok' ? 1 : 0,
+      halt_delta: conceptStatus === 'warn' ? 1 : 0,
+    });
+  }
+
   return {
     phase: 'synthesize_concepts',
     status: conceptStatus,
@@ -735,11 +758,13 @@ export async function runPhaseSynthesizeConcepts(
       concepts_pending_verification: conceptsPending,
       concepts_rewrite_held: conceptsRewriteHeld,
       concepts_conflict: failures.filter(row => /conflict|preservation_hold/.test(row.error)).length,
-      ...(opts.roundWork && { round_fresh_processed: freshProcessed, round_older_processed: conceptsWritten - freshProcessed, round_remaining: unexamined + deferredConcepts + failures.length, round_time_reached: roundTimeReached }),
+      ...(opts.roundWork && { round_fresh_processed: freshProcessed, round_older_processed: conceptsWritten - freshProcessed, round_remaining: remaining, round_time_reached: roundTimeReached }),
       concepts_cached:cachedConcepts,
       concepts_llm:llmConcepts,
       concepts_deterministic:deterministicConcepts,
-      concepts_remaining:deferredConcepts+failures.filter(row=>!row.error.includes('budget')).length,
+      concepts_remaining: remaining,
+      concepts_unexamined: unexamined,
+      concepts_budget_deferred: deferredConcepts,
       concept_slugs: conceptSlugs,
       unresolved_links: unresolvedLinks,
       new_orphans: unlinkedPages,

@@ -1,8 +1,10 @@
+import { taskKeywordSearch, taskKeywordBatch } from '../../core/search/pglite-keyword.ts';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { BrainEngine, ReservedConnection } from '../../core/engine.ts';
 import type { EngineConfig } from '../../core/types.ts';
 import { DatabaseAlreadyOwnedError, PgliteOpenError, PgliteProbeError, PgliteLockMetadataError, PglitePermissionError } from '../../core/pglite-errors.ts';
+import { databaseDeadline } from './active-deadline.ts';
 import { databasePriority } from './priority.ts';
 import { databaseRequestContext } from './request-context.ts';
 import { withDeadline } from '../deadline.ts';
@@ -42,6 +44,17 @@ export class WorkerPgliteEngine {
         return typeof value === 'function' ? value.bind(target) : value;
       }
       if (['then', '_db', '_sql'].includes(String(property))) return undefined;
+      if (property === 'searchKeywordBatch' && scope === undefined) return (queries:string[],opts?:Parameters<BrainEngine['searchKeyword']>[1])=>{
+        const ownerGeneration=target.generation;
+        return taskKeywordBatch(<T>(sql:string,params:unknown[])=>
+          target.rpc('executeRaw',[sql,params],undefined,ownerGeneration) as Promise<T[]>,queries,opts);
+      };
+      if (property === 'searchKeyword' && scope === undefined) return (query: string, opts?: Parameters<BrainEngine['searchKeyword']>[1]) => {
+        if (!databaseRequestContext()) return target.rpc('searchKeyword', [query, opts]);
+        const ownerGeneration = target.generation;
+        return taskKeywordSearch(<T>(sql: string, params: unknown[]) =>
+          target.rpc('executeRaw', [sql, params], undefined, ownerGeneration) as Promise<T[]>, query, opts);
+      };
       if (property === 'db') return {
         query: (sql: string, params?: unknown[]) => target.rpc('@db.query', [sql, params], scope, generation),
         transaction: async (fn: (db: unknown) => Promise<unknown>) => target.scoped('transaction', async child => fn((child as any).db), scope, generation),
@@ -68,8 +81,8 @@ export class WorkerPgliteEngine {
     const promise = new Promise((resolve, reject) => {
       const owner = this.owner!;
       const cancel = () => { try { owner.send({ type: 'cancel', id }); } catch {} };
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const dispose = () => { clearTimeout(timer); context?.signal.removeEventListener('abort', cancel); };
+      let timer: (() => void) | undefined;
+      const dispose = () => { timer?.(); context?.signal.removeEventListener('abort', cancel); };
       const preview = method === 'executeRaw' || method === '@db.query' ? sqlPreview(String(args[0] ?? '')) : undefined;
       const observation: RequestObservation = { id, taskId: context?.taskId, method, scope, generation: this.generation, enqueuedAt: Date.now(),
         onComplete:context?.onComplete,write:databaseRequestIsWrite(method,preview),
@@ -78,12 +91,11 @@ export class WorkerPgliteEngine {
         sqlFingerprint: preview ? createHash('sha256').update(String(args[0])).digest('hex') : undefined };
       const start = () => {
         if (!context || rollback || timer !== undefined) return;
-        timer = setTimeout(() => {
+        timer = databaseDeadline(context.timeoutMs ?? 60000, () => {
           cancel();
           console.error('[database request timeout]', JSON.stringify(this.inspectOccupancy()));
           context.onTimeout(new Error(`数据库请求超时：${method}，${context.timeoutMs ?? 60000} 毫秒内未完成`));
-        }, context.timeoutMs ?? 60000);
-        timer.unref();
+        });
       };
       this.pending.set(id, { resolve, reject, dispose, observation, start });
       try {

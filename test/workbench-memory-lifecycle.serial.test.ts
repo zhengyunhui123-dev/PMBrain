@@ -8,6 +8,7 @@ import { PostgresEngine } from '../src/core/postgres-engine';
 import type { BrainEngine } from '../src/core/engine';
 import { configureGateway, resetGateway, DEFAULT_EMBEDDING_DIMENSIONS, getEmbeddingDimensions, __setEmbedTransportForTests } from '../src/core/ai/gateway';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard';
+import { refreshWorkbenchMemoryArchives } from '../src/product/workbench/memory-lifecycle';
 import { WorkbenchStore } from '../src/product/workbench/store';
 import { WorkbenchMemoryCoordinator, runWorkbenchMemoryTask, recallWorkbenchMemory } from '../src/product/workbench/memory';
 import { nativeMemoryHandlers } from '../src/product/workbench/memory-tools';
@@ -208,3 +209,24 @@ test('临时原生事实不提升永久 Take，稳定派生 Take 在遗忘后失
   expect((await engine.listTakes({ sourceId: 'lifecycle', page_slug: entity })).map(row => row.claim)).toEqual(['人工确认的项目判断']);
   expect((await engine.listTakes({ sourceId: 'lifecycle', page_slug: entity, active: false })).some(row => row.claim === '稳定原生规范2')).toBe(true);
 }, 60000);
+
+test('重复检查不为每份有效记忆开写事务，失效后只处理有变化的一份', async () => {
+  const items = [];
+  for (const name of ['赤松','雪松','水杉']) items.push(await capture(name+'的项目编号为甲组', [{fact:name+'的项目编号为甲组'}]));
+  const list = items.map(item=>store.get(item.conversation.id));
+  const transaction=engine.transaction;
+  let writes=0;
+  try {
+    engine.transaction = function<T>(this: BrainEngine, fn: (tx: BrainEngine) => Promise<T>) {
+      if (this === engine) writes++;
+      return transaction.call(this, fn) as Promise<T>;
+    };
+    await refreshWorkbenchMemoryArchives(engine,store,list,'lifecycle');
+    expect(writes).toBe(0);
+    await engine.executeRaw("UPDATE facts SET expired_at=now() WHERE id=$1 AND source_id='lifecycle'",[items[1].ids[0]]);
+    await refreshWorkbenchMemoryArchives(engine,store,list,'lifecycle');
+    expect(writes).toBe(1);
+    expect((await engine.getPage(items[1].slug,{sourceId:'lifecycle',includeDeleted:true}))?.deleted_at).toBeTruthy();
+    expect(await engine.getPage(items[0].slug,{sourceId:'lifecycle'})).toBeTruthy();
+  } finally { engine.transaction=transaction; }
+},60000);

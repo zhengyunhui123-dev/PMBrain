@@ -1,3 +1,5 @@
+import { verifyTokenizers } from './verify-tokenizers.ts';
+import { verifyRuntimeChunks } from './runtime-chunks.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -68,6 +70,7 @@ if (!bundledSchemaPacks.includes('gbrain-base-v2.yaml')) {
   throw new Error(`Source schema pack directory is missing gbrain-base-v2.yaml: ${schemaPackSource}`);
 }
 
+verifyRuntimeChunks(shape.runtimeRoot);
 const bunPath = join(shape.runtimeRoot, runtimeContract.runtimeExecutableName);
 const nativeCanvasRoot = join(shape.runtimeRoot, 'node_modules', '@napi-rs', runtimeContract.nativeCanvasPackage);
 const nativeCanvasBinary = join(nativeCanvasRoot, runtimeContract.nativeCanvasBinary);
@@ -214,6 +217,8 @@ if (bunRevisionResult.error || bunRevisionResult.status !== 0 || bunRevision !==
   throw new Error(`Packaged Bun revision mismatch: expected ${runtimeContract.bunRevision}, got ${bunRevision || bunRevisionResult.error?.message || `exit ${bunRevisionResult.status}`}`);
 }
 
+verifyTokenizers(bunPath, shape.runtimeRoot);
+
 const sidecarVersionResult = spawnSync(bunPath, [sidecarPath, '--version'], {
   cwd: shape.runtimeRoot,
   encoding: 'utf8',
@@ -270,5 +275,5 @@ if (leaked.length > 0) {
 
 console.log(
   `Desktop ${platform}-${arch} package verified: ${requiredFiles.length} required files, updater metadata, `
-  + `Bun ${runtimeContract.bunRevision}, sidecar ${rootVersion}, Canvas/PGLite smoke, native architecture, and path-leak checks passed.`,
+  + `Bun ${runtimeContract.bunRevision}, sidecar ${rootVersion}, six tokenizers, Canvas/PGLite smoke, native architecture, and path-leak checks passed.`,
 );

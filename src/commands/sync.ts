@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, createReadStream } from 'fs';
+import { lstatSync, existsSync, readFileSync, writeFileSync, statSync, mkdirSync, mkdtempSync, rmSync, createReadStream } from 'fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'child_process';
 import { join, relative } from 'path';
@@ -6,7 +6,7 @@ import { tmpdir } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { DELETE_BATCH_SIZE } from '../core/engine-constants.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
-import type { SyncFileRuntime } from '../core/sync-file-runtime.ts';
+import { maintenanceFileVersion, type SyncFileRuntime } from '../core/sync-file-runtime.ts';
 import { syncFileManifestKey } from '../core/sync-file-identity.ts';
 import { collectSyncableFiles } from './import.ts';
 import { createInterface } from 'readline';
@@ -23,6 +23,7 @@ import {
 import {
   DEFAULT_SOURCE_ID,
   applySyncFailureGate,
+  isDocumentCapacityLimit,
   loadSyncFailures,
   isSkippablePath,
   resolveAutoSkipThreshold,
@@ -88,6 +89,8 @@ export interface SyncResult {
   /** Pages re-embedded during this sync's auto-embed step. 0 if --no-embed or skipped. */
   embedded: number;
   pagesAffected: string[];
+  skippedFiles?: number;
+  syncFailureExamples?: string[];
   failedFiles?: number; // count of parse failures (Bug 9)
   /** Uncommitted working-tree changes intentionally excluded by default. */
   uncommitted?: { added: number; modified: number; deleted: number };
@@ -392,7 +395,7 @@ function git(repoPath: string, args: string[], configs: string[] = []): string {
   }).trimEnd();
 }
 
-async function findStaleOcrPaths(
+export async function findStaleOcrPaths(
   engine: BrainEngine,
   repoPath: string,
   sourceId: string | undefined,
@@ -406,16 +409,29 @@ async function findStaleOcrPaths(
     ...workingTreeManifest.renamed.flatMap(item => [item.from, item.to]),
   ].map(path => path.replace(/\\/g, '/')));
   const tracked = new Set(git(repoPath, ['ls-files', '-z']).split('\0').filter(Boolean));
-  const pages = await engine.listPages({ limit: 100_000, ...(sourceId ? { sourceId } : {}) });
+  const paths = new Map<string,string|null>();
+  for (const path of tracked) {
+    if (!isImageFilePath(path)) continue;
+    const key = path.toLowerCase();
+    paths.set(key, paths.has(key) ? null : path);
+  }
+  const pages = await engine.executeRaw<{slug:string;type:string;source_path:string|null;receipt:OcrReceipt|null;content_hash:string}>(`
+    SELECT p.slug,p.type,p.source_path,p.frontmatter->'ocr_receipt' AS receipt,p.content_hash
+    FROM pages p JOIN sources s ON s.id=p.source_id
+    WHERE p.source_id=$1 AND NOT s.archived AND p.deleted_at IS NULL
+      AND (p.type='image' OR p.source_path IS NOT NULL)
+      AND COALESCE(p.frontmatter->>'private','false')<>'true'
+      AND COALESCE(p.frontmatter->>'visibility','world')<>'private'`,[sourceId ?? 'default']);
   const stale: string[] = [];
   for (const page of pages) {
-    const sourcePath = page.source_path?.replace(/\\/g, '/');
+    const sourcePath = page.source_path?.replace(/\\/g, '/') || (page.type==='image' ? paths.get(page.slug) : null);
     if (!sourcePath || dirty.has(sourcePath) || !tracked.has(sourcePath)) continue;
     if (!isOfficeFilePath(sourcePath) && !isImageFilePath(sourcePath)) continue;
     const absolute = join(repoPath, sourcePath);
-    if (!existsSync(absolute) || !statSync(absolute).isFile()) continue;
-    const receipt = page.frontmatter?.ocr_receipt as OcrReceipt | undefined;
-    if (shouldRefreshOcrReceipt(receipt, hashOcrSource(readFileSync(absolute)), model)) stale.push(sourcePath);
+    if (!existsSync(absolute) || !lstatSync(absolute).isFile()) continue;
+    const hash = hashOcrSource(readFileSync(absolute));
+    if (!page.source_path && page.content_hash!==hash) continue;
+    if (shouldRefreshOcrReceipt(page.receipt, hash, model)) stale.push(sourcePath);
   }
   return stale;
 }
@@ -742,6 +758,28 @@ See also:
   console.log(`job_id=${job.id}`);
 }
 
+async function recoverExitedSyncOwner(engine: BrainEngine, key: string) {
+  if (engine.kind !== 'pglite' || !key.startsWith('gbrain-sync:')) return false;
+  const { inspectLock } = await import('../core/db-lock.ts');
+  const { hostname } = await import('node:os');
+  const lock = await inspectLock(engine, key);
+  if (!lock || lock.ttl_expired) return true;
+  if (lock.holder_host !== hostname() || lock.age_ms < 60_000 || !Number.isSafeInteger(lock.holder_pid)
+    || lock.holder_pid <= 0 || lock.holder_pid === process.pid) return false;
+  try {
+    process.kill(lock.holder_pid, 0);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return false;
+  }
+  const removed = await engine.executeRaw(`DELETE FROM gbrain_cycle_locks
+    WHERE id=$1 AND holder_pid=$2 AND holder_host=$3
+      AND date_trunc('milliseconds',acquired_at)=$4::timestamptz
+      AND date_trunc('milliseconds',last_refreshed_at) IS NOT DISTINCT FROM $5::timestamptz
+    RETURNING id`, [key,lock.holder_pid,lock.holder_host,lock.acquired_at.toISOString(),lock.last_refreshed_at?.toISOString()??null]);
+  return removed.length === 1;
+}
+
 export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
   // v0.22.13 CODEX-2: cross-process writer lock prevents two concurrent
   // syncs from racing on the same last_commit anchor (last writer wins,
@@ -772,13 +810,21 @@ export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<
   const usePerSourcePath = opts.lockId !== undefined || opts.sourceId !== undefined;
 
   if (usePerSourcePath) {
-    try {
-      return await withRefreshingLock(engine, lockKey, () => performSyncInner(engine, opts));
-    } catch (err) {
-      if (err instanceof LockUnavailableError) {
+    let entered = false;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await withRefreshingLock(engine, lockKey, () => {
+          entered = true;
+          return performSyncInner(engine, opts);
+        });
+      } catch (err) {
+        if (entered || !(err instanceof LockUnavailableError) || err.lockId !== lockKey) throw err;
+        if (opts.fileRuntime?.deferWhenBusy) {
+          if (attempt === 0 && await recoverExitedSyncOwner(engine, lockKey)) continue;
+          throw err;
+        }
         throw new Error(await formatLockBusyMessage(engine, lockKey));
       }
-      throw err;
     }
   }
 
@@ -1471,6 +1517,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
   const diffOutput = git(repoPath, ['diff', '--name-status', '-M', `${lastCommit}..${headCommit}`]);
   const manifest = buildSyncManifest(diffOutput);
   manifest.added = unique([...manifest.added, ...missingTrackedOfficeFiles]);
+  const ocrRefresh = new Set(staleOcrPaths);
   manifest.modified = unique([...manifest.modified, ...staleOcrPaths]);
   if (workingTreeEnabled) {
     manifest.added = unique([...manifest.added, ...workingTreeManifest.added]);
@@ -1968,7 +2015,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
         // duplicate rows that crashed bare-slug subqueries with Postgres 21000.
         const forceRechunk = movedFromExcluded.has(path);
         const runImport = () => opts.fileRuntime
-          ? opts.fileRuntime.importFile(filePath, path, { noEmbed, forceRechunk, sourceId: opts.sourceId, includeOffice: opts.includeOffice, includeImages: opts.includeImages, documentOcr: opts.documentOcr, activePack: syncActivePack })
+          ? opts.fileRuntime.importFile(filePath, path, { noEmbed, forceRechunk, refreshOcrReceipt:ocrRefresh.has(path), sourceId: opts.sourceId, includeOffice: opts.includeOffice, includeImages: opts.includeImages, documentOcr: opts.documentOcr, activePack: syncActivePack })
           : opts.includeOffice && isOfficeFilePath(path)
           ? importOfficeFile(eng, filePath, path, { noEmbed, forceRechunk, sourceId: opts.sourceId, documentOcr: opts.documentOcr, activePack: syncActivePack })
           : opts.includeImages && isImageFilePath(path)
@@ -1985,7 +2032,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
           }
         };
         const result = await importWithIndexRepair();
-        if ('deferred' in result && result.deferred) { progressAt.last = Date.now(); return; }
+        if (('deferred' in result && result.deferred) || ('nextRound' in result && result.nextRound)) { progressAt.last = Date.now(); return; }
         if (result.status === 'imported') {
           chunksCreated += result.chunks;
           pagesAffected.push(result.slug);
@@ -2002,8 +2049,8 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
             path,
             error: result.error ?? 'large document embedding partially completed; retry will resume',
           });
-        } else if ((opts.excludePathPattern && result.status === 'error') || (result.status === 'skipped' && result.error)) {
-          failedFiles.push({ path, error: String(result.error) });
+        } else if (result.status === 'error' || (result.status === 'skipped' && result.error && result.error !== 'unchanged')) {
+          failedFiles.push({ path, error: result.error || '文件导入失败，未收到成功回执' });
         } else {
           await checkpointImportedPath(path);
         }
@@ -2150,7 +2197,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
   }
 
   const failedPathSet = new Set(failedFiles.map((failure) => failure.path));
-  const succeededPaths = allAddsAndMods.filter((path) => !failedPathSet.has(path));
+  const succeededPaths = allAddsAndMods.filter((path) => completedImportPaths.has(path) && !failedPathSet.has(path));
   const gate = await applySyncFailureGate({
     sourceId: opts.sourceId ?? DEFAULT_SOURCE_ID,
     failedFiles,
@@ -2291,6 +2338,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
 
   return {
     status: 'synced',
+    ...(gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length} : {}),
     fromCommit: lastCommit,
     toCommit: headCommit,
     added: filtered.added.length,
@@ -2571,6 +2619,21 @@ async function performFullSync(
       workingTree: workingTreeEnabled,
     }),
   };
+  const sourceId = opts.sourceId ?? DEFAULT_SOURCE_ID;
+  const isolateDocumentLimits = !gitBacked && opts.fileRuntime?.isolateDocumentLimits === true && resolveAutoSkipThreshold() > 0;
+  const versions = new Map<string,string>();
+  const limits = new Map(isolateDocumentLimits ? loadSyncFailures()
+    .filter(row => row.source_id === sourceId && isDocumentCapacityLimit(row.error))
+    .map(row => [row.path,row] as const) : []);
+  const beforeFile = async (path:string) => {
+    if (!/\.(docx|pptx|csv)$/i.test(path)) return;
+    const key = relative(importPath,path);
+    const version = maintenanceFileVersion(path,Infinity);
+    if (!version) return;
+    versions.set(key,version);
+    const prior = limits.get(key);
+    if (prior && prior.fileVersion === version) return prior.error;
+  };
   try {
     result = await runImport(engine, importArgs, {
       commit: headCommit,
@@ -2579,7 +2642,7 @@ async function performFullSync(
       checkpointKey: fullCheckpointKey,
       fileRuntime: opts.fileRuntime,
       preparedFiles: opts.fileRuntime?.importFiles?.(importPath) ?? (opts.localPathOnly ? authoritativeFiles : undefined),
-      runtime: opts.fileRuntime ? { signal: opts.fileRuntime.signal, onFile: async () => {} } : undefined,
+      runtime: opts.fileRuntime ? { signal: opts.fileRuntime.signal, beforeFile: isolateDocumentLimits ? beforeFile : undefined, onFile: async () => {} } : undefined,
       managedBookmark: true,
       exclude: opts.exclude,
       excludePathPattern: opts.excludePathPattern,
@@ -2593,14 +2656,20 @@ async function performFullSync(
     `imported=${result.imported} skipped=${result.skipped} errors=${result.errors}`,
   );
 
-  const sourceId = opts.sourceId ?? DEFAULT_SOURCE_ID;
   const failedPaths = new Set(result.failures.map((failure) => failure.path));
+  const syncFailureExamples = result.failures.slice(0, 6).map(({path,error}) => {
+    const code = classifyErrorCode(error);
+    const reason = code === 'NULL_BYTES' ? '文件含空字节，请恢复原文后重新同步' : code === 'UNKNOWN' ? '导入失败，请查看文件任务记录' : code;
+    return sourceId + '/' + path.replaceAll('\\','/') + '，' + reason;
+  });
   const succeededPaths = loadSyncFailures()
-    .filter((row) => row.source_id === sourceId && isSkippablePath(row.path) && !failedPaths.has(row.path))
+    .filter((row) => row.source_id === sourceId && isSkippablePath(row.path) && result.completedPaths?.has(row.path) && !failedPaths.has(row.path))
     .map((row) => row.path);
   const gate = await applySyncFailureGate({
     sourceId,
-    failedFiles: result.failures,
+    isolateDocumentLimits,
+    failedFiles: result.failures.map(failure => isDocumentCapacityLimit(failure.error)
+      ? {...failure,fileVersion:versions.get(failure.path)} : failure),
     succeededPaths,
     commit: headCommit,
     skipFailed: opts.skipFailed === true,
@@ -2629,7 +2698,7 @@ async function performFullSync(
       status: 'blocked_by_failures', fromCommit: null, toCommit: headCommit,
       added: result.imported, modified: 0, deleted: 0, renamed: 0,
       chunksCreated: result.chunksCreated, embedded: 0,
-      pagesAffected: [...new Set([...movedSlugs, ...(result.importedSlugs ?? [])])], failedFiles: result.failures.length,
+      pagesAffected: [...new Set([...movedSlugs, ...(result.importedSlugs ?? [])])], failedFiles: result.failures.length, syncFailureExamples,
       ...(uncommittedDrift ? { uncommitted: uncommittedDrift } : {}),
     };
   }
@@ -2746,6 +2815,7 @@ async function performFullSync(
 
   return {
     status: 'first_sync',
+    ...(gate.autoSkipped.length ? {skippedFiles:gate.autoSkipped.length, syncFailureExamples} : {}),
     fromCommit: null,
     toCommit: headCommit,
     added: result.imported,
