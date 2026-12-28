@@ -43,6 +43,24 @@ export interface TaskResourceOptions {
   snapshotQuotaBytes?:number;
 }
 
+export class MemoryRecovery {
+  held=false;
+  private healthySince:number|null=null;
+
+  sample(critical:boolean,normal:boolean,now:number){
+    if(critical)this.held=true;
+    if(!this.held||critical||!normal)this.healthySince=null;
+    else{
+      this.healthySince??=now;
+      if(now-this.healthySince>=15000){
+        this.held=false;
+        this.healthySince=null;
+      }
+    }
+    return this.held;
+  }
+}
+
 export class TaskResourceGuard {
   private snapshotBytes=0;
   private measuringSnapshots:Promise<void>|null=null;

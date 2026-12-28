@@ -401,12 +401,14 @@ export interface CycleOpts {
   captureEntitySlugs?: string[];
   prepareEntityCapture?: () => Promise<string[]>;
   captureEntityBudget?: import('./cycle/capture-entities.ts').CaptureEntitiesOpts['budget'];
+  prepareEntityBudget?: () => Promise<import('./cycle/capture-entities.ts').CaptureEntitiesOpts['budget']>;
   captureEntityWindow?: import('./cycle/capture-entities.ts').CaptureEntitiesOpts['window'];
   syncFileRuntime?: SyncFileRuntime;
   syncCutoffAt?: number;
   afterSync?: (sourceId: string, root: string, result: import('../commands/sync.ts').SyncResult) => Promise<unknown>;
   completedPhases?: PhaseResult[];
   phaseWindow?: CyclePhase[];
+  privateQueueRecovery?: { checkedAt?: number };
   onMaintenancePages?: (slugs: string[]) => Promise<void>;
   phaseCheckpoint?: (phases: PhaseResult[]) => Promise<void>;
   /** If true, no writes to filesystem or DB. All phases honor this. */
@@ -546,6 +548,7 @@ export interface CycleOpts {
   /** Replaces the entity-capture child handler. Production leaves this unset. */
   captureEntitiesHandler?: MinionHandler;
   captureEntitiesConcurrency?:()=>number;
+  captureMemoryConstrained?:()=>boolean;
   /**
    * Staged deep organize: slugs added or changed in this round, plus pages
    * already implicated by that sync. Empty array means this window has no new
@@ -1710,10 +1713,12 @@ export async function runCycle(
 
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
 
-  if (engine && !dryRun) {
+  const recovery = opts.privateQueueRecovery;
+  if (engine && !dryRun && (recovery?.checkedAt === undefined || performance.now() - recovery.checkedAt >= 30_000)) {
     try {
-      await new (await import('./minions/queue.ts')).MinionQueue(engine)
+      const result = await new (await import('./minions/queue.ts')).MinionQueue(engine)
         .reconcileOrphanedPrivateQueues({ reason: 'cycle startup recovery' });
+      if (recovery && !result.scanned_queues) recovery.checkedAt = performance.now();
     } catch (error) {
       process.stderr.write(
         `[dream] private-queue startup recovery failed: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -2509,11 +2514,13 @@ export async function runCycle(
         let captureReportedDone = 0;
         const { runPhaseCaptureEntities } = await import('./cycle/capture-entities.ts');
         const captureSlugs=opts.roundWork ? undefined : opts.prepareEntityCapture?(await opts.prepareEntityCapture())??[]:opts.captureEntitySlugs;
+        const captureBudget = opts.captureEntityBudget ?? await opts.prepareEntityBudget?.();
+        checkAborted(opts.signal);
         const { result, duration_ms } = await timePhase(() => runPhaseCaptureEntities(engine, {
           sourceId: cycleSourceId,
           quickEntitiesOnly:opts.quickEntitiesOnly,
           slugs:captureSlugs,
-          budget:opts.captureEntityBudget,
+          budget:captureBudget,
           window: opts.captureEntityWindow,
           roundWork: opts.roundWork,
           dryRun,
@@ -2524,6 +2531,7 @@ export async function runCycle(
           privateQueueOwnerJobId: opts.privateQueueOwnerJobId ?? null,
           handler: opts.captureEntitiesHandler,
           getConcurrency:opts.captureEntitiesConcurrency,
+          memoryConstrained:opts.captureMemoryConstrained,
           onProgress: snapshot => {
             if (snapshot.done > captureReportedDone) progress.tick(snapshot.done - captureReportedDone);
             captureReportedDone = snapshot.done;

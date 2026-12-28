@@ -722,28 +722,36 @@ export async function runPhaseExtractAtoms(
       const promptContent = windowPlan.promptContent;
       const contentHash16 = item.contentHash.slice(0, 16);
       const bodyHash=opts.reuseDuplicateSources?createHash('sha256').update(item.content).digest('hex'):'';
+      let committedRevision:string|undefined;
+      const quotes:string[]=[];
+      const shareEvidence=()=>{
+        if(item.kind==='page' && item.identity && committedRevision && !opts._pages)
+          opts.roundWork?.evidence?.remember({sourceId,slug:item.slug,...item.identity,revision:committedRevision},item.content,quotes);
+      };
       const stampPageWindow = async (tx: { executeRaw: BrainEngine['executeRaw'] }) => {
         if (item.kind !== 'page') return;
         if (windowPlan.complete) {
-          const updated = await tx.executeRaw(
+          const updated = await tx.executeRaw<{revision:string}>(
             `UPDATE pages SET frontmatter = (frontmatter-'atoms_fail_hash'-'atoms_fail_signature'-'atoms_fail_count') || jsonb_build_object('atoms_scan_hash', $1::text) ${opts.reuseDuplicateSources?"|| jsonb_build_object('atoms_body_hash',$5::text)":''}
-              WHERE source_id = $2 AND slug = $3 AND deleted_at IS NULL AND content_hash = $4 RETURNING slug`,
+              WHERE source_id = $2 AND slug = $3 AND deleted_at IS NULL AND content_hash = $4 RETURNING slug,knowledge_revision::text AS revision`,
             [contentHash16, sourceId, item.slug, item.contentHash,...(opts.reuseDuplicateSources?[bodyHash]:[])],
           );
           if (!updated.length) throw new Error('atom_revision_conflict: source changed during extraction');
+          committedRevision=updated[0]!.revision;
           return;
         }
-        const updated = await tx.executeRaw(
+        const updated = await tx.executeRaw<{revision:string}>(
           `UPDATE pages SET frontmatter = (frontmatter-'atoms_fail_hash'-'atoms_fail_signature'-'atoms_fail_count') || jsonb_build_object(
               'atoms_read_chars', $1::int,
               'atoms_read_prefix_hash', $2::text,
               'atoms_window_hash', $3::text,
               'atoms_partial_cap', $4::int
             ) ${opts.reuseDuplicateSources?"|| jsonb_build_object('atoms_body_hash',$8::text)":''}
-            WHERE source_id = $5 AND slug = $6 AND deleted_at IS NULL AND content_hash = $7 RETURNING slug`,
+            WHERE source_id = $5 AND slug = $6 AND deleted_at IS NULL AND content_hash = $7 RETURNING slug,knowledge_revision::text AS revision`,
           [windowPlan.readEnd, atomTextHash16(item.content.slice(0, windowPlan.readEnd)), contentHash16, inputCap, sourceId, item.slug, item.contentHash,...(opts.reuseDuplicateSources?[bodyHash]:[])],
         );
         if (!updated.length) throw new Error('atom_revision_conflict: source changed during extraction');
+        committedRevision=updated[0]!.revision;
       };
       let passages: string[] = [];
       const requestAtoms = (correction = '') => chat({
@@ -783,6 +791,7 @@ export async function runPhaseExtractAtoms(
       if (atoms.length === 0) {
         if (!opts.dryRun && item.kind === 'page') {
             await stampPageWindow(engine);
+            shareEvidence();
         }
         if (!opts.dryRun && item.kind === 'transcript') {
           if (windowPlan.truncated) await recordTranscriptPartial(engine, sourceId, item.filePath, item.contentHash, inputCap);
@@ -814,6 +823,7 @@ export async function runPhaseExtractAtoms(
           const loc = atom.verifiedOffset
             ? {start:atom.verifiedOffset[0],end:atom.verifiedOffset[1]}
             : locateQuote(promptContent, atom.source_quote ?? '');
+          if(loc && atom.source_quote && opts.roundWork?.evidence)quotes.push(promptContent.slice(loc.start,loc.end));
           const quoteFields = atom.source_quote
             ? loc
               ? { source_quote: promptContent.slice(loc.start, loc.end), source_quote_offset: [windowPlan.readStart+loc.start, windowPlan.readStart+loc.end], source_quote_verified: true }
@@ -872,6 +882,7 @@ export async function runPhaseExtractAtoms(
         if(item.kind==='page')await stampPageWindow(tx);
         if(item.kind==='transcript'&&windowPlan.truncated)await recordTranscriptPartial(tx,sourceId,item.filePath,item.contentHash,inputCap);
         });
+        shareEvidence();
         totalAtomsExtracted+=written;
         for(const atom of atoms)for(const label of atom.concepts??[])knownLabels.add(label);
       } else {

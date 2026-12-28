@@ -269,7 +269,21 @@ describe('快速维护文件任务与恢复', () => {
     await runtime.retry(run.id);expect((await finish(run.id)).status).toBe('completed');
     for(const slug of ['large-one','large-three']){
       expect((await engine.getChunks(slug,{sourceId:'large-progress'})).length).toBeGreaterThan(100);
-      expect((await importFile(engine,join(dir,slug+'.md'),slug+'.md',{sourceId:'large-progress',noEmbed:true,checkOnly:true})).error).toBeUndefined();
+      const inspect=()=>importFile(engine,join(dir,slug+'.md'),slug+'.md',{sourceId:'large-progress',noEmbed:true,checkOnly:true});
+      expect((await inspect()).error).toBeUndefined();
+      const [page]=await engine.executeRaw<{id:number}>("SELECT id FROM pages WHERE source_id='large-progress' AND slug=$1",[slug]);
+      const chunks=await engine.getChunks(slug,{sourceId:'large-progress'});
+      const {default:fc}=await import('fast-check');
+      const positions=fc.sample(fc.integer({min:0,max:chunks.length-1}),{seed:1668,numRuns:2});
+      for(const i of [0,99,100,...positions,chunks.length-1]){
+        const entry=chunks[i]!;
+        await engine.executeRaw("UPDATE content_chunks SET chunk_text='损坏' WHERE page_id=$1 AND chunk_index=$2",[page.id,entry.chunk_index]);
+        expect((await inspect()).error).toBe('同步检查：需要处理');
+        await engine.executeRaw("UPDATE content_chunks SET chunk_text=$3 WHERE page_id=$1 AND chunk_index=$2",[page.id,entry.chunk_index,entry.chunk_text]);
+      }
+      expect((await inspect()).error).toBeUndefined();
+      await engine.executeRaw('DELETE FROM content_chunks WHERE page_id=$1 AND chunk_index=100',[page.id]);
+      expect((await inspect()).error).toBe('同步检查：需要处理');
     }
   },180000);
   test.skipIf(!database && process.env.PMBRAIN_TASK_TEST_WORKER!=='1')('真实 SQL 阻塞时文件明细快速返回，停止完成，重开不重跑且旧数据保留',async()=>{

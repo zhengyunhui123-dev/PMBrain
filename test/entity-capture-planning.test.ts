@@ -84,3 +84,29 @@ test('恢复身份确认时不能选择不存在的候选、重复编号或虚�
   }
   expect(request.decode({decisions:[{id:0,action:'new',evidence:'李四有独立项目'}]})).toHaveProperty('input');
 });
+
+import fc from 'fast-check';
+import {RoundEvidence} from '../src/core/pmbrain-adapters/round-evidence.ts';
+import {rankCaptureCandidates} from '../src/core/cycle/entity-capture-budget.ts';
+
+test('原文复用必须同库同页同版本，未命中原文的引文不能影响候选',()=>{
+  fc.assert(fc.property(fc.nat(9999),fc.integer({min:17,max:50}),(rev,n)=>{
+    const page={...identity,revision:String(rev)};
+    const evidence=new RoundEvidence();
+    const people=Array.from({length:n},(_,i)=>({sourceId:'vault',type:'person',slug:'people/'+(100+i),title:'成员'+(100+i),aliases:[]}));
+    const target=people[n-1];
+    const quote=target.title+'负责验收';
+    const body=people.map(p=>p.title).join('、')+'。'+quote;
+    evidence.remember(page,body,[quote,quote,'不存在的引文']);
+    expect(evidence.lookup(page)?.quotes).toEqual([quote]);
+    for(const change of [{sourceId:'other'},{pageId:2},{sourceIncarnation:'two'},{slug:'other'},{revision:String(rev+1)},{revision:undefined}]){
+      expect(evidence.lookup({...page,...change})).toBeUndefined();
+    }
+    const rank=(quotes:string[])=>rankCaptureCandidates(body,people,{limit:16,quotes});
+    expect(rank([])).not.toContain(target);
+    expect(rank([quote+'虚构'])).toEqual(rank([]));
+    expect(rank([quote])[0]).toBe(target);
+    evidence.clear();
+    expect(evidence.lookup(page)).toBeUndefined();
+  }),{seed:1666,numRuns:32});
+});

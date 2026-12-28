@@ -6,7 +6,8 @@ import { loadConfig } from '../../core/config.ts';
 import { reloadLiveGateway } from '../../core/ai/reload-live-gateway.ts';
 import { DEFAULT_CLI_OPTIONS, setCliOptions } from '../../core/cli-options.ts';
 import { runStructuredImport, importSyncFile } from '../../commands/import.ts';
-import { runCycle, ALL_PHASES, extractTotals, deriveStatus, syncPhasePages, type CyclePhase, type CycleReport } from '../../core/cycle.ts';
+import { DeepTaskPlan } from './deep-task-plan.ts';
+import { runCycle, ALL_PHASES, extractTotals, deriveStatus, type CyclePhase, type CycleReport } from '../../core/cycle.ts';
 import { resolveDreamPresetPhases, resolveDreamRelationOptions, resolveBrainDir } from '../../commands/dream.ts';
 import { runQuickMaintenance, combineQuickMaintenanceReports, resolveQuickMaintenancePhases } from '../../core/quick-maintenance.ts';
 import { chooseCaptureModel, configuredCnyPrices } from '../../core/cycle/capture-entities.ts';
@@ -105,6 +106,8 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
     if (input.preset==='quick') { round.scan=scan; notifyRound(); }
     if (deepRound) { deepRound.scan=scan; if (deepRound.stage==='sync') deepRound.current={...deepRound.current,result:`已扫描 ${scan.scanned}，未变化 ${scan.unchanged}`}; notifyDeep(); }
   },ownerJobId,input.syncCutoffAt) : undefined;
+  const taskPlan = stagedFull ? new DeepTaskPlan(checkpoint, async () =>
+    await rpc('task.deepSyncChanged', []) as {sourceId:string;slug:string}[]) : undefined;
   const quickPlan = input.preset==='quick' ? syncPlan : undefined;
   let pauseForDocumentOcr = true;
   const legacyQuickSources = input.preset === 'quick' ? [...new Set([...Object.keys(checkpoint.phases), ...Object.keys(checkpoint.reports)])].filter(sourceId => {
@@ -204,11 +207,12 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         const compatible=syncFileCompatibleFingerprints(options,relativePath);
         const base: import('./types').SyncFileInput = { path, relativePath, sourceRoot, originalPath,
           originalSize: snapshot.size, originalMtime: snapshot.mtimeMs, originalCtime: snapshot.ctimeMs, hash: '',
-          quickMaintenance:true, modelFingerprint: taskModelFingerprint(),
+          quickMaintenance:true, modelFingerprint: '',
           modelMayRun: options.documentOcr === true && (isOfficeFilePath(relativePath) || isImageFilePath(relativePath)),
           fingerprint, compatibleFingerprints: compatible, options,
         };
         const remember=async(file: import('./types').SyncFileInput, fileUnchanged: boolean)=>{
+          if (!fileUnchanged) file.modelFingerprint = taskModelFingerprint();
           const known=syncPlan!.stored(sourceRoot,relativePath);
           const prepared=!fileUnchanged&&(known?.repairRequired||(!isOfficeFilePath(relativePath)&&!known?.chunkHash))?{...file,options:{...file.options,forceRechunk:true}}:file;
           await syncPlan!.record(prepared,fileUnchanged);
@@ -254,11 +258,26 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
       send({ type: 'progress', syncScan: { scanned, unchanged,path:relativePath,bytes:snapshot.size,updatedAt:new Date().toISOString(),active:true } });
       return result;
     },
-    finish: async () => { if(syncPlan?.preparing){await syncPlan.flushRefreshes(engine);await syncPlan.finish();throw new SyncFilesDeferred();} if (pendingFiles) throw new SyncFilesDeferred(); },
+    finish: async () => {
+      if (syncPlan?.preparing) {
+        await syncPlan.flushRefreshes(engine);
+        await syncPlan.finish();
+        if (taskPlan && checkpoint.quickSync?.sourceIds?.length === 1 && taskPlan.canSeal(syncPlan.current)) {
+          const { root, paths } = syncPlan.current;
+          const missing = await engine.executeRaw(`SELECT 1 FROM pages p
+            WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.source_path IS NOT NULL
+              AND NOT EXISTS (SELECT FROM unnest($2::text[]) AS scanned(path)
+                WHERE scanned.path=replace(p.source_path,chr(92),'/')) LIMIT 1`,
+            [syncPlan.sourceId, paths.map(path => relative(root, path).replaceAll('\\', '/'))]);
+          if (!missing.length) return;
+        }
+        throw new SyncFilesDeferred();
+      }
+      if (pendingFiles) throw new SyncFilesDeferred();
+    },
   } : undefined;
   const resumeOptions = async (sourceId: string) => {
     let captureEntitySlugs: string[] | undefined;
-    let captureEntityBudget: import('../../core/cycle/capture-entities.ts').CaptureEntitiesOpts['budget'];
     if(capturesImported && ingestEnabled && !input.dryRun && !stagedFull){
       captureEntitySlugs=await rpc('task.captureRequest',[sourceId]) as string[]|undefined;
       if(captureEntitySlugs)checkpoint.captureRequests={...checkpoint.captureRequests,[sourceId]:captureEntitySlugs};
@@ -271,8 +290,8 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         checkpoint.captureRequests={...checkpoint.captureRequests,[sourceId]:captureEntitySlugs};
       }
     }
-    if (captureModel?.ok) {
-      if (input.preset!=='quick'||captureEntitySlugs?.length) {
+    const prepareEntityBudget = async () => {
+      if (captureModel?.ok && (input.preset !== 'quick' || captureEntitySlugs?.length)) {
         const [usage] = await engine.executeRaw<{ input: string; output: string; unconfirmed: string }>(`SELECT COALESCE(sum(tokens_input),0) AS input,COALESCE(sum(tokens_output),0) AS output,
           COALESCE(sum(CASE WHEN data->>'capture_cost_ceiling_cny' IS NOT NULL AND (result->'tokens'->>'missing'='true' OR (result IS NULL AND EXISTS (SELECT 1 FROM subagent_messages m WHERE m.job_id=minion_jobs.id AND m.role='assistant' AND (m.tokens_in IS NULL OR m.tokens_out IS NULL))) OR ((COALESCE(tokens_input,0)=0 AND COALESCE(tokens_output,0)=0) AND result->'tokens'->>'missing' IS DISTINCT FROM 'false'))
             THEN GREATEST(0,(data->>'capture_cost_ceiling_cny')::numeric-(COALESCE(tokens_input,0)*COALESCE((data->'usage_limits'->>'input_price')::numeric,0)+COALESCE(tokens_output,0)*COALESCE((data->'usage_limits'->>'output_price')::numeric,0))/1000000) ELSE 0 END),0) AS unconfirmed
@@ -282,15 +301,14 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
         const inputPrice = cardPrices.input;
         const outputPrice = cardPrices.output;
         const costCap = readEntityCaptureCostCap(await engine.getConfig('dream.entity_capture.cost_cap_cny'));
-        captureEntityBudget = {
+        return {
           costCapCny: costCap === null || inputPrice === null || outputPrice === null ? costCap : Math.max(0, costCap - Number(usage?.unconfirmed??0) - (inputTokens * inputPrice + outputTokens * outputPrice) / 1_000_000),
         };
       }
-    }
-    for (const phase of checkpoint.phases[sourceId] ?? []) send({ type: 'progress', event: { phase: `cycle.${phase.phase}`, event: 'finish' } });
+    };
     return ({
     captureEntitySlugs,
-    captureEntityBudget,
+    prepareEntityBudget,
     syncFileRuntime: fileRuntime,
     completedPhases: checkpoint.phases[sourceId],
     phaseCheckpoint: async (phases: import('../../core/cycle.ts').PhaseResult[]) => {
@@ -325,7 +343,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
     : resolveDreamPresetPhases(input.preset ?? 'full');
   send({ type: 'progress', phases: [...progressPrefix,...phases] });
   const phaseOptions=async(sourceId:string)=>{
-    if(pauseForDocumentOcr&&usesSyncFileQueue(input)&&input.phase!=='sync'&&input.preset!=='quick'){
+    if(pauseForDocumentOcr&&!taskPlan?.ocrChecked.has(sourceId)&&usesSyncFileQueue(input)&&input.phase!=='sync'&&input.preset!=='quick'){
     await engine.executeRaw(`UPDATE minion_jobs SET status='waiting',result=NULL,error_text=NULL,finished_at=NULL,data=jsonb_set(data-'ocrOwnerCancelled','{authorizedAttempt}',to_jsonb(attempts_started+1)),updated_at=now()
       WHERE name='pmbrain-document-ocr' AND data->'task'->'input'->'ocrOnly'->>'maintenanceOwnerId'=$1 AND status='cancelled' AND data->>'ocrOwnerCancelled'='true'`,[String(ownerJobId)]);
     const waiting=await engine.executeRaw(input.preset==='full'
@@ -333,6 +351,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
       : "SELECT 1 FROM pages p JOIN minion_jobs j ON j.id=(p.frontmatter->>'document_ocr_task_id')::int WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.frontmatter->>'document_ocr_deferred'='true' AND (j.status IN ('waiting','active','delayed') OR j.data->'task'->'input'->'ocrOnly'->>'maintenanceOwnerId'=$2) LIMIT 1",[sourceId,String(ownerJobId)]);
     await rpc('task.waitingOcr',[waiting.length>0]);
     if(waiting.length)throw new DocumentOcrDeferred('资料已保存，等待后台识图后继续原整理任务');
+    taskPlan?.ocrChecked.add(sourceId);
     }
     const options=await resumeOptions(sourceId);
     const selected=ALL_PHASES.filter(phase=>phases.includes(phase)||(!!options.captureEntitySlugs?.length&&phase==='capture_entities'));
@@ -349,11 +368,14 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
   const sourceId = input.sourceId ? await resolveSourceId(engine, input.sourceId) : undefined;
   if (sourceId && (await fetchSource(engine, sourceId))?.archived) throw new Error(`Source ${sourceId} is archived`);
   const quickBrainDir = async (id?: string) => (id ? (await fetchSource(engine, id))?.local_path : null) ?? await resolveBrainDir(engine, null, id);
+  let lastCollection = -Infinity;
   const common = {
+    privateQueueRecovery: stagedFull ? {} : undefined,
     syncCutoffAt: syncPlan ? input.syncCutoffAt : undefined,
     afterSync: input.preset === 'quick' && !input.dryRun ? (sourceId: string, root: string, result: import('../../commands/sync.ts').SyncResult) => rpc('task.gitCommit', [sourceId, root, result]) : undefined,
     dryRun: input.dryRun, sourceId,
     captureEntitySlugs:input.slugs,
+    captureMemoryConstrained:()=>session.constrained,
     captureEntitiesConcurrency:()=>session.constrained||engine.kind==='pglite'&&captureModel?.ok&&isLocalConfiguredModel(captureModel.model,loadConfig()?.desktop?.model_services??[])?1:4,
     privateQueueOwnerJobId: ownerJobId,
     signal: session.signal,
@@ -375,7 +397,15 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
     proposeTakesDrain: input.drainProposals,
     proposeTakesWindowMs: (input.windowSeconds ?? 3600) * 1000,
     yieldBetweenPhases:async()=>{await yieldExecution();if(session.constrained)Bun.gc(false);},
-    yieldDuringPhase:async()=>{session.signal.throwIfAborted();await yieldExecution();if(session.constrained)Bun.gc(false);},
+    yieldDuringPhase: async () => {
+      session.signal.throwIfAborted();
+      await yieldExecution();
+      if (session.constrained && performance.now() - lastCollection >= 1000) {
+        await Bun.sleep(50);
+        Bun.gc(false);
+        lastCollection = performance.now();
+      }
+    },
   };
   const queueQuickVectors = async (report: import('../../core/cycle.ts').CycleReport, id: string) => {
     const sync = report.phases.find(phase => phase.phase === 'sync') as (import('../../core/cycle.ts').PhaseResult & { pagesAffected?: string[] }) | undefined;
@@ -528,6 +558,8 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
     const currentPack = loadConfig()?.schema_pack ?? 'gbrain-base';
     const knowledgePack = knowledgeEnabled ? (currentPack === 'gbrain-base-v2' ? 'pmbrain-knowledge' : currentPack === 'gbrain-base' ? 'gbrain-creator' : undefined) : undefined;
     const deepPhases = deepOrganizePhaseNames();
+    const {RoundEvidence}=await import('../../core/pmbrain-adapters/round-evidence.ts');
+    const evidence=new RoundEvidence();
     const available = (await loadAllSources(engine)).filter(source => parseSourceConfig(source.config).syncEnabled !== false);
     const ids = checkpoint.quickSync!.sourceIds ?? (input.allSources ? available.map(source => source.id) : [sourceId ?? 'default']);
     checkpoint.quickSync!.sourceIds = ids;
@@ -563,14 +595,6 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
     };
     const noteStage = (stageId: string, event: 'start' | 'finish', result?: string, durationMs?: number) => {
       deepRound.log = [...(deepRound.log ?? []), { at: new Date().toISOString(), stage: stageId, event, ...(durationMs !== undefined ? { durationMs } : {}), ...(result ? { result } : {}) }].slice(-24);
-    };
-    let recoveredChanged: { sourceId: string; slug: string }[] | undefined;
-    const roundChanged = async (sourceId: string): Promise<string[]> => {
-      const syncPhase = checkpoint.phases[sourceId]?.find(phase => phase.phase === 'sync');
-      const fromPhase = syncPhasePages(syncPhase);
-      if (fromPhase !== undefined) return [...fromPhase];
-      recoveredChanged ??= (await rpc('task.deepSyncChanged', [])) as typeof recoveredChanged;
-      return (recoveredChanged ?? []).filter(row => row.sourceId === sourceId).map(row => row.slug);
     };
     notifyDeep();
     for (const [stageIndex, stage] of DEEP_ORGANIZE_STAGES.entries()) {
@@ -612,6 +636,10 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
               if (syncPhase && syncPhase.status !== 'fail') {
                 const saved = checkpoint.phases[source.id] ?? [];
                 checkpoint.phases[source.id] = [...saved.filter(phase => phase.phase !== 'sync'), syncPhase];
+                if (syncPlan.current?.complete && syncPhase.status === 'ok' && taskPlan!.canSeal(syncPlan.current)) {
+                  taskPlan!.finalized.add(source.id);
+                  syncPhase.details.unchanged_scan_reused = true;
+                }
               }
             } catch (error) { if (!(error instanceof SyncFilesDeferred)) throw error; }
           }
@@ -624,7 +652,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
           for (const [index, source] of sources.entries()) {
             session.signal.throwIfAborted();
             syncPlan.sourceId = source.id;
-            if (!syncPlan.current?.complete) continue;
+            if (!syncPlan.current?.complete || taskPlan!.finalized.has(source.id)) continue;
             send({ type: 'progress', scope: { name: source.name, index, total: sources.length } });
             try {
               const report = await runCycle(engine, {
@@ -664,18 +692,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
             syncPlan.sourceId = source.id;
             send({ type: 'progress', scope: { name: source.name, index, total: sources.length } });
             const options = await phaseOptions(source.id);
-            const prioritySlugs = contentStage ? await roundChanged(source.id) : [];
-            if (stage.id === 'concepts') {
-              for (const phase of checkpoint.phases[source.id] ?? []) {
-                if (!Array.isArray(phase.details.knowledge_created_refs)) continue;
-                for (const value of phase.details.knowledge_created_refs) {
-                  if (typeof value !== 'string') continue;
-                  let ref: unknown;
-                  try { ref = JSON.parse(value); } catch { continue; }
-                  if (Array.isArray(ref) && ref[0] === source.id && typeof ref[1] === 'string') prioritySlugs.push(ref[1]);
-                }
-              }
-            }
+            const prioritySlugs = contentStage ? await taskPlan!.priority(source.id, stage.id === 'concepts') : [];
             const relations = stage.id === 'relations'
               ? await planDeepRelations(engine, source.id, prioritySlugs, 'all') : undefined;
             if (stage.id === 'entities') {
@@ -695,6 +712,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
                 refreshRelationsAfterGeneration: false,
                 roundWork: {
                   prioritySlugs, relationPending: relations?.pending,
+                  ...((stage.id==='knowledge'||stage.id==='entities') && {evidence}),
                   ...(stage.id === 'knowledge' && {
                     atomPlan: checkpoint.deepAtomPlans?.[source.id],
                     saveAtomPlan: async (slugs: string[]) => {
@@ -719,6 +737,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
             });
           }
         }
+        if(stage.id==='entities')evidence.clear();
         const snapshots = sources.flatMap(source => (checkpoint.phases[source.id] ?? []).filter(phase => (stage.phases as readonly string[]).includes(phase.phase)));
         let summary = summarizeDeepStage(stage.id, snapshots, deepRound.scan, checkpoint.priorRelations);
         if (stage.id === 'sync') {

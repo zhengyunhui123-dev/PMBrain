@@ -569,9 +569,9 @@ async function importParsedContent(
     tags: parsed.tags,
   };
 
-  const checkMetadata=opts.checkOnly?(await engine.executeRaw<{id:number;content_hash:string;chunker_version:number;chunks:number}>(
-    `SELECT p.id,p.content_hash,p.chunker_version,(SELECT count(*)::int FROM content_chunks c WHERE c.page_id=p.id) AS chunks
-     FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`,[slug,sourceId??'default']))[0]:undefined;
+  const checkMetadata=opts.checkOnly?(await engine.executeRaw<{id:number;content_hash:string;chunker_version:number;chunks:number;frontmatter:Record<string,unknown>}>(
+    `SELECT p.id,p.content_hash,p.chunker_version,CASE WHEN $3::boolean THEN p.frontmatter END AS frontmatter,(SELECT count(*)::int FROM content_chunks c WHERE c.page_id=p.id) AS chunks
+     FROM pages p WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL`,[slug,sourceId??'default',opts.source_kind==='document_file']))[0]:undefined;
   const identity = sourceId && !opts.checkOnly && !opts.forceRechunk && !trustedLargeDocument
     && opts.source_kind !== 'document_file' && engine.getPageIdentity
     ? await engine.getPageIdentity(slug, { sourceId }) : undefined;
@@ -812,7 +812,7 @@ async function importParsedContent(
   let largePendingChunks: ChunkInput[] = [];
   if (trustedLargeDocument) {
     const sectionCount = opts.parentSections?.length ?? 0;
-    const existingChunks = existing
+    const existingChunks = existing || (checkMetadata && !opts.noEmbed)
       ? await engine.getChunks(slug, sourceId ? { sourceId } : undefined)
       : [];
     if (!opts.noEmbed && existingChunks.length > 0) {
@@ -837,7 +837,7 @@ async function importParsedContent(
       largePendingChunks = [...chunks];
     }
 
-    const exactManifest = existingChunks.length === chunks.length
+    let exactManifest = existingChunks.length === chunks.length
       && chunks.every((chunk, index) => {
         const current = existingChunks[index];
         if (!current || current.chunk_index !== chunk.chunk_index || current.chunk_text !== chunk.chunk_text) {
@@ -851,6 +851,19 @@ async function importParsedContent(
         );
       });
 
+    if(checkMetadata&&opts.noEmbed){
+      exactManifest=checkMetadata.chunks===chunks.length;
+      for(let offset=0;exactManifest&&offset<chunks.length;offset+=100){
+        const batch=chunks.slice(offset,offset+100);
+        const [row]=await engine.executeRaw<{matched:number}>(`
+          SELECT count(*)::int AS matched FROM unnest($2::int[], $3::text[]) AS expected(idx,body)
+          JOIN content_chunks c ON c.page_id=$1 AND c.chunk_index=expected.idx AND c.chunk_text=expected.body
+          JOIN pages p ON p.id=c.page_id AND p.content_hash=$4 AND p.chunker_version>=0 AND p.deleted_at IS NULL`,
+          [checkMetadata.id,batch.map(chunk=>chunk.chunk_index),batch.map(chunk=>chunk.chunk_text),hash]);
+        exactManifest=row?.matched===batch.length;
+      }
+    }
+    const storedFrontmatter=existing?.frontmatter??checkMetadata?.frontmatter;
     largeProgress = {
       mode: 'trusted_structured',
       phase: 'parsed',
@@ -871,9 +884,9 @@ async function importParsedContent(
     // Same content + complete canonical manifest is a true no-op. A prior
     // partial run has NULL/mismatched vectors and therefore falls through.
     if (contentUnchanged && exactManifest && (opts.source_kind!=='document_file'||(
-      existing?.frontmatter.document_chunk_hash===parsed.frontmatter.document_chunk_hash
-      && existing?.frontmatter.document_chunk_count===parsed.frontmatter.document_chunk_count
-      && isDeepStrictEqual(existing?.frontmatter.ocr_receipt,parsed.frontmatter.ocr_receipt)))) {
+      storedFrontmatter?.document_chunk_hash===parsed.frontmatter.document_chunk_hash
+      && storedFrontmatter?.document_chunk_count===parsed.frontmatter.document_chunk_count
+      && isDeepStrictEqual(storedFrontmatter?.ocr_receipt,parsed.frontmatter.ocr_receipt)))) {
       largeProgress = {
         ...largeProgress,
         phase: 'completed',

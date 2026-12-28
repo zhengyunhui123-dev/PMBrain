@@ -36,7 +36,7 @@ import {
   type SearchOptimizeAcceptance,
 } from './search-optimize.ts';
 import { enqueueCapturedSearchOptimize, enqueueSearchOptimize, completeSearchOptimize, handoffDeepVectorBatch, loadSearchOptimize, pauseSearchOptimize, recordDeepVectorPages, skipMissingSearchOptimize } from './search-optimize-store.ts';
-import { TaskResourceGuard, PRODUCT_QUEUE_CAPACITY, isSyncCapacityError, type TaskResourceOptions } from './resource-guard.ts';
+import { MemoryRecovery, TaskResourceGuard, PRODUCT_QUEUE_CAPACITY, isSyncCapacityError, type TaskResourceOptions } from './resource-guard.ts';
 import { WorkbenchMemoryCoordinator, memoryVersion, type WorkbenchMemoryTask } from '../workbench/memory';
 import { WorkbenchStore } from '../workbench/store';
 import { resolveWritebackConfig } from '../../core/facts/writeback-config';
@@ -89,15 +89,18 @@ export class ProductTaskRuntime {
   private failure: Error | null = null;
   private readonly runStore: TaskRunStore;
   private readonly runs: TaskRunReader;
-  private executions = new Map<number, { background?: boolean; detached?: boolean; pause?: () => void; cancel: (reason?:string) => void; done: Promise<unknown>; run: () => ConsoleRun; ownsLockedTransaction: () => boolean; adjust:(constrained:boolean)=>void }>();
+  private executions = new Map<number, { ocr?:boolean; interruptForMemory?:()=>void; background?: boolean; detached?: boolean; pause?: () => void; cancel: (reason?:string) => void; done: Promise<unknown>; run: () => ConsoleRun; ownsLockedTransaction: () => boolean; adjust:(constrained:boolean)=>void }>();
   private assistantAsides = new Map<number, { cancel: (reason?: string) => void; done: Promise<void>; outcome?: { ok: true; value: unknown } | { ok: false; error: unknown } }>();
   private cancelledExecutions = new WeakSet<object>();
   private resources:TaskResourceGuard;
   private background: BackgroundVectorizationScheduler;
   private foregroundCheck?: () => boolean;
-  private resourceDrain:Promise<void>|null=null;
+  private readonly recovery=new MemoryRecovery();
+  private remoteHold=false;
+  private maintenanceOwner?:number;
+  private pressureMessage='';
   private resourceTimer:ReturnType<typeof setInterval>|null=null;
-  private idleTimer:ReturnType<typeof setTimeout>|null=null;
+  private readonly idleTimers = new Map<Worker[], ReturnType<typeof setTimeout>>();
   private localPressure=false;
   private externalPressure=false;
   private reclaiming:Promise<void>|null=null;
@@ -193,7 +196,18 @@ export class ProductTaskRuntime {
       const task = job.data.task as ProductTask;
       if (task?.type === 'dream' && isStagedDeepOrganize(task.input)) this.scheduleSearchOptimizeResume();
     });
-    this.worker.register(TASK_NAME, job => withDatabasePriority((job.data.task as ProductTask).type === 'import' ? 2 : 3, () => this.execute(job)));
+    this.worker.register(TASK_NAME, job => withDatabasePriority((job.data.task as ProductTask).type === 'import' ? 2 : 3, async () => {
+      const task=job.data.task as ProductTask;
+      if(!(task.type==='dream'&&isStagedDeepOrganize(task.input))&&!(task.type==='sync'&&job.data.trigger==='scheduled'))return this.execute(job);
+      if(this.maintenanceOwner!==undefined){
+        const record=await this.queue.getJob(job.id);
+        if(!record||record.lock_token!==job.lockToken)return MINION_DEFERRED;
+        return this.deferMaintenance(record,'等待其他整理或目录同步完成后继续',10000);
+      }
+      this.maintenanceOwner=job.id;
+      try{return await this.execute(job);}
+      finally{this.maintenanceOwner=undefined;}
+    }));
   }
 
   async start(): Promise<void> {
@@ -241,6 +255,7 @@ export class ProductTaskRuntime {
     await this.listRuns();
     await this.hydrateFiles(this.runs.activeFileRunIds());
     await this.clearImageBacklog();
+    this.checkMemory();
     this.fileLoop = withDatabasePriority(2, () => this.fileWorker.start()).catch(error => { this.failure = error instanceof Error ? error : new Error(String(error)); console.error('[tasks] file worker stopped:', error); });
     this.loop = withDatabasePriority(3, () => this.worker.start()).catch(error => {
       this.failure = error instanceof Error ? error : new Error(String(error));
@@ -392,7 +407,7 @@ export class ProductTaskRuntime {
   }
 
   private scheduleImportVectorHandoff(): void {
-    if (this.stopped || this.paused || this.failure || this.recoveringOwner || !this.pendingImportVectors.size) return;
+    if (this.stopped || this.paused || this.recovery.held || this.failure || this.recoveringOwner || !this.pendingImportVectors.size) return;
     if (this.importVectorHandoff) {
       this.importVectorHandoffRequested = true;
       return;
@@ -519,7 +534,7 @@ export class ProductTaskRuntime {
   }
 
   private scheduleSearchOptimizeResume(): void {
-    if (this.stopped || this.paused || this.failure || this.recoveringOwner || this.searchOptimizeResume) return;
+    if (this.stopped || this.paused || this.recovery.held || this.failure || this.recoveringOwner || this.searchOptimizeResume) return;
     this.searchOptimizeResume = withDatabasePriority(3, () => this.resumeInterruptedSearchOptimize())
       .catch(error => console.error('[tasks] search optimize resume:', error instanceof Error ? error.message : error))
       .finally(() => { this.searchOptimizeResume = null; });
@@ -860,6 +875,14 @@ export class ProductTaskRuntime {
     const record = await this.queue.getJob(context.id);
     if (!record?.lock_token) throw new Error('任务执行租约无效');
     const structuredTask = record.data.task as ProductTask;
+    if(this.recovery.held)return this.deferMaintenance(record,'内存不足，等待恢复后自动继续',2000);
+    const staged=structuredTask.type==='dream'&&isStagedDeepOrganize(structuredTask.input);
+    const folderSync=structuredTask.type==='sync'&&record.data.trigger==='scheduled';
+    if(folderSync){
+      const conflict=await this.engine.executeRaw(`SELECT id FROM minion_jobs WHERE queue=$1 AND status='waiting-children'
+        AND data->>'kind'='dream_full' LIMIT 1`,[PRODUCT_TASK_QUEUE]);
+      if(conflict.length)return this.deferMaintenance(record,'等待整理文件同步完成后继续',10000);
+    }
     if (structuredTask.type === 'dream' && !structuredTask.input.dryRun &&
       (structuredTask.input.preset === 'quick' || isStagedDeepOrganize(structuredTask.input))) {
       structuredTask.input.syncCutoffAt ??= record.created_at.getTime();
@@ -997,10 +1020,13 @@ export class ProductTaskRuntime {
     const workerPath = /\/(?:~BUN|\$bunfs)\//.test(decodeURIComponent(import.meta.url))
       ? './product/tasks/task-worker.ts'
       : new URL(import.meta.url.endsWith('.ts') ? './task-worker.ts' : './task-worker.js', import.meta.url);
-    if(structuredTask.type!=='sync-file')await this.releaseIdleThreads(this.idleFileThreads);
     if(this.localPressure||this.externalPressure)await this.reclaimIdleThreads();
     const reusableThreads=structuredTask.type==='sync-file'?this.idleFileThreads
       :structuredTask.type==='dream'?this.idleMaintenanceThreads:undefined;
+    if (reusableThreads) {
+      clearTimeout(this.idleTimers.get(reusableThreads));
+      this.idleTimers.delete(reusableThreads);
+    }
     const cachedThread = reusableThreads?.pop();
     const thread = cachedThread && cachedThread.threadId !== -1 ? cachedThread : new Worker(workerPath, { env: { ...process.env } });
     let threadExited = false;
@@ -1074,11 +1100,11 @@ export class ProductTaskRuntime {
         finally {
           await Promise.allSettled([...gitOperations]);
           try {
-            if (!threadExited && !threadFailed && reusableThreads && reusableThreads.length<1 && (completed || deferred) && !cancelRequested && !this.stopped && !this.paused && !this.localPressure && !this.externalPressure) {
+            if (!threadExited && !threadFailed && reusableThreads && reusableThreads.length<1 && (completed || deferred) && !cancelRequested && !this.stopped && !this.paused && !this.localPressure && !this.externalPressure && !this.recovery.held) {
               thread.removeAllListeners('error');
               thread.removeAllListeners('exit');
               reusableThreads.push(thread);
-              this.scheduleIdleRelease();
+              this.scheduleIdleRelease(reusableThreads);
             } else if (!threadExited) {
               await thread.terminate();
               await stopped;
@@ -1092,7 +1118,14 @@ export class ProductTaskRuntime {
         }
       }
     })();
-    this.executions.set(context.id, { background: backgroundOcr || searchOptimize, pause: () => { record.data.searchOptimizePause = 'manual'; }, cancel, done: finished.catch(() => {}), ownsLockedTransaction: () => host.ownsLockedTransaction(), adjust:constrained=>send({type:'resource-pressure',constrained}), run: () => {
+    let memoryInterrupted=false;
+    const interruptForMemory=()=>{
+      if(cancelRequested||completed||deferred||threadClosing)return;
+      memoryInterrupted=true;
+      cancel(this.pressureMessage);
+    };
+    let sentPressure=this.localPressure||this.externalPressure||this.recovery.held;
+    this.executions.set(context.id, { ocr:record.data.kind==='document_ocr', interruptForMemory:staged||folderSync||structuredTask.type==='dream'&&structuredTask.input.preset==='quick'?interruptForMemory:undefined, background: backgroundOcr || searchOptimize, pause: () => { record.data.searchOptimizePause = 'manual'; }, cancel, done: finished.catch(() => {}), ownsLockedTransaction: () => host.ownsLockedTransaction(), adjust:constrained=>{if(sentPressure!==constrained){sentPressure=constrained;send({type:'resource-pressure',constrained});}}, run: () => {
       progress.product = adapter.view;
       const run=toRun({ ...record, progress }, cancelRequested);
       if (run.product && structuredTask.type==='dream' && usesSyncFileQueue(structuredTask.input)) {
@@ -1131,8 +1164,10 @@ export class ProductTaskRuntime {
           if(message.method==='task.documentOcrSchedule')return this.vectorizationDecision(context.id,true);
           if(message.method==='task.waitingOcr'){
             if(structuredTask.type!=='dream')throw Error('无效的整理识图等待状态');
+            const alreadyClear=record.data.waitingForOcr===false;
             record.data.waitingForOcr=message.args[0]===true;
             if(!record.data.waitingForOcr&&adapter.view.background?.reason.includes('后台识图'))delete adapter.view.background;
+            if(alreadyClear&&!record.data.waitingForOcr)return null;
             await this.engine.executeRaw("UPDATE minion_jobs SET data=jsonb_set(data,'{waitingForOcr}',to_jsonb($3::boolean)) WHERE id=$1 AND status='active' AND lock_token=$2",[context.id,record.lock_token,record.data.waitingForOcr]);
             return null;
           }
@@ -1371,7 +1406,8 @@ export class ProductTaskRuntime {
     flush = setInterval(() => {if(progressDirty&&Date.now()-lastPersistedAt>=5000)void persist().catch(settleReject);}, 1000);
     const skipBudget = quickTimeoutOwner !== undefined && structuredTask.type === 'sync-file' && structuredTask.input.options.noEmbed === true
       && structuredTask.input.options.documentOcr !== true && structuredTask.input.modelMayRun !== true;
-    send({ type: 'start', kind: this.engine.kind, task: structuredTask, ownerJobId: context.id, ownerToken:record.lock_token, constrained:this.localPressure||this.externalPressure, skipBudget });
+    send({ type: 'start', kind: this.engine.kind, task: structuredTask, ownerJobId: context.id, ownerToken:record.lock_token, constrained:sentPressure, skipBudget });
+    if(this.recovery.held)this.executions.get(context.id)?.interruptForMemory?.();
     let importVectorsQueued = false;
     const queueImportVectors = async () => {
       if (importVectorsQueued) return;
@@ -1450,6 +1486,40 @@ export class ProductTaskRuntime {
       return outcome;
     }
     catch(error){
+      if(memoryInterrupted&&!this.stopIntents.has(context.id)&&!this.stopped){
+        const stoppedAt=new Date();
+        const timing=staged?deepRunTiming(record,stoppedAt):null;
+        const round=adapter.view.deep;
+        if(round?.current?.startedAt)pauseDeepStage(round,stoppedAt.getTime());
+        adapter.view.stage='内存不足，已保留进度，恢复后自动继续';
+        delete adapter.view.activity;
+        progress.product=adapter.view;
+        const [saved]=await this.engine.executeRaw<{pending:boolean}>(`WITH owned AS (
+          SELECT id,COALESCE(data->'taskBudget'->'reservations','{}'::jsonb)<>'{}'::jsonb AS pending
+          FROM minion_jobs WHERE id=$1 AND status='active' AND lock_token=$2 FOR UPDATE),
+          retired AS (
+            UPDATE minion_jobs child SET status='cancelled',lock_token=NULL,lock_until=NULL,finished_at=now(),updated_at=now(),
+              error_text='内存保护，已保留完成记录，等待原任务恢复'
+            FROM owned WHERE child.private_queue_owner_job_id=owned.id AND child.queue LIKE 'dream-inline-%'
+              AND child.status IN ('active','waiting','delayed','waiting-children')
+          )
+          UPDATE minion_jobs AS j SET status=CASE WHEN owned.pending THEN 'paused' ELSE 'delayed' END,
+          lock_token=NULL,lock_until=NULL,delay_until=now()+interval '2 seconds',
+          attempts_started=GREATEST(attempts_started-1,0),updated_at=now(),
+          error_text=CASE WHEN owned.pending THEN '内存保护时有模型请求尚未结算，请核对费用后手动继续' END,
+          progress=CASE WHEN owned.pending THEN jsonb_set($3::jsonb,'{product,stage}',to_jsonb('请核对未结算的模型请求后手动继续'::text)) ELSE $3::jsonb END,
+          data=CASE WHEN $4::jsonb IS NULL THEN j.data ELSE jsonb_set(
+            CASE WHEN j.data#>>'{task,input,checkpoint,deepProgress,stage}'=$3::jsonb#>>'{product,deep,stage}'
+              AND j.data#>'{task,input,checkpoint,deepProgress,current}' IS NOT NULL
+              AND $3::jsonb#>'{product,deep,current}' IS NOT NULL
+            THEN jsonb_set(j.data,'{task,input,checkpoint,deepProgress,current}',$3::jsonb#>'{product,deep,current}')
+            ELSE j.data END,'{deepTiming}',$4::jsonb) END
+          FROM owned WHERE j.id=owned.id AND j.status='active' AND j.lock_token=$2 RETURNING owned.pending`,
+          [record.id,record.lock_token,progress,timing]);
+        this.sessionViews.delete(record.id);
+        if(saved?.pending)await this.fileQueue.pause(record.id);
+        return MINION_DEFERRED;
+      }
       if (searchOptimize && !this.stoppingSessions.has(context.id) && record.data.searchOptimizePause !== 'manual') {
         const message = error instanceof Error ? error.message : String(error);
         if (vectorizationInterrupted(message) && !(await loadSearchOptimize(this.engine)).paused) {
@@ -1586,7 +1656,7 @@ export class ProductTaskRuntime {
 
   private async recoverCapacitySessions(){
     const seen=new Set<string>();
-    const jobs=await this.queue.getJobs({queue:PRODUCT_TASK_QUEUE,name:TASK_NAME,limit:100});
+    const jobs=await this.queue.getJobs({queue:PRODUCT_TASK_QUEUE,name:TASK_NAME,limit:100,taskSummary:true});
     for(const job of jobs.sort((left,right)=>right.id-left.id)){
       const task=job.data.task as ProductTask;
       if(task?.type!=='dream' || !usesSyncFileQueue(task.input))continue;
@@ -1608,28 +1678,40 @@ export class ProductTaskRuntime {
     if(this.stopped)return 0;
     const pressure=this.resources.memoryPressure();
     this.localPressure=pressure.level!=='normal';
-    this.applyResourcePressure();
-    if(pressure.level==='critical')this.stopForResourcePressure(`资源保护：${pressure.reason}，已停止后台任务，普通服务继续运行。`);
+    if(pressure.level==='critical')this.holdForMemory(pressure.reason);
+    else{
+      this.recovery.sample(false,!this.localPressure&&!this.remoteHold&&!this.externalPressure,Date.now());
+      this.applyResourcePressure();
+    }
     return this.resources.memoryBytes();
   }
 
+  canScheduleLibrarySync():boolean{
+    return !this.stopped&&!this.paused&&!this.localPressure&&!this.externalPressure&&!this.recovery.held
+      && this.maintenanceOwner===undefined;
+  }
+
   async adjustResourcePressure(constrained:boolean):Promise<void>{
+    this.remoteHold=false;
     this.externalPressure=constrained;
-    this.applyResourcePressure();
+    this.checkMemory();
     if(constrained)await this.reclaimIdleThreads();
   }
 
   private applyResourcePressure():void{
-    const constrained=this.localPressure||this.externalPressure;
-    const backgroundActive=[...this.executions.values()].some(execution=>execution.background);
-    this.worker.setConcurrency(constrained && !backgroundActive ? 1 : 2);
-    const ocrActive=[...this.executions.values()].some(execution=>execution.run().kind==='document_ocr');
+    const constrained=this.localPressure||this.externalPressure||this.recovery.held;
+    this.worker.suspendClaims(this.recovery.held);
+    this.fileWorker.suspendClaims(this.recovery.held);
+    this.worker.setConcurrency(constrained?1:2);
+    const ocrActive=[...this.executions.values()].some(execution=>execution.ocr);
     this.fileWorker.setConcurrency(ocrActive?2:constrained||this.engine.kind==='pglite'?1:documentResourcePlan(this.background.resourceSample()).concurrency);
     for(const execution of this.executions.values())execution.adjust(constrained);
-    if(constrained)void this.reclaimIdleThreads().catch(error=>console.error('[tasks] resource reclaim:',error));
+    if(constrained&&(this.idleFileThreads.length||this.idleMaintenanceThreads.length))void this.reclaimIdleThreads().catch(error=>console.error('[tasks] resource reclaim:',error));
   }
 
   private async releaseIdleThreads(pool:Worker[]):Promise<void>{
+    clearTimeout(this.idleTimers.get(pool));
+    this.idleTimers.delete(pool);
     await Promise.all(pool.splice(0).map(thread=>thread.terminate()));
   }
 
@@ -1641,26 +1723,29 @@ export class ProductTaskRuntime {
     return this.reclaiming;
   }
 
-  private scheduleIdleRelease():void{
-    if(this.idleTimer)clearTimeout(this.idleTimer);
-    this.idleTimer=setTimeout(()=>{this.idleTimer=null;void this.reclaimIdleThreads().catch(error=>console.error('[tasks] idle release:',error));},30000);
-    this.idleTimer.unref();
+  private scheduleIdleRelease(pool: Worker[]): void {
+    clearTimeout(this.idleTimers.get(pool));
+    const timer = setTimeout(() => {
+      void this.releaseIdleThreads(pool)
+        .then(() => { if (typeof Bun !== 'undefined') Bun.gc(false); })
+        .catch(error => console.error('[tasks] idle release:', error));
+    }, 30_000);
+    timer.unref();
+    this.idleTimers.set(pool, timer);
   }
 
   stopForResourcePressure(message:string):void{
-    if(!this.resourceDrain&&!this.stopped){
-      this.failure=new Error(message);this.paused=true;this.worker.stop();this.fileWorker.stop();
-      for(const execution of this.executions.values())execution.cancel(message);
-      this.resourceDrain=(async()=>{
-        await Promise.all([...this.idleFileThreads.splice(0),...this.idleMaintenanceThreads.splice(0)].map(thread=>thread.terminate()));
-        try { await withDeadline(Promise.allSettled([...this.executions.values()].map(execution=>execution.done)),3000,'资源停止等待数据库响应'); }
-        catch { await this.recoverStoppedDatabase(); }
-        await this.loop;await this.fileLoop;
-        await this.engine.executeRaw(`UPDATE minion_jobs SET status='paused',lock_token=NULL,lock_until=NULL,
-          data=jsonb_set(data,'{resumeOnRestart}','false'::jsonb),error_text=$3,updated_at=now()
-          WHERE queue IN ($1,$2) AND status NOT IN ('completed','failed','dead','cancelled')`,[PRODUCT_TASK_QUEUE,SYNC_FILE_QUEUE,message]);
-      })().catch(error=>console.error('[tasks] resource stop:',error));
-    }
+    this.remoteHold=true;
+    this.holdForMemory(message);
+  }
+
+  private holdForMemory(message:string):void{
+    if(this.stopped)return;
+    if(!this.recovery.held)void this.reclaimIdleThreads().catch(error=>console.error('[tasks] memory drain:',error));
+    this.pressureMessage=message;
+    this.recovery.sample(true,false,Date.now());
+    this.applyResourcePressure();
+    for(const execution of this.executions.values())execution.interruptForMemory?.();
   }
 
   async close(): Promise<void> {
@@ -1669,9 +1754,9 @@ export class ProductTaskRuntime {
     this.stopped = true;
     await this.recoveringOwner?.catch(error => console.error('[tasks] database recovery:', error instanceof Error ? error.message : error));
     if(this.resourceTimer)clearInterval(this.resourceTimer);
-    if(this.idleTimer)clearTimeout(this.idleTimer);
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
     await this.reclaiming;
-    await this.resourceDrain;
     for (const refresh of this.sessionRefresh.values()) clearTimeout(refresh.timer);
     this.sessionRefresh.clear();
     this.worker.stop();
@@ -1727,7 +1812,6 @@ export class ProductTaskRuntime {
   }
 
   async resume(): Promise<void> {
-    if(this.resourceDrain)throw this.failure??new Error('资源保护已停止执行器，请重启服务');
     this.paused = false;
     this.failure = null;
     if (!this.stopped) await this.start();

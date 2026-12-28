@@ -27,6 +27,7 @@ const keys = ['PMBRAIN_HOME', 'GBRAIN_HOME', 'DATABASE_URL', 'PMBRAIN_DATABASE_U
 const saved = keys.map(key => process.env[key]);
 let home: string, engine: BrainEngine;
 let modelServer: ReturnType<typeof Bun.serve>;
+let localRequests=0;
 let captureReply: ((messages: string) => string) | undefined;
 
 beforeAll(async () => {
@@ -35,6 +36,7 @@ beforeAll(async () => {
   process.env.PMBRAIN_HOME = home; process.env.GBRAIN_HOME = home;
   mkdirSync(join(home, '.pmbrain'));
   modelServer = Bun.serve({ port: 0, fetch: async request => {
+    localRequests++;
     const content = captureReply?.(await request.text()) ?? JSON.stringify({ entities: [], relations: [], no_entities: true });
     return Response.json({ id: 'isolated-deep', object: 'chat.completion', model: 'isolated-capture', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } });
   } });
@@ -154,19 +156,49 @@ test('快速维护后深度整理只处理增量，连续运行不重新排队�
   const repo = join(home, 'reuse-source'); mkdirSync(repo);
   for (let index = 0; index < 4; index++) writeFileSync(join(repo, `note-${index}.md`), `# 增量资料 ${index}\n\n保持已导入资料，只有文件变化才需要重新导入。`);
   await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES ('deep-reuse','同步复用验收',$1,'{}'::jsonb)", [repo]);
-  const runtime = new ProductTaskRuntime(engine, { background: idleBackground }); await runtime.start();
+  const runtime = new ProductTaskRuntime(engine, {
+    background: idleBackground, memoryBytes:()=>1024**3, availableMemoryBytes:()=>12*1024**3, totalMemoryBytes:()=>16*1024**3,
+  }); await runtime.start();
   try {
     const quick = await ended(runtime, (await runtime.submitDream({ preset: 'quick', sourceId: 'deep-reuse' })).id);
     expect(quick.status, JSON.stringify(quick)).toBe('completed');
+    const filePool=(runtime as unknown as {idleFileThreads: {threadId:number}[]}).idleFileThreads;
+    const initialThread=filePool[0]?.threadId;
+    const startCalls=localRequests;
     const first = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-reuse', maxPages: 1 })).id);
     expect(first.product?.deep?.scan.unchanged, JSON.stringify(first.product)).toBe(4);
     expect((await runtime.files(first.id))?.rows ?? []).toHaveLength(0);
+    const firstCalls=localRequests;
     writeFileSync(join(repo, 'note-0.md'), '# 增量资料 0\n\n这里保存了新增内容，其他三份资料保持不变。');
     const second = await ended(runtime, (await runtime.submitDream({ preset: 'full', sourceId: 'deep-reuse', maxPages: 1 })).id);
     expect(second.product?.deep?.scan.unchanged).toBe(3);
     expect((await runtime.files(second.id))?.rows).toHaveLength(1);
     expect(second.product?.deep?.stages.find(stage=>stage.id==='sync')).toMatchObject({added:0,modified:1,imported:1});
     expect((await engine.getPage('note-0', { sourceId: 'deep-reuse' }))?.compiled_truth).toContain('新增内容');
+    if(process.env.PMBRAIN_DREAM_BENCH==='1'){
+      const secondCalls=localRequests;
+      expect(initialThread).toBeGreaterThan(0);
+      expect(filePool[0]?.threadId).toBe(initialThread);
+      const third=await ended(runtime,(await runtime.submitDream({preset:'full',sourceId:'deep-reuse',maxPages:1})).id);
+      expect((await runtime.files(third.id))?.rows??[]).toHaveLength(0);
+      expect([firstCalls-startCalls,secondCalls-firstCalls,localRequests-secondCalls]).toEqual([4,1,0]);
+      const reused=[first,second,third].map(run=>(run.result as {phases:Array<{phase:string;details:Record<string,unknown>}>}).phases
+        .some(phase=>phase.phase==='sync'&&phase.details.unchanged_scan_reused===true));
+      expect(reused).toEqual([true,false,true]);
+      const intervening = await ended(runtime,(await runtime.submitDream({phase:'backlinks',sourceId:'deep-reuse',dryRun:true})).id);
+      expect(intervening.status).toBe('completed');
+      expect(filePool[0]?.threadId).toBe(initialThread);
+      await runtime.adjustResourcePressure(true);
+      expect(filePool).toHaveLength(0);
+      await runtime.adjustResourcePressure(false);
+      for(const [run,calls] of [[first,firstCalls-startCalls],[second,secondCalls-firstCalls],[third,localRequests-secondCalls]] as const){
+        const stages=run.product?.deep?.stages??[];
+        console.log('DREAM2_ROUND',JSON.stringify({calls,durationMs:run.durationMs,unchanged:run.product?.deep?.scan.unchanged,
+          stages:stages.map(stage=>[stage.id,stage.status,stage.durationMs]),issues:stages.filter(stage=>stage.status!=='completed').map(stage=>[stage.id,stage.result,stage.detail])}));
+        expect(stages).toHaveLength(7);
+        expect(run.product?.deep?.stage).toBe('done');
+      }
+    }
   } finally { await runtime.close(); }
 }, 600000);
 
@@ -905,5 +937,324 @@ test('第五阶段写入后的项目只按本批当前出处修复，旧版、�
   for(let repeat=0;repeat<2;repeat++){
     await repairCaptureRelations(engine,{sourceId,roundWork:{prioritySlugs:[]}},refs);
     expect(await edges()).toEqual([{f:origin.slug,t:refs[0]!.slug},{f:refs[0]!.slug,t:origin.slug}].sort((a,b)=>a.f<b.f?-1:1));
+  }
+},120000);
+
+test('Dream2 基线 28811：概念证据与未变化复跑', async () => {
+  const {runPhaseSynthesizeConcepts}=await import('../src/core/cycle/synthesize-concepts');
+  const sourceId='dream2-baseline';
+  const n=process.env.PMBRAIN_DREAM_BENCH==='1'?1800:90;
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,type,title,compiled_truth,content_hash)
+    SELECT $1,'notes/doc-'||i,'note','资料'||i,repeat('原文证据',80),md5(i::text) FROM generate_series(1,$2::int) i`,[sourceId,n]);
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,type,title,compiled_truth,frontmatter)
+    SELECT $1,'atoms/item-'||i,'atom','证据'||i,repeat('可核验事实',50),
+    jsonb_build_object('source_slug','notes/doc-'||i,'source_hash',CASE WHEN i%10=1 THEN 'stale' ELSE left(md5(i::text),16) END,
+      'private',i%10=2,'concepts',CASE WHEN i%10=3 THEN '[]'::jsonb ELSE jsonb_build_array('theme-'||(i%10)) END)
+    FROM generate_series(1,$2::int) i`,[sourceId,n]);
+  let calls=0;
+  const chat=async()=>({text:'隔离验证',blocks:[],stopReason:'end' as const,usage:{input_tokens:20,output_tokens:10,cache_creation_tokens:0,cache_read_tokens:0},model:'custom-openai:isolated-capture',providerId:'custom-openai'});
+  const times:number[]=[];
+  for(let i=0;i<(n>100?6:2);i++){
+    const start=performance.now();
+    const result=await runPhaseSynthesizeConcepts(engine,{sourceId,_chat:async()=>{calls++;return chat();},roundWork:{prioritySlugs:[]}});
+    times.push(Math.round(performance.now()-start));
+    expect(result.details).toMatchObject({groups_found:7,concepts_written:i?0:7,concepts_cached:i?7:0});
+    expect(calls).toBe(7);
+  }
+  const rows=await engine.executeRaw<{slug:string}>(`SELECT slug FROM pages WHERE source_id=$1 AND type='concept' ORDER BY slug`,[sourceId]);
+  expect(rows.map(row=>row.slug)).toEqual([0,4,5,6,7,8,9].map(i=>'concepts/theme-'+i));
+  const evidence=await engine.executeRaw<{slug:string;hash:string}>(`SELECT slug,frontmatter->>'pmbrain_concept_members_hash' AS hash FROM pages WHERE source_id=$1 AND type='concept' ORDER BY slug`,[sourceId]);
+  const {createHash}=await import('node:crypto');
+  const digest=createHash('sha256').update(JSON.stringify(evidence)).digest('hex');
+  console.log('DREAM2_BASELINE',JSON.stringify({n,calls,times,digest}));
+  const page=await engine.getPage('concepts/theme-4',{sourceId});
+  const cited=(page!.frontmatter.derives_from as {slug:string}[])[0]!.slug;
+  await engine.executeRaw("UPDATE pages SET compiled_truth=compiled_truth||'新增事实' WHERE source_id=$1 AND slug=$2",[sourceId,cited]);
+  const revised=await runPhaseSynthesizeConcepts(engine,{sourceId,_chat:async()=>{calls++;return chat();},roundWork:{prioritySlugs:[]}});
+  expect(revised.details).toMatchObject({concepts_written:1,concepts_cached:6});
+  expect(calls).toBe(8);
+},180000);
+
+test('Dream2 旧版引用换序不重付，失效、跨库与正文变化不能沿用',async()=>{
+  const {runPhaseSynthesizeConcepts}=await import('../src/core/cycle/synthesize-concepts');
+  const sourceId='dream2-legacy-order';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  let calls=0;
+  const chat=async()=>({text:'概念综合 '+(++calls),blocks:[],stopReason:'end' as const,usage:{input_tokens:20,output_tokens:10,cache_creation_tokens:0,cache_read_tokens:0},model:'custom-openai:isolated-capture',providerId:'custom-openai'});
+  const atoms=Array.from({length:16},(_,i)=>({source_id:sourceId,slug:'atoms/a'+i,title:'证据'+i,body:'原始资料'+i,concept_refs:['legacy-test']}));
+  const run=(_atoms:typeof atoms)=>runPhaseSynthesizeConcepts(engine,{sourceId,_atoms,_chat:chat});
+  await run([...atoms].reverse());
+  for(const shift of [0,1,2,3,5,8]){
+    const next=await run([...atoms.slice(shift),...atoms.slice(0,shift)]);
+    expect(next.details.concepts_cached).toBe(1);
+  }
+  expect(calls).toBe(1);
+  atoms[15]!.body+='有变化';
+  expect((await run(atoms)).details.concepts_written).toBe(1);
+  expect(calls).toBe(2);
+  const prior=(await engine.getPage('concepts/legacy-test',{sourceId}))!.frontmatter.derives_from as {slug:string}[];
+  const changed=atoms.find(a=>a.slug===prior[0]!.slug)!;
+  changed.source_id='default';
+  expect((await run(atoms)).details.concepts_written).toBe(1);
+  expect(calls).toBe(3);
+},60000);
+
+test('Dream2 费用只在实际进入实体阶段时重算，跳过和恢复不读取历史账单',async()=>{
+  const {runCycle}=await import('../src/core/cycle');
+  const sourceId='dream2-phase-plan';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  let reads=0;
+  const prepareEntityBudget=async()=>({costCapCny:++reads});
+  for(const active of [false,true])for(const restored of [false,true]){
+    reads=0;
+    const result=await runCycle(engine,{sourceId,brainDir:home,dryRun:true,phases:['capture_entities','orphans'],
+      phaseWindow:active?['capture_entities']:['orphans'],prepareEntityBudget,
+      completedPhases:restored?[{phase:'capture_entities',status:'ok',duration_ms:1,summary:'已完成',details:{}}]:[]});
+    expect(result.status).not.toBe('failed');
+    expect(reads).toBe(active&&!restored?1:0);
+  }
+},60000);
+
+test('Dream3 原文理解只传递同库已提交引文，保留原文、双向证据和全分块验收',async()=>{
+  const {RoundEvidence}=await import('../src/core/pmbrain-adapters/round-evidence');
+  const {runPhaseExtractAtoms}=await import('../src/core/cycle/extract-atoms');
+  const {runPhaseCaptureEntities}=await import('../src/core/cycle/capture-entities');
+  for (const shared of [false,true]) {
+  const sourceId=shared?'dream3-quality':'dream3-control';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  const quote='明川项目由林宁负责验收。';
+  const body=quote+'项目评审后决定，先保存原始验收材料，再由使用部门交叉核对，避免只看指标就宣布成功。'.repeat(32);
+  const slug='notes/meeting';
+  await engine.putPage(slug,{type:'note',title:'项目会议',compiled_truth:body},{sourceId});
+  const evidence=new RoundEvidence();
+  const roundWork={prioritySlugs:[slug],evidence:shared?evidence:undefined};
+  let calls=0;
+  const extracted=await runPhaseExtractAtoms(engine,{sourceId,roundWork,_transcripts:[],reuseDuplicateSources:true,requireSourceQuotes:true,
+    _chat:async()=>({text:JSON.stringify([{title:'明川项目的验收责任',body:'林宁负责明川项目验收。',atom_type:'insight',source_quote:quote}]),blocks:[],stopReason:'end' as const,
+      usage:{input_tokens:20,output_tokens:10,cache_creation_tokens:0,cache_read_tokens:0},model:'custom-openai:isolated-capture',providerId:'custom-openai'})});
+  expect(extracted.status).toBe('ok');
+  const links=async()=>engine.executeRaw<{link_type:string}>(`SELECT link_type FROM links l JOIN pages a ON a.id=l.from_page_id JOIN pages b ON b.id=l.to_page_id
+    WHERE a.source_id=$1 AND b.source_id=$1 AND l.link_type IN ('derives_from','evidence_of') ORDER BY link_type`,[sourceId]);
+  expect((await links()).map(x=>x.link_type)).toEqual(['derives_from','evidence_of']);
+  const prompts:string[]=[];
+  const capture=()=>runPhaseCaptureEntities(engine,{sourceId,roundWork,quickEntitiesOnly:true,budget:{ollama:true},handler:async ctx=>{
+    calls++;prompts.push(String(ctx.data.prompt));
+    return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
+  }});
+  const first=await capture();
+  expect(first.details).toMatchObject({planning_body_reads:shared?0:1,shared_source_pages:shared?1:0,shared_quote_count:shared?1:0,pages_processed:1});
+  if(process.env.PMBRAIN_DREAM_BENCH==='1')console.log('DREAM2_EVIDENCE',JSON.stringify({shared,reads:first.details.planning_body_reads,quotes:first.details.shared_quote_count,links:(await links()).length,calls}));
+  expect(prompts[0]).toContain(body);
+  expect(prompts[0]?.includes('已核验引文')).toBe(shared);
+  expect(prompts[0]).not.toContain('林宁负责明川项目验收。');
+  expect((await capture()).details.pages_cached).toBe(1);
+  expect(calls).toBe(1);
+  expect(await links()).toHaveLength(2);
+  expect((await engine.getPage(slug,{sourceId}))?.compiled_truth).toBe(body);
+  await engine.putPage(slug,{type:'note',title:'更新会议',compiled_truth:'负责人待定。'+body.slice(quote.length)},{sourceId});
+  expect((await capture()).details).toMatchObject({planning_body_reads:1,shared_source_pages:0,shared_quote_count:0});
+  expect(prompts.at(-1)).not.toContain(quote);
+  }
+},120000);
+
+test('Dream3 空队列同轮复查有时限，恢复任务与独立调用重新检查',async()=>{
+  const {runCycle}=await import('../src/core/cycle');
+  const scan=spyOn(MinionQueue.prototype,'reconcileOrphanedPrivateQueues');
+  const check=(privateQueueRecovery?:{checkedAt?:number})=>runCycle(engine,{sourceId:'default',brainDir:null,phases:['orphans'],privateQueueRecovery});
+  try {
+    const round:{checkedAt?:number}={};
+    await check(round);
+    await check(round);
+    expect(scan).toHaveBeenCalledTimes(1);
+    round.checkedAt=performance.now()-31_000;
+    await check(round);
+    await check({});
+    await check();
+    expect(scan).toHaveBeenCalledTimes(4);
+  } finally {scan.mockRestore();}
+},60000);
+
+test('Dream3 七阶段任务将已保存的验收依据交给实体识别',async()=>{
+  const sourceId='round-real-entry';
+  const repo=join(home,sourceId);
+  mkdirSync(repo);
+  const quote='明川项目由林宁负责验收。';
+  writeFileSync(join(repo,'meeting.md'),'# 验收会议\n\n'+quote+'\n\n'+'项目评审后决定先保存原始验收材料，再由使用部门交叉核对，避免只看指标就宣布成功。'.repeat(32));
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES ($1,$1,$2)',[sourceId,repo]);
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground});
+  const seen:string[]=[];
+  captureReply=messages=>{
+    if(messages.includes('资料 slug: meeting')){
+      seen.push(messages.includes('已核验引文')?'shared':'raw');
+      return JSON.stringify({entities:[{slug:'projects/mingchuan',title:'明川项目',type:'project',facts:[quote]}],relations:[],no_entities:false});
+    }
+    if(messages.includes('source_quote')||messages.includes('quote_id')){
+      seen.push('atom');
+      return JSON.stringify({atoms:[{title:'验收责任分工',atom_type:'insight',body:'明川项目验收责任人是林宁。',source_quote:quote}]});
+    }
+    return JSON.stringify({entities:[],relations:[],no_entities:true});
+  };
+  try {
+    await runtime.start();
+    const run=await ended(runtime,(await runtime.submitDream({preset:'full',sourceId})).id);
+    const rows=await engine.executeRaw('SELECT a.slug,l.link_type,b.slug AS target FROM links l JOIN pages a ON a.id=l.from_page_id JOIN pages b ON b.id=l.to_page_id WHERE a.source_id=$1 AND b.source_id=$1',[sourceId]);
+    if(process.env.PMBRAIN_DREAM_BENCH==='1')console.log('DREAM2_ENTRY',JSON.stringify({seen,rows,stages:run.product?.deep?.stages.map(s=>[s.id,s.status,s.result])}));
+    expect(run.product?.deep?.stages).toHaveLength(7);
+    expect(run.product?.deep?.stages.every(s=>s.status==='completed')).toBe(true);
+    expect(seen).toEqual(['atom','shared']);
+    const atom=rows.find(row=>row.link_type==='evidence_of'&&row.slug==='meeting')?.target;
+    expect(atom).toMatch(/^atoms\//);
+    expect(rows.some(row=>row.link_type==='derives_from'&&row.slug===atom&&row.target==='meeting')).toBe(true);
+    for (const [from,to] of [['projects/mingchuan','meeting'],['meeting','projects/mingchuan']]){
+      expect(rows.some(row=>row.slug===from&&row.target===to&&row.link_type==='mentions')).toBe(true);
+    }
+  } finally {captureReply=undefined;await runtime.close();}
+},180000);
+
+test('Dream4 路径差集只返回同库缺件和新增，保留手工页面与重名文件',async()=>{
+  const {syncPathDelta}=await import('../src/commands/sync');
+  const sourceId='path-delta';
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  for(const id of [sourceId,'default'])for(const slug of ['keep','other','manual','old']) {
+    await engine.putPage(slug,{type:'note',title:slug,compiled_truth:slug},{sourceId:id});
+    if(slug!=='manual')await engine.executeRaw('UPDATE pages SET source_path=$1 WHERE source_id=$2 AND slug=$3',['笔记\\'+slug+'.md',id,slug]);
+  }
+  const files=['笔记/keep.md','笔记/other.md','笔记/old.md','新建/keep.md','笔记/OLD.md'];
+  for(let mask=0;mask<32;mask++){
+    const present=files.filter((_,i)=>mask&(1<<i));
+    const delta=await syncPathDelta(engine,sourceId,new Set(present));
+    expect(delta.added).toEqual(present.filter(path=>!files.slice(0,3).includes(path)));
+    expect(delta.missing.map(row=>row.slug).sort()).toEqual(['keep','old','other'].filter(slug=>!present.includes('笔记/'+slug+'.md')));
+  }
+},60000);
+
+test('Dream4 全部剩余文件未变时，真实删除仍要结算，后续空轮不重复改库',async()=>{
+  const sourceId='dream4-missing';
+  const repo=join(home,sourceId);
+  mkdirSync(repo);
+  for(const slug of ['keep','gone'])writeFileSync(join(repo,slug+'.md'),'# '+slug+'\n\n'+slug+' 这是隔离资料。');
+  await engine.executeRaw('INSERT INTO sources(id,name,local_path) VALUES ($1,$1,$2)',[sourceId,repo]);
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground});
+  await runtime.start();
+  try{
+    await ended(runtime,(await runtime.submitDream({preset:'quick',sourceId})).id);
+    expect(await engine.getPage('gone',{sourceId})).toBeTruthy();
+    unlinkSync(join(repo,'gone.md'));
+    const run=async()=>ended(runtime,(await runtime.submitDream({preset:'full',sourceId})).id);
+    const after=await run();
+    expect(after.product?.deep?.scan.unchanged).toBe(1);
+    expect(await engine.getPage('gone',{sourceId})).toBeFalsy();
+    const read=()=>engine.executeRaw('SELECT slug,knowledge_revision FROM pages WHERE source_id=$1 AND deleted_at IS NULL ORDER BY slug',[sourceId]);
+    const before=await read();
+    expect(before.map(row=>row.slug)).toContain('keep');
+    const count=localRequests;
+    const noop=await run();
+    expect(noop.product?.deep?.stages).toHaveLength(7);
+    expect(localRequests).toBe(count);
+    expect(await read()).toEqual(before);
+    expect((await runtime.files(noop.id))?.rows??[]).toHaveLength(0);
+  }finally{await runtime.close();}
+},180000);
+
+test('内存保护在同步回执后释放线程，恢复后同一任务续跑且不重复导入',async()=>{
+  const repo=join(home,'memory-pressure');mkdirSync(repo);
+  writeFileSync(join(repo,'proof.md'),'# 断点验收\n\n保留这份已提交的原文。');
+  await engine.executeRaw("INSERT INTO sources(id,name,local_path,config) VALUES ('pressure-proof','内存保护验收',$1,'{}'::jsonb)",[repo]);
+  let free=12*1024**3;
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground,memoryBytes:()=>1024**3,availableMemoryBytes:()=>free,totalMemoryBytes:()=>32*1024**3,rssCheckIntervalMs:50});
+  await runtime.start();
+  try{
+    const run=await runtime.submitDream({preset:'full',sourceId:'pressure-proof',maxPages:1});
+    const id=Number(run.id.slice(5));
+    const deadline=Date.now()+45000;
+    let triggered=false;
+    while(Date.now()<deadline){
+      const [row]=await engine.executeRaw<any>("SELECT status,error_text,data->'task'->'input'->'checkpoint'->'phases'->'pressure-proof' AS phases FROM minion_jobs WHERE id=$1",[id]);
+      if(!['active','waiting','delayed','waiting-children'].includes(row.status))throw Error(JSON.stringify(row).slice(0,300));
+      if(row.status==='active'&&row.phases?.some((p:any)=>p.phase==='sync')&&(runtime as any).executions.has(id)){
+        expect(runtime.canScheduleLibrarySync()).toBe(false);
+        free=236*1024**2;
+        (runtime as any).checkMemory();
+        triggered=true;break;
+      }
+      await Bun.sleep(25);
+    }
+    expect(triggered).toBe(true);
+    while(Date.now()<deadline&&(runtime as any).executions.size)await Bun.sleep(100);
+    await Bun.sleep(500);
+    const [held]=await engine.executeRaw<any>('SELECT status,lock_token,data FROM minion_jobs WHERE id=$1',[id]);
+    expect(held.status).toBe('delayed');
+    expect(held.lock_token).toBeNull();
+    expect(held.data.task.input.checkpoint.phases['pressure-proof'].some((p:any)=>p.phase==='sync')).toBe(true);
+    expect((runtime as any).idleMaintenanceThreads.length+(runtime as any).idleFileThreads.length).toBe(0);
+    expect(runtime.canScheduleLibrarySync()).toBe(false);
+    const before=await engine.executeRaw("SELECT id,updated_at FROM pages WHERE source_id='pressure-proof' AND slug='proof'");
+    expect(before).toHaveLength(1);
+    free=12*1024**3;
+    await Bun.sleep(300);
+    expect(runtime.canScheduleLibrarySync()).toBe(false);
+    const result=await ended(runtime,run.id);
+    expect(result.status,result.error??'').toBe('completed');
+    expect(await engine.executeRaw("SELECT id,updated_at FROM pages WHERE source_id='pressure-proof' AND slug='proof'")).toEqual(before);
+    expect(runtime.canScheduleLibrarySync()).toBe(true);
+  }finally{await runtime.close();}
+},100000);
+
+test('内存保护遇到未结算请求保留费用和人工暂停，恢复后目录任务按原 ID 继续',async()=>{
+  const repo=join(home,'pressure-folder');mkdirSync(repo);
+  writeFileSync(join(repo,'pressure-note.md'),'# 来源隔离\n\n用于验证目录同步。');
+  await engine.executeRaw(`INSERT INTO sources(id,name,local_path,config) VALUES ('pressure-folder','低内存目录',$1,'{"library_auto_sync":true}'::jsonb)`,[repo]);
+  const runtime=new ProductTaskRuntime(engine,{background:idleBackground,memoryBytes:()=>1024**3,availableMemoryBytes:()=>12*1024**3,totalMemoryBytes:()=>32*1024**3,rssCheckIntervalMs:100});
+  await runtime.start();
+  try{
+    const run=await runtime.submitDream({preset:'full',sourceId:'pressure-folder',maxPages:1});
+    const id=Number(run.id.slice(5));
+    const wait=async(check:()=>boolean)=>{const deadline=Date.now()+20000;while(!check()&&Date.now()<deadline)await Bun.sleep(10);expect(check()).toBe(true);};
+    const active=(id:number)=>(runtime as any).executions.has(id);
+    await wait(()=>active(id));
+    const sync=await runtime.submitSync('pressure-folder');
+    const folder=Number(sync.id.slice(5));
+    await Bun.sleep(250);
+    expect(active(folder)).toBe(false);
+    await engine.executeRaw(`UPDATE minion_jobs SET data=jsonb_set(data,'{taskBudget}','{"reservedCny":1,"capCny":20,"spentCny":0,"usdToCny":7,"reservations":{"proof":1}}'::jsonb) WHERE id=$1`,[id]);
+    runtime.stopForResourcePressure('内存不足');
+    runtime.stopForResourcePressure('内存不足');
+    await wait(()=>!active(id));
+    await Bun.sleep(600);
+    const state=async()=> (await engine.executeRaw<any>("SELECT status,data#>>'{taskBudget,reservedCny}' AS cost FROM minion_jobs WHERE id=$1",[id]))[0];
+    expect(await state()).toEqual({status:'paused',cost:'1'});
+    await runtime.adjustResourcePressure(false);
+    await wait(()=>active(folder));
+    runtime.stopForResourcePressure('目录同步中内存不足');
+    await wait(()=>!active(folder));
+    await Bun.sleep(600);
+    expect((await engine.executeRaw<any>('SELECT status FROM minion_jobs WHERE id=$1',[folder]))[0].status).toBe('delayed');
+    await runtime.adjustResourcePressure(false);
+    const done=await ended(runtime,sync.id);
+    expect(done.status,done.error??'').toBe('completed');
+    expect(await state()).toEqual({status:'paused',cost:'1'});
+    expect(await engine.executeRaw("SELECT id FROM pages WHERE source_id='pressure-folder' AND slug='pressure-note'")).toHaveLength(1);
+  }finally{await runtime.close();}
+},100000);
+
+test('低内存分批缩小实体原文读取窗口，九份输入和复跑回执保持一致',async()=>{
+  const {runPhaseCaptureEntities}=await import('../src/core/cycle/capture-entities');
+  for(const constrained of [false,true]){
+    const sourceId=constrained?'small-capture':'normal-capture';
+    await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+    const slugs=Array.from({length:9},(_,i)=>'notes/proof-'+i);
+    for(const [i,slug] of slugs.entries())await engine.putPage(slug,{type:'note',title:'验收记录'+i,compiled_truth:'第'+i+'份验收原始材料，由业务负责人逐条复核本项目的资料。'.repeat(24)},{sourceId});
+    const prompts:string[]=[];
+    const capture=()=>runPhaseCaptureEntities(engine,{sourceId,roundWork:{prioritySlugs:slugs},quickEntitiesOnly:true,budget:{ollama:true},batchSize:32,
+      memoryConstrained:()=>constrained,getConcurrency:()=>constrained?1:4,handler:async ctx=>{
+        prompts.push(String(ctx.data.prompt));
+        return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
+      }});
+    const result=await capture();
+    expect(result.details).toMatchObject({planning_body_reads:constrained?3:1,pages_processed:9});
+    for(const slug of slugs)expect(prompts.filter(prompt=>prompt.includes(slug))).toHaveLength(1);
+    expect((await capture()).details.pages_cached).toBe(9);
+    expect(prompts).toHaveLength(9);
   }
 },120000);

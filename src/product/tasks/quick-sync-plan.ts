@@ -15,7 +15,8 @@ const LOG_BATCH = 32;
 
 type ScanLogLine =
   | { type: 'plan'; sourceId: string; root: string; paths: string[] }
-  | { type: 'file'; sourceId: string; unchanged: boolean; file: SyncFileInput }
+  | { type: 'file'; sourceId: string; unchanged: true; file: Pick<SyncFileInput,'path'> }
+  | { type: 'file'; sourceId: string; unchanged: false; file: SyncFileInput }
   | { type: 'nextRound'; sourceId: string; path: string };
 
 export class QuickSyncPlan {
@@ -129,7 +130,10 @@ export class QuickSyncPlan {
     if (!this.markChecked(this.sourceId, file.path)) return;
     if (unchanged) plan.unchanged++;
     else plan.entries.push({ ...file, scanValidated: true });
-    this.logBuffer.push(JSON.stringify({ type: 'file', sourceId: this.sourceId, unchanged, file: unchanged ? file : plan.entries.at(-1)! } satisfies ScanLogLine));
+    const line: ScanLogLine = unchanged
+      ? { type: 'file', sourceId: this.sourceId, unchanged: true, file: { path: file.path } }
+      : { type: 'file', sourceId: this.sourceId, unchanged: false, file: plan.entries.at(-1)! };
+    this.logBuffer.push(JSON.stringify(line));
     if (this.logBuffer.length >= LOG_BATCH) await this.flushLog();
     this.notify(this.scan(false));
   }

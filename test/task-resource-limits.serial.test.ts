@@ -659,3 +659,17 @@ test('磁盘空间不足仍然停止整批，不会把后面的资料记成已�
   expect(await engine.getPage('disk-a')).toBeNull();
   expect(await engine.getPage('disk-b')).toBeNull();
 }, 60000);
+
+test('任务列表不传输断点原文，展示与完整记录一致，详情仍能续跑',async()=>{
+  const {toRun}=await import('../src/product/tasks/run-presentation');
+  const queue=new MinionQueue(engine);
+  const body='a'.repeat(874320);
+  const job=await queue.add('history-proof',{kind:'dream_full',trigger:'manual',relations:{proof:true},gitResults:{one:{status:'ok'}},task:{type:'dream',input:{preset:'full',checkpoint:{quickSync:body}}}},{queue:'history-proof'});
+  const [full]=await queue.getJobs({queue:'history-proof'});
+  const [summary]=await queue.getJobs({queue:'history-proof',taskSummary:true});
+  expect(toRun(summary)).toEqual(toRun(full));
+  const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
+  expect(bytes(summary)).toBeLessThan(bytes(full)/100);
+  expect((await queue.getJob(job.id))?.data).toEqual(full.data);
+  console.log('HISTORY_BYTES',bytes(full),bytes(summary));
+});

@@ -2352,17 +2352,31 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
   };
 }
 
+export async function syncPathDelta(engine: BrainEngine, sourceId: string, paths: Set<string>) {
+  type Missing = { id: number; slug: string; source_path: string; content_hash: string; raw_hash: string | null };
+  const rows = await engine.executeRaw<(Missing & { added: null }) | { added: string }>(
+    `SELECT p.id, p.slug, p.source_path, p.content_hash, p.frontmatter->>'raw_sha256' AS raw_hash, f.path AS added
+       FROM (SELECT id, slug, source_path, content_hash, frontmatter FROM pages
+             WHERE source_id=$1 AND source_path IS NOT NULL AND deleted_at IS NULL) p
+       FULL JOIN unnest($2::text[]) AS f(path) ON replace(p.source_path,chr(92),'/')=f.path
+       WHERE p.id IS NULL OR f.path IS NULL`, [sourceId, [...paths]]);
+  const missing: Missing[] = [];
+  const added = new Set<string>();
+  for (const row of rows) {
+    if (row.added === null) missing.push(row);
+    else added.add(row.added);
+  }
+  return { missing, added: [...paths].filter(path => added.has(path)) };
+}
+
 async function reconcileQuickRenames(engine: BrainEngine, root: string, paths: Set<string>, opts: SyncOpts): Promise<string[]> {
   if (!opts.localPathOnly || !opts.sourceId) return [];
   const sourceId = opts.sourceId;
-  const rows = await engine.executeRaw<{ id: number; slug: string; source_path: string; content_hash: string; raw_hash: string | null }>(
-    "SELECT id,slug,source_path,content_hash,frontmatter->>'raw_sha256' AS raw_hash FROM pages WHERE source_id=$1 AND source_path IS NOT NULL AND deleted_at IS NULL", [sourceId]);
-  const known = new Set(rows.map(row => row.source_path.replace(/\\/g, '/')));
-  let missing = rows.filter(row => !paths.has(row.source_path.replace(/\\/g, '/')) && unsyncableReason(row.source_path.replace(/\\/g, '/'), {
+  const { missing: absent, added } = await syncPathDelta(engine, sourceId, paths);
+  let missing = absent.filter(row => unsyncableReason(row.source_path.replace(/\\/g, '/'), {
     strategy: opts.strategy, includeOffice: opts.includeOffice, includeImages: opts.includeImages,
     exclude: opts.exclude, excludePathPattern: opts.excludePathPattern,
   }) === null);
-  const added = [...paths].filter(path => !known.has(path));
   if (!missing.length || !added.length) return [];
   const canReconcileMissing = opts.fileRuntime?.canReconcileMissing;
   if (canReconcileMissing) {
@@ -2721,8 +2735,10 @@ async function performFullSync(
     reconcileProgress.heartbeat('正在扫描已有页面');
     const rows = await engine.executeRaw<{ slug: string; source_path: string }>(
       `SELECT slug, source_path FROM pages
-       WHERE source_id = $1 AND source_path IS NOT NULL AND deleted_at IS NULL`,
-      [sid],
+       WHERE source_id = $1 AND source_path IS NOT NULL AND deleted_at IS NULL
+         AND NOT EXISTS (SELECT FROM unnest($2::text[]) AS scanned(path)
+           WHERE scanned.path=replace(pages.source_path,chr(92),'/'))`,
+      [sid, [...authoritativePaths]],
     );
     let stale = rows.filter(row => {
       const path = row.source_path.replace(/\\/g, '/');

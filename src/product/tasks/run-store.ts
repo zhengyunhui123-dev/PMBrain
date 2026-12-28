@@ -76,7 +76,7 @@ export class TaskRunStore {
 
   async historyJobs() {
     const [ordinary, ocr] = await Promise.all([
-      this.queue.getJobs({ queue: PRODUCT_TASK_QUEUE, name: TASK_NAME, limit: 100 }),
+      this.queue.getJobs({ queue: PRODUCT_TASK_QUEUE, name: TASK_NAME, limit: 100, taskSummary:true }),
       this.queue.getJobs({ queue: DOCUMENT_OCR_QUEUE, name: DOCUMENT_OCR_TASK, limit: 20 }),
     ]);
     return this.refreshOcrProgress([...ordinary, ...ocr].sort((a, b) => b.created_at.getTime() - a.created_at.getTime()));

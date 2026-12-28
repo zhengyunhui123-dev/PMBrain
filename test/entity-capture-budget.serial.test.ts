@@ -1061,10 +1061,44 @@ test('深度实体跨过120分块后继续到本轮结束，再跑复用全部�
       return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
     },
   })).phases.find(p=>p.phase==='capture_entities')!;
+  const started=performance.now();
   const first=await run();
+  const written=performance.now();
   expect(first.details).toMatchObject({pages_processed:123,round_fresh_processed:1,round_older_processed:122,round_remaining:0,chunks_submitted:123});
   expect(new Set(calls).size).toBe(123);
+  expect(first.details).toMatchObject({planning_body_reads:4,manifests_published:123});
   const second=await run();
   expect(second.details).toMatchObject({pages_remaining:0,chunks_submitted:0});
   expect(calls).toHaveLength(123);
+  if(process.env.PMBRAIN_DREAM_BENCH==='1')console.log('DREAM2_ENTITY',JSON.stringify({firstMs:Math.round(written-started),reuseMs:Math.round(performance.now()-written),calls:calls.length,cached:second.details.pages_cached}));
 },300000);
+
+test('Dream2 单分块窗口持续新增时仍轮到历史资料，失败不饿死后项也不丢失',async()=>{
+  const older=['notes/older-1','notes/older-2'];
+  const fresh=Array.from({length:9},(_,i)=>'notes/fresh-'+i);
+  for(const slug of [...older,...fresh])await note(slug,'资料独立记录及处理范围 '+slug);
+  const calls:string[]=[];
+  let reject=true;
+  const run=(limited:boolean)=>runPhaseCaptureEntities(engine,{
+    sourceId:'vault',roundWork:{prioritySlugs:fresh},quickEntitiesOnly:true,budget:{ollama:true},
+    window:limited?{maxChunks:1,maxDurationMs:60000}:undefined,
+    handler:async ctx=>{
+      const slug=(ctx.data.ingest_context as {slug:string}).slug;
+      calls.push(slug);
+      if(reject&&slug===older[0])throw new UnrecoverableError('ingest invalid JSON');
+      return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
+    },
+  });
+  for(let i=0;i<10;i++){
+    const result=await run(true);
+    expect(calls).toHaveLength(i+1);
+    expect(result.details.pages_remaining).toBe(11-calls.filter(x=>x!==older[0]).length);
+  }
+  expect(calls).toEqual([...fresh.slice(0,4),older[0],...fresh.slice(4,8),older[1]]);
+  reject=false;
+  const final=await run(false);
+  expect(final.details.pages_remaining).toBe(0);
+  expect(calls.slice(10).sort()).toEqual([fresh[8]!,older[0]!].sort());
+  expect((await run(false)).details.pages_cached).toBe(11);
+  expect(calls).toHaveLength(12);
+},120000);

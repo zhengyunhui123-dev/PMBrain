@@ -167,6 +167,18 @@ function dreamConceptEvidence(frontmatter: Record<string, unknown>): Array<{ sou
   return refs;
 }
 
+function conceptEvidenceIndexes(group: AtomGroup, baseline?: Record<string, unknown>): number[] {
+  const refs = group.atomRefs;
+  const fallback = citedAtomIndexes(refs.length, refs.map(ref => ref.source_id));
+  if (!baseline || baseline.mention_count !== refs.length) return fallback;
+  const previous = dreamConceptEvidence(baseline);
+  if (!previous || previous.length !== fallback.length) return fallback;
+  const indexes = previous.map(item => refs.findIndex(ref => ref.slug === item.slug && ref.source_id === item.source_id));
+  if (indexes.includes(-1) || new Set(indexes).size !== indexes.length) return fallback;
+  if (new Set(previous.map(item => item.source_id)).size !== new Set(fallback.map(i => refs[i]!.source_id)).size) return fallback;
+  return indexes;
+}
+
 async function markUnsupportedConcepts(
   engine: BrainEngine,
   sourceId: string,
@@ -254,6 +266,21 @@ Output ONLY the summary paragraph (3-5 sentences). No headers, no JSON,
 no preamble. Use the language of the source evidence. Synthesize what
 the atoms collectively SAY about the concept; don't enumerate the atoms.`;
 
+type ConceptEvidenceRow = {
+  slug: string;
+  source_id: string;
+  title: string;
+  compiled_truth: string;
+  frontmatter: { concepts?: string[]; imported_from?: string };
+  id:number;
+  knowledge_revision:string;
+  updated_at:string|Date;
+};
+
+function evidenceSnapshot(row: ConceptEvidenceRow) {
+  return JSON.stringify([row.id,row.source_id,row.slug,row.knowledge_revision,row.title,row.compiled_truth,row.frontmatter]);
+}
+
 export async function runPhaseSynthesizeConcepts(
   engine: BrainEngine,
   opts: SynthesizeConceptsOpts = {},
@@ -262,7 +289,7 @@ export async function runPhaseSynthesizeConcepts(
   const chat = opts._chat ?? gatewayChat;
   const resolvedModel = await resolveDreamModel(engine, { phase: 'synthesize_concepts' });
   const modelDetails = dreamModelDetails(resolvedModel, 'single_chat');
-  const evidenceSnapshots=new Map<string,string>();
+  const evidenceSnapshots = new Map<string, ConceptEvidenceRow>();
   const touchedConcepts=new Set<string>();
   const freshAtoms = new Set<string>();
   const prioritySlugs = new Set(opts.roundWork?.prioritySlugs);
@@ -271,27 +298,20 @@ export async function runPhaseSynthesizeConcepts(
   let atoms = opts._atoms ?? [];
   if (atoms.length === 0 && opts._atoms === undefined) {
     try {
-      const rows = await engine.executeRaw<{
-        slug: string;
-        source_id: string;
-        title: string;
-        compiled_truth: string;
-        frontmatter: { concepts?: string[]; imported_from?: string };
-        id:number;
-        knowledge_revision:string;
-        updated_at:string|Date;
-      }>(
-        `SELECT id, knowledge_revision, updated_at, slug, source_id, title, compiled_truth, frontmatter
+      const rows = await engine.executeRaw<ConceptEvidenceRow>(
+        `SELECT pages.id, pages.knowledge_revision, pages.updated_at, pages.slug, pages.source_id,
+                pages.title, pages.compiled_truth, pages.frontmatter
            FROM pages
-          WHERE type = 'atom'
-            AND deleted_at IS NULL
-            AND (frontmatter->>'imported_from') IS NULL
-            AND COALESCE(frontmatter->>'visibility','world')<>'private' AND COALESCE(frontmatter->>'private','false')<>'true'
-            AND EXISTS (SELECT 1 FROM sources s WHERE s.id=pages.source_id AND s.archived=false)
-            AND (frontmatter->>'source_slug' IS NULL OR EXISTS (
-              SELECT 1 FROM pages origin WHERE origin.source_id=pages.source_id AND origin.slug=pages.frontmatter->>'source_slug'
-                AND origin.deleted_at IS NULL AND COALESCE(origin.frontmatter->>'visibility','world')<>'private'
-                AND COALESCE(origin.frontmatter->>'private','false')<>'true'
+           JOIN sources s ON s.id=pages.source_id AND s.archived=false
+           LEFT JOIN pages origin ON origin.source_id=pages.source_id AND origin.slug=pages.frontmatter->>'source_slug'
+             AND origin.deleted_at IS NULL AND COALESCE(origin.frontmatter->>'visibility','world')<>'private'
+             AND COALESCE(origin.frontmatter->>'private','false')<>'true'
+          WHERE pages.type='atom' AND pages.deleted_at IS NULL
+            AND ($1::text IS NULL OR pages.source_id=$1)
+            AND pages.frontmatter->>'imported_from' IS NULL
+            AND jsonb_typeof(pages.frontmatter->'concepts')='array' AND pages.frontmatter->'concepts'->0 IS NOT NULL
+            AND COALESCE(pages.frontmatter->>'visibility','world')<>'private' AND COALESCE(pages.frontmatter->>'private','false')<>'true'
+            AND (pages.frontmatter->>'source_slug' IS NULL OR (origin.id IS NOT NULL
                 AND (pages.frontmatter->>'source_hash' IS NULL OR substring(origin.content_hash from 1 for 16)=pages.frontmatter->>'source_hash'
                   OR (pages.frontmatter->>'source_hash' ~ '^[a-f0-9]{16}:w(0|[1-9][0-9]*)$'
                     AND left(pages.frontmatter->>'source_hash',16)=left(origin.content_hash,16)
@@ -302,18 +322,18 @@ export async function runPhaseSynthesizeConcepts(
                       AND evidence.to_page_id=origin.id AND evidence.origin_page_id=pages.id
                       AND evidence.link_type='derives_from' AND evidence.link_source='frontmatter'
                       AND evidence.origin_field='source_slug')))
-            ) OR EXISTS (
-              SELECT 1 FROM links l JOIN pages origin ON origin.id=l.to_page_id
-              WHERE l.from_page_id=pages.id AND l.link_type='derives_from' AND l.link_source='concept-provenance'
-                AND l.origin_field='duplicate_source' AND l.origin_page_id=origin.id AND l.context=origin.content_hash
-                AND origin.source_id=pages.source_id AND origin.deleted_at IS NULL
-                AND COALESCE(origin.frontmatter->>'visibility','world')<>'private' AND COALESCE(origin.frontmatter->>'private','false')<>'true'
+            ) OR (pages.id,pages.source_id) IN (
+              SELECT l.from_page_id, alternate.source_id FROM links l JOIN pages alternate ON alternate.id=l.to_page_id
+              WHERE l.link_type='derives_from' AND l.link_source='concept-provenance'
+                AND l.origin_field='duplicate_source' AND l.origin_page_id=alternate.id AND l.context=alternate.content_hash
+                AND ($1::text IS NULL OR alternate.source_id=$1) AND alternate.deleted_at IS NULL
+                AND COALESCE(alternate.frontmatter->>'visibility','world')<>'private' AND COALESCE(alternate.frontmatter->>'private','false')<>'true'
             ))
-            AND ($1::text IS NULL OR source_id = $1)`,
+          ORDER BY pages.id`,
         [opts.sourceId ?? null],
       );
-      for(const row of rows)evidenceSnapshots.set(`${row.source_id}:${row.slug}`,JSON.stringify([row.id,row.knowledge_revision,row.title,row.compiled_truth,row.frontmatter]));
       for (const row of rows) {
+        evidenceSnapshots.set(JSON.stringify([row.source_id,row.slug]),row);
         const origin = (row.frontmatter as { source_slug?: string }).source_slug;
         if (prioritySlugs.has(row.slug) || (origin && prioritySlugs.has(origin))) freshAtoms.add(`${row.source_id}:${row.slug}`);
       }
@@ -494,14 +514,14 @@ export async function runPhaseSynthesizeConcepts(
     const outputSlug = validateSlug(`concepts/${title}`);
     const outputSourceId=opts.sourceId??'default';
     const baseline=await engine.getPage(outputSlug,{sourceId:outputSourceId});
-    const cited = citedAtomIndexes(group.atomRefs.length, group.atomRefs.map(ref => ref.source_id)).map(index => ({
+    const cited = conceptEvidenceIndexes(group, baseline?.frontmatter).map(index => ({
       slug: group.atomRefs[index]!.slug,
       source_id: group.atomRefs[index]!.source_id,
       title: group.atomTitles[index] ?? '',
       body: group.atomBodies[index] ?? '',
     }));
     const membersHash=createHash('sha256').update(JSON.stringify(['dream-concept-v2',group.tier,cited.map(item => [item.source_id, item.slug, item.title, item.body]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))])).digest('hex');
-    if(baseline?.frontmatter.pmbrain_concept_members_hash===membersHash&&baseline.frontmatter.pmbrain_concept_complete!==false){cachedConcepts++;continue;}
+    if(baseline?.frontmatter.pmbrain_concept_members_hash===membersHash&&baseline.frontmatter.mention_count===group.atomRefs.length&&baseline.frontmatter.pmbrain_concept_complete!==false){cachedConcepts++;continue;}
     const retryKey=`dream.concepts.retry.${createHash('sha256').update(JSON.stringify([outputSourceId,outputSlug])).digest('hex')}`;
     const retryHash=createHash('sha256').update(JSON.stringify([membersHash,resolvedModel.model])).digest('hex');
     let retry:{hash?:string;attempts?:number}={};
@@ -617,11 +637,22 @@ export async function runPhaseSynthesizeConcepts(
         { type: 'concept', title: baseline?.title??title.replace(/-/g, ' '), tags: baseline?await engine.getTags(outputSlug,{sourceId:outputSourceId}):[] },
       );
       await engine.transaction(async tx=>{
-      for(const ref of cited){
-        const snapshot=evidenceSnapshots.get(`${ref.source_id}:${ref.slug}`);
-        if(snapshot===undefined)continue;
-        const [currentAtom]=await tx.executeRaw<{id:number;knowledge_revision:string;title:string;compiled_truth:string;frontmatter:unknown}>("SELECT id,knowledge_revision,title,compiled_truth,frontmatter FROM pages WHERE source_id=$1 AND slug=$2 AND deleted_at IS NULL FOR SHARE",[ref.source_id,ref.slug]);
-        if(!currentAtom||JSON.stringify([currentAtom.id,currentAtom.knowledge_revision,currentAtom.title,currentAtom.compiled_truth,currentAtom.frontmatter])!==snapshot)throw new Error('concept_evidence_conflict: atom changed during synthesis');
+      const expected = cited.flatMap(ref => {
+        const previous = evidenceSnapshots.get(JSON.stringify([ref.source_id,ref.slug]));
+        return previous ? [previous] : [];
+      });
+      if (expected.length) {
+        const currentRows = await tx.executeRaw<ConceptEvidenceRow>(
+          `SELECT id,source_id,slug,knowledge_revision,updated_at,title,compiled_truth,frontmatter FROM pages
+            WHERE id=ANY($1::int[]) AND deleted_at IS NULL ORDER BY id FOR SHARE`,
+          [expected.map(row => row.id)],
+        );
+        const actual = new Map(currentRows.map(row => [row.id, row]));
+        for (const row of expected) {
+          const current = actual.get(row.id);
+          if (!current || evidenceSnapshot(current) !== evidenceSnapshot(row))
+            throw new Error('concept_evidence_conflict: atom changed during synthesis');
+        }
       }
       await tx.executeRaw('SELECT id FROM pages WHERE source_id=$1 AND slug=$2 FOR UPDATE',[outputSourceId,outputSlug]);
       const current=await tx.getPage(outputSlug,{sourceId:outputSourceId});

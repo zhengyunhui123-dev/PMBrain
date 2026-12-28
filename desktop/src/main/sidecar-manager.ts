@@ -447,7 +447,7 @@ export class SidecarManager {
     }
     if(!sample)return;
     if(action==='drain'){
-      const reason=`资源保护：${message}，已停止后台任务，普通服务继续运行。`;
+      const reason=`资源保护：${message}，已暂停领取后台任务，普通服务继续运行。内存恢复后，可安全续跑的任务会自动继续。`;
       await this.adminRequest('/admin/api/console/resource-stop',{method:'POST',body:JSON.stringify({message:reason}),signal:AbortSignal.timeout(5000)});
       this.options.logger.write('desktop',reason);return;
     }

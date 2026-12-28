@@ -415,6 +415,7 @@ export class MinionQueue {
     name?: string;
     limit?: number;
     offset?: number;
+    taskSummary?: boolean;
   }): Promise<MinionJob[]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -437,8 +438,12 @@ export class MinionQueue {
     const limit = opts?.limit ?? 50;
     const offset = opts?.offset ?? 0;
 
+    const fields=opts?.taskSummary
+      ? `id,name,queue,status,created_at,updated_at,started_at,finished_at,result,progress,error_text,
+        ((data #- '{task,input,checkpoint}') #- '{task,input,knowledgeCheckpoint}') - 'gitFiles' AS data`
+      : '*';
     const rows = await this.engine.executeRaw<Record<string, unknown>>(
-      `SELECT * FROM minion_jobs ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx}`,
+      `SELECT ${fields} FROM minion_jobs ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx}`,
       [...params, limit, offset]
     );
     return rows.map(rowToMinionJob);

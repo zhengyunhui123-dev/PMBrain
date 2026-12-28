@@ -471,6 +471,10 @@ export class MinionWorker extends EventEmitter {
 
     try {
       while (this.running) {
+        if(this.claimsSuspended){
+          await new Promise(resolve=>setTimeout(resolve,this.opts.pollInterval));
+          continue;
+        }
         // Promote delayed jobs
         try {
           await this.queue.promoteDelayed();
@@ -616,6 +620,12 @@ export class MinionWorker extends EventEmitter {
   /** Stop the worker gracefully. */
   stop(): void {
     this.running = false;
+  }
+
+  private claimsSuspended=false;
+
+  suspendClaims(suspended:boolean):void{
+    this.claimsSuspended=suspended;
   }
 
   setConcurrency(concurrency:number):void{
