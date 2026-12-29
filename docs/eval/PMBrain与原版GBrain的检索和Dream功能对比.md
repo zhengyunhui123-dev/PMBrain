@@ -1,5 +1,23 @@
 # PMBrain 与原版 GBrain 的检索和 Dream 功能对比
 
+## 1.6.73 项目改期后，下一次提问能否得到新答案
+
+2026-12-29 对照 [GBrain 0.60.894.0 源码](https://github.com/garrytan/gbrain/tree/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05)。范围为会话恢复、事实出处和增量投递。上游依据为源码和测试定义，未对两套产品运行同题模型评测。
+
+| 用户场景 | GBrain 依据 | PMBrain 1.6.73 结果与边界 |
+|---|---|---|
+| 昨天约定周五，今天改到周一。下次提问时要知道依据 | [事实追溯测试](https://github.com/garrytan/gbrain/blob/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05/test/context-pack-fact-traceability.test.ts) | 已有事实替换和历史查询。现在 context_pack、delta 和 recall 可按同一个 fact_id 核对事实，并返回脱敏的 provenance。来源标签可能只是录入渠道，不能当作原文引文。 |
+| 大量资料一起更新，助手能否读到最后一条 | [双游标](https://github.com/garrytan/gbrain/blob/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05/src/core/context/delta-cursor.ts) | 页面和事实各有独立进度，现已保留微秒精度。会话按 Source 和客户端隔离。未引入上游无状态游标或迟提交保护。 |
+| 上下文压缩后还能否接着处理同一项目 | [会话状态](https://github.com/garrytan/gbrain/blob/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05/src/core/context/session-state.ts) | 在已有的最多 20 条链接里核验当前标题和权限，再按主题筛选，文本最多列出 10 条。无效链接不占名额。 |
+
+### 后续优先级与验收条件
+
+1. 先查项目页之后的新证据。上游有[较新提及测试](https://github.com/garrytan/gbrain/blob/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05/test/context-pack-newer-mentions.test.ts)。PMBrain 当前会话入口仍可能遗漏只写进新纪要、尚未提炼成事实的改期。验收时保留旧项目页，随后导入更正纪要，首次追问应给出两者日期和可访问出处。仅被提及不能自动推翻原决定。同步验证私有、跨库、转载与撤回。
+2. 让用户从回答定位到原文。用事实编号回查源页和证据位置，核对权限与版本后展示引文。没有可核对原文时只展示实际渠道。用已经改名、删除及换库的来源验收。
+3. 再评估会前简报。上游[主动简报](https://github.com/garrytan/gbrain/blob/7e65f4d1143d9a69b7c2273616bcb42ebb7f6e05/src/core/context/proactive-brief.ts)默认关闭。先用同名客户、取消会议和跨项目承诺验证，要求每条都有日期与证据，无可靠信息时不打扰用户。
+
+定向验收见 `test/context-continuity.serial.test.ts` 和 `test/ambient-memory-journey.serial.test.ts`。覆盖接口返回与模拟写入，不代表已验证 Windows 界面、真实模型回答质量或通过全部发布门。
+
 ## 1.6.26 对话记忆质量与有效性
 
 2026-11-30 对照本地 GBrain 0.60.332.0，提交 `104983fe2`。上游建议 `salient`，也支持会保留更多低价值事实的 `all`。上游分别处理显式记忆、后台抽取与召回，整理按实体聚合有效事实。仅凭源码可确定其设计和边界，无法确定它在同一批中文对话里会产出多少低价值记录。

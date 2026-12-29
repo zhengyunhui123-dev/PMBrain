@@ -3,7 +3,7 @@ import type { BrainEngine } from '../engine.ts';
 export const REMOTE_PRIVATE_PAGES_KEY = 'search.remote_private_pages';
 
 export function privatePagesFilterFragment(pageAlias: string): string {
-  return `COALESCE(${pageAlias}.frontmatter->>'visibility', 'world') <> 'private'`;
+  return `(COALESCE(${pageAlias}.frontmatter->>'visibility', 'world') <> 'private' AND COALESCE(${pageAlias}.frontmatter->>'private','false') <> 'true')`;
 }
 
 export function privateTimelineEventFilterFragment(timelineAlias: string): string {
@@ -31,7 +31,8 @@ export function privateProvenanceFilterFragment(factAlias: string): string {
 export function isPrivatePage(frontmatter: unknown): boolean {
   return typeof frontmatter === 'object'
     && frontmatter !== null
-    && (frontmatter as Record<string, unknown>).visibility === 'private';
+    && ((frontmatter as Record<string, unknown>).visibility === 'private'
+      || String((frontmatter as Record<string, unknown>).private) === 'true');
 }
 
 export async function findPrivateOnlySlugs(

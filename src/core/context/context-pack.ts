@@ -1,10 +1,12 @@
 /** Deterministic, Source-scoped context pack and delta assembly. */
+import { redactFindings } from '../secret-scan.ts';
 import type { BrainEngine } from '../engine.ts';
 import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, ambientQueryTopics, ambientTopicMatches } from '../facts/ambient-recall.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
 import { resolveEntitiesToPointers, type ReflexPointer } from './retrieval-reflex.ts';
 import {
+  cursorTimestampSql,
   getSessionContextState,
   upsertSessionContextState,
   type CheckpointLink,
@@ -62,21 +64,22 @@ export async function buildContextPack(
   }
 
   let checkpoints = state?.checkpoint_manifest ?? [];
+  const slugs = [...new Set([...pointers, ...checkpoints].map(row => row.slug))];
+  if (slugs.length) {
+    const rows = await engine.executeRaw<{ slug: string; title: string }>(
+      `SELECT p.slug, p.title FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[])
+       AND ${pageReadFilter('p', { excludePrivate: opts.excludePrivate }, [], true)}`, [opts.sourceId, slugs],
+    );
+    const visible = new Map(rows.map(row => [row.slug, row.title]));
+    pointers = pointers.filter(row => visible.has(row.slug));
+    checkpoints = checkpoints.filter(row => visible.has(row.slug)).map(row => ({
+      ...row, title: (visible.get(row.slug) || row.slug).replace(/\s+/g, ' ').trim().slice(0, 300),
+    }));
+  }
   if (opts.query) {
     const query = opts.query.slice(0, 240);
     pointers = pointers.filter(pointer => ambientTopicMatches(query, pointer.display) || ambientTopicMatches(query, pointer.slug));
     checkpoints = checkpoints.filter(checkpoint => ambientTopicMatches(query, checkpoint.title) || ambientTopicMatches(query, checkpoint.slug));
-  }
-  if (opts.excludePrivate) {
-    const slugs = [...new Set([...pointers.map(row => row.slug), ...checkpoints.slice(0, 10).map(row => row.slug)])];
-    if (slugs.length) {
-      const visible = new Set((await engine.executeRaw<{ slug: string }>(
-        `SELECT p.slug FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[])
-         AND ${pageReadFilter('p', { excludePrivate: true }, [], true)}`, [opts.sourceId, slugs],
-      )).map(row => row.slug));
-      pointers = pointers.filter(row => visible.has(row.slug));
-      checkpoints = checkpoints.filter(row => visible.has(row.slug));
-    }
   }
   const lines = [DATA_ENVELOPE];
   if (pointers.length > 0) {
@@ -101,6 +104,11 @@ export async function buildContextPack(
   };
 }
 
+function cursorMicros(value: string): number {
+  const digits = value.match(/\.(\d+)/)?.[1] ?? '';
+  return Date.parse(value) * 1000 + Number(digits.padEnd(6, '0').slice(3, 6));
+}
+
 export async function buildContextDelta(
   engine: BrainEngine,
   opts: {
@@ -114,7 +122,7 @@ export async function buildContextDelta(
   session_id: string;
   since: string;
   pages: Array<{ slug: string; title: string; updated_at: string }>;
-  facts: Array<{ id: number; fact: string; entity_slug: string | null; created_at: string }>;
+  facts: Array<{ id: number; fact_id: string; provenance: string; fact: string; entity_slug: string | null; created_at: string }>;
   overflow: boolean;
 }> {
   const state = await getSessionContextState(engine, opts.sourceId, opts.clientId, opts.sessionId);
@@ -128,27 +136,28 @@ export async function buildContextDelta(
     title: string;
     updated_at: string | Date;
   }>(
-    `SELECT slug, title, updated_at
+    `SELECT slug, title, ${cursorTimestampSql('updated_at')}
        FROM pages p
       WHERE source_id = $1 AND ${pageReadFilter('p', { excludePrivate: true }, [], true)}
-        AND (updated_at > $2 OR (updated_at = $2 AND slug > $3))
-      ORDER BY updated_at ASC, slug ASC
+        AND (updated_at > $2::text::timestamptz OR (updated_at = $2::text::timestamptz AND slug > $3))
+      ORDER BY p.updated_at ASC, slug ASC
       LIMIT $4`,
     [opts.sourceId, pageSince, pageSinceSlug, MAX_DELTA_ROWS + 1],
   );
   const factRows = await engine.executeRaw<{
     id: number;
     fact: string;
+    source: string;
     entity_slug: string | null;
     created_at: string | Date;
   }>(
-    `SELECT id, fact, entity_slug, created_at
+    `SELECT id, fact, source, entity_slug, ${cursorTimestampSql('created_at')}
        FROM facts f
       WHERE source_id = $1 AND visibility = 'world'
         AND ${ACTIVE_FACT_SQL} AND ${USEFUL_FACT_SQL} AND ${privateProvenanceFilterFragment('f')}
         AND EXISTS (SELECT 1 FROM sources s WHERE s.id=f.source_id AND NOT s.archived)
-        AND (created_at > $2 OR (created_at = $2 AND id > $3))
-      ORDER BY created_at ASC, id ASC
+        AND (created_at > $2::text::timestamptz OR (created_at = $2::text::timestamptz AND id > $3))
+      ORDER BY f.created_at ASC, id ASC
       LIMIT $4`,
     [opts.sourceId, factSince, factSinceId, MAX_DELTA_ROWS + 1],
   ).catch(() => []);
@@ -160,6 +169,8 @@ export async function buildContextDelta(
   }));
   const facts = factRows.slice(0, MAX_DELTA_ROWS).map((row) => ({
     id: Number(row.id),
+    fact_id: String(row.id),
+    provenance: redactFindings(row.source ?? '').text,
     fact: row.fact,
     entity_slug: row.entity_slug,
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
@@ -169,7 +180,7 @@ export async function buildContextDelta(
   const lastFact = facts.at(-1);
   const nextPageAt = lastPage?.updated_at ?? pageSince;
   const nextFactAt = lastFact?.created_at ?? factSince;
-  const deliveredAt = Date.parse(nextPageAt) <= Date.parse(nextFactAt) ? nextPageAt : nextFactAt;
+  const deliveredAt = cursorMicros(nextPageAt) <= cursorMicros(nextFactAt) ? nextPageAt : nextFactAt;
   await upsertSessionContextState(engine, opts.sourceId, opts.clientId, opts.sessionId, {
     lastWakeAt: deliveredAt,
     surfacedSlugs: pages.map((page) => page.slug),

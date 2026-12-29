@@ -4,6 +4,10 @@
  */
 import type { BrainEngine } from '../engine.ts';
 
+export function cursorTimestampSql(column: 'page_cursor_at' | 'fact_cursor_at' | 'last_wake_at' | 'updated_at' | 'created_at') {
+  return `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS ${column}`;
+}
+
 export const LOCAL_CONTEXT_CLIENT = 'local';
 const ID_MAX = 200;
 const MANIFEST_CAP = 20;
@@ -74,8 +78,9 @@ export async function getSessionContextState(
       fact_cursor_at: string | Date | null;
       fact_cursor_id: number | string | null;
     }>(
-      `SELECT standing_entities, surfaced_slugs, checkpoint_manifest, last_wake_at,
-              page_cursor_at, page_cursor_slug, fact_cursor_at, fact_cursor_id
+      `SELECT standing_entities, surfaced_slugs, checkpoint_manifest,
+              ${cursorTimestampSql('last_wake_at')}, ${cursorTimestampSql('page_cursor_at')},
+              page_cursor_slug, ${cursorTimestampSql('fact_cursor_at')}, fact_cursor_id
          FROM session_context_state
         WHERE source_id = $1 AND client_id = $2 AND session_id = $3`,
       [safeId(sourceId, 'default'), safeId(clientId, LOCAL_CONTEXT_CLIENT), safeId(sessionId, 'session')],
@@ -137,7 +142,7 @@ export async function upsertSessionContextState(
           checkpoint_manifest, last_wake_at, page_cursor_at, page_cursor_slug,
           fact_cursor_at, fact_cursor_id, updated_at)
        VALUES ($1, $2, $3, $4::text::jsonb, $5::text::jsonb, $6::text::jsonb,
-               $7, $8, $9, $10, $11, now())
+               $7::text::timestamptz, $8::text::timestamptz, $9, $10::text::timestamptz, $11, now())
        ON CONFLICT (source_id, client_id, session_id) DO UPDATE SET
          standing_entities = CASE WHEN $12::boolean THEN EXCLUDED.standing_entities ELSE session_context_state.standing_entities END,
          surfaced_slugs = CASE WHEN $13::boolean THEN EXCLUDED.surfaced_slugs ELSE session_context_state.surfaced_slugs END,
