@@ -39,7 +39,7 @@ import type { BrainEngine } from '../../engine.ts';
 import type { GBrainConfig } from '../../config.ts';
 import { loadConfig } from '../../config.ts';
 import { buildBrainTools, filterAllowedTools } from '../tools/brain-allowlist.ts';
-import { entityIngestTools, verifyIngestResult, validateIngestCompletion, checkIngestCallBudget, ingestFinalPrompt,finalizeBeforeIngestBudget,ingestAbortKind,captureToolCompletion,continueIdentityRepair } from '../../pmbrain-adapters/entity-ingest-workflow.ts';
+import { restoreCaptureBody, entityIngestTools, verifyIngestResult, validateIngestCompletion, checkIngestCallBudget, ingestFinalPrompt,finalizeBeforeIngestBudget,ingestAbortKind,captureToolCompletion,continueIdentityRepair } from '../../pmbrain-adapters/entity-ingest-workflow.ts';
 import {
   acquireLease,
   releaseLease,
@@ -180,6 +180,7 @@ export function makeSubagentHandler(deps: SubagentDeps) {
 
   return async function subagentHandler(ctx: MinionJobContext): Promise<SubagentResult> {
     const data = (ctx.data ?? {}) as unknown as SubagentHandlerData;
+    await restoreCaptureBody(engine,data.ingest_context);
     if (!data.prompt || typeof data.prompt !== 'string') {
       throw new Error('subagent job data.prompt is required (string)');
     }

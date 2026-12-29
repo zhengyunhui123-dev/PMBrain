@@ -457,3 +457,27 @@ test('同一份清单批量解析实体和核对关系，缺一条就回滚，�
   await finalizeEntityIngest(counted, context, text);
   expect(await engine.executeRaw('SELECT id FROM links WHERE origin_field=$1',[ingestOriginField(context)])).toHaveLength(7);
 }, 60000);
+
+test('清理关联只返回失效来源，长文和有效来源不进入应用层，旧版本仅清一次',async()=>{
+  const original=engine.executeRaw.bind(engine);
+  const slug='notes/provenance';
+  const body='独立长文。'.repeat(20000);
+  await page(slug,'note','来源',body);
+  const link={from_slug:'companies/四川省商务厅',to_slug:'projects/川商出海',from_source_id:'vault',to_source_id:'vault',origin_source_id:'vault',origin_slug:slug,link_source:'manual' as const};
+  for(const [index,text] of [body,body+'变更一',body+'变更二'].entries()){
+    await engine.addLinksBatch([{...link,link_type:'proof'+index,origin_field:ingestOriginField({sourceId:'vault',body:text})}]);
+  }
+  const sizes:number[]=[];
+  const measured=Object.create(engine) as BrainEngine;
+  measured.executeRaw=async <T>(sql:string,params?:unknown[])=>{
+    const rows=await original<T>(sql,params);
+    sizes.push(Buffer.byteLength(JSON.stringify(rows)));
+    return rows;
+  };
+  expect(await pruneEntityIngestLinks(measured,'other')).toBe(0);
+  expect(await pruneEntityIngestLinks(measured,'vault')).toBe(2);
+  expect(await pruneEntityIngestLinks(measured,'vault')).toBe(0);
+  expect((await original("SELECT link_type FROM links WHERE link_type LIKE 'proof%'"))).toEqual([{link_type:'proof0'}]);
+  console.log('prune peak response',Math.max(...sizes));
+  expect(Math.max(...sizes)).toBeLessThan(1024);
+});

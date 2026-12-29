@@ -7,6 +7,7 @@ import { DEFAULT_PRIVATE_QUEUE_LEASE_MS, MinionQueue } from '../minions/queue.ts
 import { waitForCompletion, TimeoutError } from '../minions/wait-for-completion.ts';
 import type { MinionHandler, SubagentHandlerData } from '../minions/types.ts';
 import { resolveSubagentExecutionMode } from './model-routing.ts';
+import { makeSubagentHandler } from '../minions/handlers/subagent.ts';
 import { runSubagentsInline } from './inline-drain.ts';
 import { throwIfAborted } from '../abort-check.ts';
 import { loadConfig } from '../config.ts';
@@ -18,9 +19,9 @@ import { readModelConfigValue, resolveAlias } from '../model-config.ts';
 import { normalizeAliasList } from '../search/alias-normalize.ts';
 import { alignCapturedEntityGraph } from './entity-graph-align.ts';
 import { lineGrammarOptions } from '../line-grammar.ts';
-import { locateIngestSkillsDir, readIngestContract,readEntityCaptureContract, pruneEntityIngestLinks,ingestAbortKind } from '../pmbrain-adapters/entity-ingest-workflow.ts';
+import { restoreCaptureBody, locateIngestSkillsDir, readIngestContract,readEntityCaptureContract, pruneEntityIngestLinks,ingestAbortKind } from '../pmbrain-adapters/entity-ingest-workflow.ts';
 import { captureScopeKey,captureChunkKey,planCaptureBodies,sourceTimelineDates,SINGLE_PASS_CAPTURE_CONTRACT } from '../pmbrain-adapters/entity-capture-plan.ts';
-import { captureReceiptProof,reuseCaptureReceipt,quickCaptureReceipt,type CaptureReceipt } from '../pmbrain-adapters/entity-capture-receipts.ts';
+import { captureReceiptProof,reuseCaptureReceipt,quickCaptureReceipt,type CaptureReceipt,type CaptureOrigin } from '../pmbrain-adapters/entity-capture-receipts.ts';
 import { runCaptureWindow,CaptureAdmission,withCaptureWrite } from '../pmbrain-adapters/entity-capture-window.ts';
 import { pendingCaptureCandidates, publishCaptureManifests, type CaptureManifestEntry } from '../pmbrain-adapters/entity-capture-manifest.ts';
 import { excludedEntityCapturePath } from '../pmbrain-adapters/entity-capture-request.ts';
@@ -127,13 +128,7 @@ export function splitEntityCaptureCandidate(page: EntityCaptureCandidate): Entit
   if (page.body.length <= ENTITY_CAPTURE_CHUNK_CHARS) {
     return [{ ...page, chunkIndex: 0, chunkCount: 1, chunkBody: page.body }];
   }
-  const step = Math.max(1, ENTITY_CAPTURE_CHUNK_CHARS - ENTITY_CAPTURE_CHUNK_OVERLAP);
-  const parts: string[] = [];
-  for (let start = 0; start < page.body.length; start += step) {
-    const end = Math.min(page.body.length, start + ENTITY_CAPTURE_CHUNK_CHARS);
-    parts.push(page.body.slice(start, end));
-    if (end >= page.body.length) break;
-  }
+  const parts = Array.from(planCaptureBodies(page.body,[]), part=>part.body);
   return parts.map((chunkBody, chunkIndex) => ({
     ...page,
     chunkIndex,
@@ -215,10 +210,17 @@ export function entityCaptureIdempotencyKey(
   chunkIndex = 0,
   chunkBody = page.body,
 ): string {
-  const fullDigest = createHash('sha256')
+  return legacyChunkKey(legacyPageDigest(page),chunkIndex,chunkBody);
+}
+
+function legacyPageDigest(page:EntityCaptureCandidate){
+  return createHash('sha256')
     .update(`${page.sourceId}\0${page.slug}\0${page.body}\0${page.pageId??''}\0${page.sourceIncarnation??''}`)
     .digest('hex')
     .slice(0, 32);
+}
+
+function legacyChunkKey(fullDigest:string,chunkIndex:number,chunkBody:string){
   const digest = createHash('sha256')
     .update(`${fullDigest}\0chunk:${chunkIndex}\0${chunkBody}`)
     .digest('hex').slice(0,32);
@@ -240,18 +242,23 @@ async function hasCompletedCaptureJob(engine: BrainEngine, baseKey: string,model
   return rows.length > 0;
 }
 
-async function acknowledgedIngestEntities(engine:BrainEngine,page:EntityCaptureChunk,index:CaptureEntityBrief[]):Promise<CaptureEntityBrief[]>{
-  if(page.pageId==null)return [];
-  const rows=await engine.executeRaw<{slug:string;source_id:string;compiled_truth:string;timeline:string;frontmatter:Record<string,unknown>}>(`SELECT p.slug,p.source_id,p.compiled_truth,p.timeline,p.frontmatter FROM pages p WHERE p.deleted_at IS NULL AND p.source_id=ANY($1::text[]) AND EXISTS
+async function acknowledgedIngestEntities(engine:BrainEngine,page:EntityCaptureChunk,index:CaptureEntityBrief[],bodyHash:string):Promise<CaptureEntityBrief[]>{
+  if(page.pageId==null||!index.length)return [];
+  const normalize=(value:string)=>value.replace(/[\s"'“”‘’]/gu,'');
+  const text=normalize(page.chunkBody);
+  const mentioned=index.filter(entity=>[entity.title,...entity.aliases].some(name=>name.trim().length>=2&&text.includes(normalize(name))));
+  if(!mentioned.length)return [];
+  const chunkHash=createHash('sha256').update(page.chunkBody).digest('hex');
+  const rows=await engine.executeRaw<{slug:string;source_id:string;compiled_truth:string;timeline:string;frontmatter:Record<string,unknown>}>(`SELECT p.slug,p.source_id,p.compiled_truth,p.timeline,p.frontmatter FROM pages p WHERE p.deleted_at IS NULL AND p.source_id=ANY($1::text[]) AND p.slug=ANY($8::text[]) AND EXISTS
     (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p.frontmatter->'pmbrain_ingest_provenance')='array' THEN p.frontmatter->'pmbrain_ingest_provenance' ELSE '[]'::jsonb END) v
      WHERE v->>'sourceId'=$2 AND v->>'slug'=$3 AND v->>'pageId'=$4 AND v->>'bodyHash'=$5 AND(v->>'chunkHash'=$6 OR($7::boolean AND v->>'chunkHash' IS NULL)))`,
-    [[page.sourceId,'default'],page.sourceId,page.slug,String(page.pageId),createHash('sha256').update(page.body).digest('hex'),createHash('sha256').update(page.chunkBody).digest('hex'),page.chunkCount===1]);
-  const bodyHash=createHash('sha256').update(page.body).digest('hex'),chunkHash=createHash('sha256').update(page.chunkBody).digest('hex');
+    [[page.sourceId,'default'],page.sourceId,page.slug,String(page.pageId),bodyHash,chunkHash,page.chunkCount===1,mentioned.map(entity=>entity.slug)]);
+
   const keys=new Set(rows.filter(row=>{
     const lines=new Set(`${row.compiled_truth}\n${row.timeline}`.split('\n').map(line=>createHash('sha256').update(line).digest('hex')));
     return (row.frontmatter.pmbrain_ingest_provenance as Array<Record<string,unknown>>).some(record=>record.sourceId===page.sourceId&&record.slug===page.slug&&record.pageId===String(page.pageId)&&record.bodyHash===bodyHash&&(record.chunkHash===chunkHash||page.chunkCount===1&&record.chunkHash==null)&&lines.has(String(record.line)));
-  }).map(row=>`${row.source_id}:${row.slug}`));const normalize=(value:string)=>value.replace(/[\s"'“”‘’]/gu,'');
-  return index.filter(entity=>keys.has(`${entity.sourceId}:${entity.slug}`)&&[entity.title,...entity.aliases].some(name=>name.trim().length>=2&&normalize(page.chunkBody).includes(normalize(name))));
+  }).map(row=>`${row.source_id}:${row.slug}`));
+  return mentioned.filter(entity=>keys.has(`${entity.sourceId}:${entity.slug}`));
 }
 
 export async function selectEntityCaptureCandidates(
@@ -759,6 +766,7 @@ export async function runPhaseCaptureEntities(
   const planPage=async(reference:EntityCaptureCandidate,body:string):Promise<PendingPage|undefined>=>{
     throwIfAborted(opts.signal,'[dream] capture planning');
     const page={...reference,body};
+    const bodyHash=createHash('sha256').update(body).digest('hex');
     const scopeKey=captureScopeKey({...page,model:chosen.model,contract:systemContract});
     const receipts=await engine.executeRaw<{id:number;body:string;receipt:CaptureReceipt}>(`SELECT DISTINCT ON (data->'ingest_context'->>'chunkBody') id,data->'ingest_context'->>'chunkBody' AS body,result AS receipt FROM minion_jobs
       WHERE status='completed' AND result->>'ingest_verified'='true'
@@ -769,11 +777,14 @@ export async function runPhaseCaptureEntities(
     const manifest={page:reference,entities:new Map<string,{slug:string;sourceId:string}>(),proofs:[] as NonNullable<CaptureReceipt['capture_proof']>,receiptIds:new Set<number>(),chunks:0,complete:false,eligible:true,unresolved:[] as unknown[]};
     manifestPages.set(manifestId(reference),manifest);
     let chunkIndex=0;
-    for (const fragment of planCaptureBodies(page.body,receipts.map(row=>row.body))) {
+    let legacyDigest:string|undefined;
+    const byBody=new Map(receipts.map(row=>[row.body,row]));
+    for (const fragment of planCaptureBodies(page.body,[...byBody.keys()])) {
       totalCaptureChunks++;
       const index=chunkIndex++;
       if(fragment.reused){
-        const receipt=receipts.find(row=>row.body===fragment.body)!;
+        const receipt=byBody.get(fragment.body)!;
+        if(manifest.receiptIds.has(receipt.id)){previouslyCompleted++;continue;}
         const reused=await reuseCaptureReceipt(engine,{slug:page.slug,sourceId:page.sourceId,pageId:page.pageId,sourceIncarnation:page.sourceIncarnation,body:page.body,chunkBody:fragment.body},receipt.receipt);
         if(reused){
           manifest.receiptIds.add(receipt.id);
@@ -781,24 +792,26 @@ export async function runPhaseCaptureEntities(
           manifest.proofs.push(...(receipt.receipt.capture_proof??[]));
           manifest.unresolved.push(...(reused.unresolved??[]));unresolvedReferences.push(...(reused.unresolved??[]));
           for(const entity of reused.entities)cachedEntities.set(`${entity.sourceId}:${entity.slug}`,entity);
-          cachedSources.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash:createHash('sha256').update(page.body).digest('hex')});cachedLinks+=reused.links;
+          cachedSources.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash});cachedLinks+=reused.links;
           for(const entity of reused.entities)recognizedEntities.set(`${entity.sourceId}:${entity.slug}`,entity);
-          sourceRefs.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash:createHash('sha256').update(page.body).digest('hex')});
+          sourceRefs.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash});
           previouslyCompleted++;
           cachedJobIds.add(receipt.id);
           cachedRepairNeeded ||= reused.rebound||reused.links>0||receipt.receipt.graph_reconciled!==true;
           continue;
         }
       }
-      const key=entityCaptureIdempotencyKey(page,index,fragment.body);
-      if(!fragment.reused&&await hasCompletedCaptureJob(engine,key,chosen.model,legacyContract,page.title)){manifest.eligible=false;previouslyCompleted++;continue;}
+      if(!fragment.reused){
+        const key=legacyChunkKey(legacyDigest??=legacyPageDigest(page),index,fragment.body);
+        if(await hasCompletedCaptureJob(engine,key,chosen.model,legacyContract,page.title)){manifest.eligible=false;previouslyCompleted++;continue;}
+      }
       pendingChunks.push({start:fragment.start,length:fragment.body.length,index,force:fragment.reused});
     }
     manifest.chunks=chunkIndex;manifest.complete=pendingChunks.length===0;
     candidatesPlanned++;
     opts.onProgress?.({done:candidatesPlanned,total:candidates.length,remaining:candidates.length-candidatesPlanned,active:0,unit:'份资料',file:reference.slug,stage:'检查分块凭据',elapsed_ms:Date.now()-captureStartedAt});
     await opts.yieldDuringPhase?.();
-    if(pendingChunks.length>0)return {page:reference,scopeKey,bodyHash:createHash('sha256').update(page.body).digest('hex'),bytes:Buffer.byteLength(page.body,'utf8')*3+Buffer.byteLength(systemContract,'utf8')+maxDocumentOutput*8,totalChunks:chunkIndex,chunks:pendingChunks};
+    if(pendingChunks.length>0)return {page:reference,scopeKey,bodyHash,bytes:Buffer.byteLength(page.body,'utf8')*3+Buffer.byteLength(systemContract,'utf8')+maxDocumentOutput*8,totalChunks:chunkIndex,chunks:pendingChunks};
   };
 
   const queue = new MinionQueue(engine);
@@ -886,16 +899,20 @@ export async function runPhaseCaptureEntities(
   };
   const reuseDuplicateChunk=async(chunk:EntityCaptureChunk):Promise<boolean>=>{
     if(!opts.quickEntitiesOnly)return false;
-    const rows=await engine.executeRaw<{id:number;receipt:CaptureReceipt;origin:import('../pmbrain-adapters/entity-ingest-workflow.ts').EntityIngestContext}>(`SELECT j.id,j.result AS receipt,j.data->'ingest_context' AS origin FROM minion_jobs j
+    const rows=await engine.executeRaw<{id:number;receipt:CaptureReceipt;origin:CaptureOrigin}>(`SELECT j.id,j.result AS receipt,j.data->'ingest_context' AS origin FROM minion_jobs j
       JOIN pages p ON p.slug=j.data->'ingest_context'->>'slug' AND p.source_id=j.data->'ingest_context'->>'sourceId'
       JOIN sources s ON s.id=p.source_id
-      WHERE j.status='completed' AND j.result->>'ingest_verified'='true' AND j.result ? 'capture_proof'
+      WHERE j.status='completed'
+        AND (j.idempotency_key IS NULL OR j.idempotency_key NOT LIKE 'dream:entity-ingest:v4:%' OR split_part(j.idempotency_key,':',5)=$5)
+        AND j.result->>'ingest_verified'='true' AND j.result ? 'capture_proof'
         AND j.data->'ingest_context'->>'sourceId'=$1
         AND j.data->'ingest_context'->>'chunkBody'=$2
         AND (left(j.data->>'system',length($3))=$3 OR left(j.data->>'system',length($4))=$4)
-        AND p.deleted_at IS NULL AND NOT s.archived AND p.compiled_truth=j.data->'ingest_context'->>'body'
+        AND p.deleted_at IS NULL AND NOT s.archived AND CASE WHEN j.data->'ingest_context' ? 'bodyHash'
+          THEN encode(sha256(convert_to(p.compiled_truth,'UTF8')),'hex')=j.data->'ingest_context'->>'bodyHash'
+          ELSE p.compiled_truth=j.data->'ingest_context'->>'body' END
         AND p.id::text=j.data->'ingest_context'->>'pageId' AND s.incarnation::text=j.data->'ingest_context'->>'sourceIncarnation'
-      ORDER BY j.id DESC LIMIT 16`,[chunk.sourceId,chunk.chunkBody,baseContract,singlePass?SINGLE_PASS_CAPTURE_CONTRACT:baseContract]);
+      ORDER BY j.id DESC LIMIT 16`,[chunk.sourceId,chunk.chunkBody,baseContract,singlePass?SINGLE_PASS_CAPTURE_CONTRACT:baseContract,createHash('sha256').update(chunk.chunkBody).digest('hex').slice(0,32)]);
     for(const row of rows){
       const context={slug:chunk.slug,sourceId:chunk.sourceId,body:chunk.body,chunkBody:chunk.chunkBody,pageId:chunk.pageId,sourceIncarnation:chunk.sourceIncarnation,quickEntitiesOnly:true};
       const receipt=quickCaptureReceipt(row.receipt,chunk.sourceId);
@@ -907,7 +924,6 @@ export async function runPhaseCaptureEntities(
       manifest.proofs.push(...await captureReceiptProof(engine,context,reused.entities));
       manifest.unresolved.push(...(reused.unresolved??[]));unresolvedReferences.push(...(reused.unresolved??[]));
       for(const entity of reused.entities){manifest.entities.set(`${entity.sourceId}:${entity.slug}`,entity);recognizedEntities.set(`${entity.sourceId}:${entity.slug}`,entity);}
-      sourceRefs.set(`${chunk.sourceId}:${chunk.slug}`,{...chunk,body:'',bodyHash:createHash('sha256').update(chunk.body).digest('hex')});
       directLinks+=reused.links;previouslyCompleted++;verifiedChildIds.push(row.id);
       return true;
     }
@@ -926,7 +942,11 @@ export async function runPhaseCaptureEntities(
     if (refs.size === 0 || opts.signal?.aborted) return;
     try {
       const groups=new Map<string,string[]>();
-      for(const ref of refs.values())groups.set(ref.sourceId,[...(groups.get(ref.sourceId)??[]),ref.slug]);
+      for(const ref of refs.values()){
+        const slugs=groups.get(ref.sourceId);
+        if(slugs)slugs.push(ref.slug);
+        else groups.set(ref.sourceId,[ref.slug]);
+      }
       for(const [sourceId,entitySlugs] of groups){
         let sources:Array<{slug:string;body:string}>=[],bytes=0;
         const flush=async()=>{await alignCapturedEntityGraph(engine,{sourceId,entitySlugs,sources});sources=[];bytes=0;};
@@ -1063,7 +1083,7 @@ export async function runPhaseCaptureEntities(
           }
           const baseKey = captureChunkKey(item.scopeKey,chunk.chunkBody);
           const idempotencyKey = planned.force?`${baseKey}:retry:${nonce}`:await retryableKey(engine, baseKey, nonce);
-          const acknowledged=(await acknowledgedIngestEntities(engine,chunk,entityIndex)).filter(entity=>!opts.quickEntitiesOnly||['person','company','organization','project'].includes(entity.type));
+          const acknowledged=await acknowledgedIngestEntities(engine,chunk,candidatePool,item.bodyHash);
           const remainingCost=costCapCny==null?null:Math.max(0,costCapCny-knownCost-uncertainCost);
           const chunkCostLimit=remainingCost==null?null:Math.min(maximumChunkCost,remainingCost);
           const data: SubagentHandlerData = {
@@ -1091,9 +1111,10 @@ export async function runPhaseCaptureEntities(
           };
           const pageQueueName=`${childQueueName}-${slot}-${chunkSlot}`;
           captureQueues.add(pageQueueName);
+          const {body,...storedContext}=data.ingest_context!;
           const submit = (key: string) => queue.add(
             'subagent',
-            {...data,capture_cost_ceiling_cny:chunkCostLimit} as unknown as Record<string, unknown>,
+            {...data,ingest_context:{...storedContext,bodyHash:item.bodyHash},capture_cost_ceiling_cny:chunkCostLimit} as unknown as Record<string, unknown>,
             {
               max_stalled: 0,
               idempotency_key: key,
@@ -1118,12 +1139,17 @@ export async function runPhaseCaptureEntities(
           if(!reused){activeChunks++;peakChunks=Math.max(peakChunks,activeChunks);}
           reportProgress(activeChunks, chunk.slug, '处理当前分块');
           if(!reused)executedChildIds.push(child.id);
-           if(child.status!=='completed' && child.queue===pageQueueName)try{await runSubagentsInline(
+           if(child.status!=='completed' && child.queue===pageQueueName)try{
+            const handler=opts.handler??makeSubagentHandler({engine});
+            await runSubagentsInline(
             engine,
             queue,
             pageQueueName,
             opts.yieldDuringPhase,
-            opts.handler,
+            async ctx=>{
+              await restoreCaptureBody(engine,ctx.data.ingest_context,{...storedContext,body,bodyHash:item.bodyHash});
+              return handler(ctx);
+            },
             undefined,
             executionSignal,
             progress=>{if(typeof progress.stage==='string')reportProgress(activeChunks,chunk.slug,progress.stage);},

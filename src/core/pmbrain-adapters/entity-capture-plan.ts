@@ -21,25 +21,42 @@ export function captureScopeKey(input:{sourceId:string;slug:string;pageId?:strin
 export function captureChunkKey(scope:string,body:string):string{return `${scope}:${digest(body)}`;}
 
 export function* planCaptureBodies(body:string,reusableBodies:string[]):Generator<{body:string;start:number;reused:boolean}>{
-  const fragments=[...new Set(reusableBodies)].filter(text=>text.length<=MAX_CHARS&&(text.length>OVERLAP||text===body));
+  const byPrefix=new Map<string,string[]>();
+  for(const fragment of new Set(reusableBodies)){
+    if(fragment.length>MAX_CHARS||(fragment.length<=OVERLAP&&fragment!==body))continue;
+    const prefix=fragment.slice(0,16);
+    const group=byPrefix.get(prefix);
+    if(group)group.push(fragment);
+    else byPrefix.set(prefix,[fragment]);
+  }
+  for(const group of byPrefix.values())group.sort((a,b)=>b.length-a.length);
+  const boundary=(i:number)=>i>0&&i<body.length&&/[\uDC00-\uDFFF]/.test(body[i]!)?i-1:i;
   let cursor=0;
   while(cursor<body.length){
     let match:{body:string;start:number}|undefined;
-    for(const fragment of fragments){
-      const start=body.indexOf(fragment,cursor);
-      if(start<0)continue;
-      if(!match||start<match.start||start===match.start&&fragment.length>match.body.length)match={body:fragment,start};
+    if(byPrefix.size){
+      const limit=Math.min(body.length,cursor+MAX_CHARS);
+      for(let start=cursor;start<=limit;start++){
+        const group=byPrefix.get(body.slice(start,start+16));
+        if(!group)continue;
+        const fragment=group.find(text=>body.startsWith(text,start));
+        if(fragment){match={body:fragment,start};break;}
+      }
     }
     if(match&&match.start===cursor){
       yield {...match,reused:true};
       const end=cursor+match.body.length;
-      cursor=end===body.length?end:end-OVERLAP;
+      if(end===body.length)return;
+      const next=boundary(end-OVERLAP);
+      const repeated=Math.min(body.length-match.body.length,cursor+Math.floor(match.body.length/2));
+      cursor=match.body.length<2*OVERLAP&&repeated>next&&body.startsWith(match.body,repeated)
+        ?repeated:next>cursor?next:cursor+2;
       continue;
     }
-    const end=Math.min(body.length,cursor+MAX_CHARS,match?match.start+OVERLAP:Infinity);
+    const end=boundary(Math.min(body.length,cursor+MAX_CHARS,match?match.start+OVERLAP:Infinity));
     yield {body:body.slice(cursor,end),start:cursor,reused:false};
     if(end===body.length)return;
-    cursor=match&&end>=match.start?match.start:end-OVERLAP;
+    cursor=match&&match.start<=end?match.start:boundary(end-OVERLAP);
   }
 }
 

@@ -21,6 +21,9 @@ import { ChatRequestTimeout } from '../src/core/ai/chat-request-runtime';
 import { runPhaseExtractAtoms } from '../src/core/cycle/extract-atoms';
 import { runCycle } from '../src/core/cycle';
 import { planDeepRelations } from '../src/product/tasks/deep-relation-work';
+import {configureGateway,resetGateway} from '../src/core/ai/gateway.ts';
+import {buildGatewayConfig} from '../src/core/ai/gateway-config.ts';
+import {loadConfig} from '../src/core/config.ts';
 
 const database = process.env.PMBRAIN_TASK_TEST_DATABASE_URL;
 const keys = ['PMBRAIN_HOME', 'GBRAIN_HOME', 'DATABASE_URL', 'PMBRAIN_DATABASE_URL', 'GBRAIN_DATABASE_URL'];
@@ -41,6 +44,7 @@ beforeAll(async () => {
     return Response.json({ id: 'isolated-deep', object: 'chat.completion', model: 'isolated-capture', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } });
   } });
   writeFileSync(join(home, '.pmbrain', 'config.json'), JSON.stringify({ engine: database ? 'postgres' : 'pglite', custom_openai_api_key: 'isolated-only', provider_base_urls: { 'custom-openai': modelServer.url.origin + '/v1' }, models: { default: 'custom-openai:isolated-capture' }, model_usage: { embedding_enabled: false, generative_enabled: true } }));
+  configureGateway(buildGatewayConfig(loadConfig()!));
   if (database) assertSafeE2eDatabaseUrl(database);
   engine = database ? new PostgresEngine() : new WorkerPgliteEngine() as unknown as BrainEngine;
   await engine.connect(database ? { database_url: database } : {}); await engine.initSchema();
@@ -50,6 +54,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await engine?.disconnect();
   modelServer?.stop(true);
+  resetGateway();
   keys.forEach((key, index) => { if (saved[index] === undefined) delete process.env[key]; else process.env[key] = saved[index]; });
   if (home) {
     if (!resolve(home).startsWith(resolve(tmpdir()) + sep + 'pmbrain-deep-sync-')) throw new Error('测试目录范围不正确');

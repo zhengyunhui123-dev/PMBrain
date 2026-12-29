@@ -110,3 +110,29 @@ test('原文复用必须同库同页同版本，未命中原文的引文不能�
     expect(evidence.lookup(page)).toBeUndefined();
   }),{seed:1666,numRuns:32});
 });
+
+test('短回执遇到连续重复原文时有界推进，表情和生僻字不会在边界被切开',()=>{
+  for(const size of [501,502,510,750,999,1000]){
+    const body='乙'.repeat(20000);
+    const plan=[...planCaptureBodies(body,['乙'.repeat(size)])];
+    expect(plan.length).toBeLessThan(90);
+    expect(plan[0]!.reused).toBe(true);
+    let covered=0;
+    for(const part of plan){
+      expect(part.start).toBeLessThanOrEqual(covered);
+      expect(body.slice(part.start,part.start+part.body.length)).toBe(part.body);
+      expect(part.body.length).toBeLessThanOrEqual(8000);
+      covered=part.start+part.body.length;
+    }
+    expect(covered).toBe(body.length);
+  }
+  const short='𠮷'+'甲'.repeat(499);
+  for(const part of planCaptureBodies(short+'乙'.repeat(2000),[short]))expect(Buffer.from(part.body).toString()===part.body).toBe(true);
+  for(const offset of [7499,7999,14999,15499]){
+    const body='甲'.repeat(offset)+'𠮷😀'+'乙'.repeat(11000);
+    for(const part of planCaptureBodies(body,[])){
+      expect(Buffer.from(part.body).toString()===part.body).toBe(true);
+      expect(part.body.length).toBeLessThanOrEqual(8000);
+    }
+  }
+});

@@ -5,6 +5,7 @@ import { finalizeEntityIngest,type EntityIngestContext } from './entity-ingest-w
 import { UnrecoverableError } from '../minions/types.ts';
 import { parseLlmJson } from '../llm-json.ts';
 
+export type CaptureOrigin = Pick<EntityIngestContext,'sourceId'|'slug'|'pageId'|'sourceIncarnation'|'chunkBody'> & {body?:string;bodyHash?:string};
 type EntityReference={slug:string;sourceId:string};
 interface EntityProof extends EntityReference {id:number;title:string;type:string;aliases:string;revision:string;lines:string[]}
 export interface CaptureReceipt {result?:string;ingest_entities?:EntityReference[];capture_proof?:EntityProof[];graph_reconciled?:boolean}
@@ -60,7 +61,7 @@ export async function captureReceiptProof(engine: BrainEngine, context: EntityIn
   });
 }
 
-export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityIngestContext,receipt:CaptureReceipt,duplicateOf?:EntityIngestContext):Promise<{entities:EntityReference[];links:number;rebound:boolean;unresolved?:unknown[]}|null>{
+export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityIngestContext,receipt:CaptureReceipt,duplicateOf?:CaptureOrigin):Promise<{entities:EntityReference[];links:number;rebound:boolean;unresolved?:unknown[]}|null>{
   if(!Array.isArray(receipt.capture_proof))return null;
   if(duplicateOf&&(typeof receipt.result!=='string'||duplicateOf.sourceId!==context.sourceId||duplicateOf.chunkBody!==context.chunkBody))return null;
   try{
@@ -69,16 +70,17 @@ export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityInges
       const [source]=await tx.executeRaw<{id:number;body:string;incarnation:string}>(`SELECT p.id,p.compiled_truth AS body,s.incarnation::text incarnation
         FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`,[context.slug,context.sourceId]);
       if(!source||source.id!==context.pageId||source.body!==context.body||source.incarnation!==context.sourceIncarnation)throw new Error('实体识别原文身份或内容已改变');
+      const originalHash=duplicateOf && (duplicateOf.bodyHash??(typeof duplicateOf.body==='string'?hash(duplicateOf.body):undefined));
       if(duplicateOf){
         const [original]=await tx.executeRaw<{id:number;body:string;incarnation:string}>(`SELECT p.id,p.compiled_truth AS body,s.incarnation::text incarnation
           FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`,[duplicateOf.slug,duplicateOf.sourceId]);
-        if(!original||original.id!==duplicateOf.pageId||original.body!==duplicateOf.body||original.incarnation!==duplicateOf.sourceIncarnation)throw new UnrecoverableError('cached original document changed');
+        if(!original||original.id!==duplicateOf.pageId||hash(original.body)!==originalHash||original.incarnation!==duplicateOf.sourceIncarnation)throw new UnrecoverableError('cached original document changed');
       }
       const proofs = receipt.capture_proof!;
       if (proofs.some(proof => ![context.sourceId,'default'].includes(proof.sourceId))) throw new Error('实体识别回执越过 Source 边界');
       const chunkHash = hash(context.chunkBody);
       const bodyHash = hash(context.body);
-      const originalHash = duplicateOf && hash(duplicateOf.body);
+
       const grouped = new Map<number, EntityProof[]>();
       for (const proof of proofs) {
         const group = grouped.get(proof.id) ?? [];

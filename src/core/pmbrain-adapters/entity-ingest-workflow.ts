@@ -44,6 +44,26 @@ export interface EntityIngestContext {
   candidatePages?:LinkPageMetadata[];
   confirmedVariant?:{slug:string;evidence:string};
 }
+export async function restoreCaptureBody(engine:BrainEngine,value:unknown,active?:EntityIngestContext & {bodyHash:string}){
+  const input=value as (Partial<EntityIngestContext> & {bodyHash?:string}) | undefined;
+  if(!input || typeof input.body==='string')return;
+  const {sourceId,slug,pageId,sourceIncarnation,bodyHash,chunkBody}=input;
+  if(!sourceId||!slug||!pageId||!sourceIncarnation||!bodyHash||!chunkBody)throw new UnrecoverableError('实体识别缺少原文凭据');
+  if(active && active.sourceId===sourceId && active.slug===slug && active.pageId===pageId &&
+    active.sourceIncarnation===sourceIncarnation && active.bodyHash===bodyHash && active.chunkBody===chunkBody){
+    input.body=active.body;
+    return;
+  }
+  const [page]=await engine.executeRaw<{body:string}>(`SELECT p.compiled_truth AS body FROM pages p
+    JOIN sources s ON s.id=p.source_id WHERE p.source_id=$1 AND p.slug=$2 AND p.id=$3
+    AND s.incarnation::text=$4 AND NOT s.archived AND p.deleted_at IS NULL
+    AND COALESCE(p.frontmatter->>'private','false')<>'true'
+    AND COALESCE(p.frontmatter->>'visibility','world')<>'private'`,[sourceId,slug,pageId,sourceIncarnation]);
+  if(!page||createHash('sha256').update(page.body).digest('hex')!==bodyHash||!page.body.includes(chunkBody))
+    throw new UnrecoverableError('实体识别原文身份或内容已改变');
+  input.body=page.body;
+}
+
 interface EntityRef { slug: string; sourceId: string; title: string; type: string; evidence: string; names: string[] }
 interface IngestRelation { from: string; to: string; link_type: string; evidence: string }
 interface IngestReceipt { entities: string[]; relations: IngestRelation[]; no_entities?: boolean; capture_incomplete?: boolean }
@@ -504,13 +524,21 @@ export async function finalizeEntityIngest(engine:BrainEngine,context:EntityInge
 }
 
 export async function pruneEntityIngestLinks(engine:BrainEngine,sourceId?:string,counts?:{created:number}):Promise<number>{
-  const origins=await engine.executeRaw<{id:number|null;source_id:string|null;compiled_truth:string|null;deleted_at:string|null;origin_field:string}>(`SELECT DISTINCT o.id,o.source_id,o.compiled_truth,o.deleted_at,l.origin_field
-    FROM links l LEFT JOIN pages o ON o.id=l.origin_page_id WHERE ((l.link_source='manual' AND l.origin_field LIKE 'ingest:%') OR(l.link_source='mentions' AND l.link_kind='typed_ner' AND l.origin_field LIKE 'ingest_ner:%'))
-    AND ($1::text IS NULL OR split_part(l.origin_field,':',2)=$1)`,[sourceId??null]);
+  const origins=await engine.executeRaw<{id:number|null;origin_field:string}>(`
+    WITH refs AS MATERIALIZED (
+      SELECT DISTINCT origin_page_id,origin_field FROM links
+      WHERE ((link_source='manual' AND origin_field LIKE 'ingest:%')
+        OR (link_source='mentions' AND link_kind='typed_ner' AND starts_with(origin_field,'ingest_ner:')))
+        AND ($1::text IS NULL OR split_part(origin_field,':',2)=$1)
+    ), current_sources AS MATERIALIZED (
+      SELECT p.id,p.source_id||':'||encode(sha256(convert_to(coalesce(p.compiled_truth,''),'UTF8')),'hex') AS signature
+      FROM pages p WHERE p.deleted_at IS NULL AND p.id IN (SELECT origin_page_id FROM refs)
+    )
+    SELECT r.origin_page_id AS id,r.origin_field FROM refs r
+    LEFT JOIN current_sources s ON s.id=r.origin_page_id
+    WHERE s.id IS NULL OR r.origin_field NOT IN ('ingest:'||s.signature,'ingest_ner:'||s.signature)`,[sourceId??null]);
   let removed=0;
   for(const origin of origins){
-    const current=ingestOriginField({sourceId:origin.source_id!,body:origin.compiled_truth??''});
-    if(origin.id&&!origin.deleted_at&&origin.origin_field===(origin.origin_field.startsWith('ingest_ner:')?current.replace(/^ingest:/,'ingest_ner:'):current))continue;
     const affected=await engine.executeRaw<{id:number;slug:string;source_id:string}>(`SELECT DISTINCT p.id,p.slug,p.source_id FROM links l JOIN pages p ON p.id IN(l.from_page_id,l.to_page_id)
       WHERE l.origin_field=$1 AND l.origin_page_id IS NOT DISTINCT FROM $2 AND p.frontmatter ? 'pmbrain_ingest_provenance'`,[origin.origin_field,origin.id]);
     const rows=await engine.executeRaw("DELETE FROM links WHERE ((link_source='manual' AND origin_field LIKE 'ingest:%') OR(link_source='mentions' AND link_kind='typed_ner' AND origin_field LIKE 'ingest_ner:%')) AND origin_field=$1 AND origin_page_id IS NOT DISTINCT FROM $2 RETURNING id",[origin.origin_field,origin.id]);
