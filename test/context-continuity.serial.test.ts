@@ -96,3 +96,63 @@ test('页面比事实晚一微秒时，会话共同进度保留较早时间',asy
   expect(result.facts).toHaveLength(0);
   expect((await getSessionContextState(engine,sourceId,null,sessionId))?.last_wake_at).toBe(since);
 });
+
+test('预算变更同时进入项目上下文和知识助手引用，按文档日期排序并保留提案原话',async()=>{
+  const {operationsByName}=await import('../src/core/operations.ts');
+  const {recallWorkbenchMemory}=await import('../src/product/workbench/memory.ts');
+  const slug='projects/beidou';
+  const ctx={engine,sourceId,remote:true,config:{engine:engine.kind},dryRun:false,logger:{info(){},warn(){},error(){}}};
+  const [target]=await engine.executeRaw<{id:number}>(`INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date)
+    VALUES($1,$2,'北斗项目','project','北斗项目初始预算100万元。','2026-12-01') RETURNING id`,[sourceId,slug]);
+  const add=async(name:string,day:number,body:string,meta={},source=sourceId,origin?:number)=>{
+    const [page]=await engine.executeRaw<{id:number}>(`INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date,frontmatter)
+      VALUES($1,$2,$3,'note',$4,$5::text::timestamptz,$6::text::jsonb) RETURNING id`,[source,'notes/'+name,name,body,'2026-12-'+day,JSON.stringify(meta)]);
+    await engine.executeRaw(`INSERT INTO links(from_page_id,to_page_id,link_type,link_source,origin_page_id)
+      VALUES($1,$2,'mentions','manual',$3),($1,$2,'references','manual',$3)`,[page!.id,target!.id,origin??page!.id]);
+    return page!.id;
+  };
+  await add('纪要',15,'北斗项目预算调整为80万元。');
+  const signed=await add('补充协议',20,'事项说明。\n北斗项目最终确认预算85万元。');
+  await add('讨论',21,'北斗项目建议改为90万元，尚未批准。');
+  await add('旧件',1,'北斗项目旧件');
+  const hidden=await add('私有',22,'北斗项目私有内容',{private:true});
+  for(const [i,meta] of [{visibility:'private'},{dream_generated:true},{quarantine:true}].entries())
+    await add('排除'+i,23,'北斗项目不可见',meta);
+  await add('其他来源-'+sourceId,24,'北斗项目其他来源',{},'default');
+  await add('私有关系',25,'北斗项目私有关系',{},sourceId,hidden);
+  const query='北斗项目现在预算多少？';
+  const read=async()=>await operationsByName.context_pack!.handler(ctx,{session_id:'budget',query}) as {text:string;newer_mentions:Array<{slug:string;date:string}>};
+  const result=await read();
+  expect(result.newer_mentions.map(x=>x.slug)).toEqual(['notes/讨论','notes/补充协议','notes/纪要']);
+  expect(result.text).toContain('尚未批准');
+  expect(result.text).toContain('最终确认预算85万元');
+  expect(result.text).toContain('2026-12-20');
+  const recall=async(budget:number)=>recallWorkbenchMemory(engine,{sourceId,sessionId:'budget',query,budget,lexicalOnly:true});
+  const citations=await recall(1500);
+  expect(citations.find(row=>row.slug==='notes/补充协议')?.snippet).toContain('85万元');
+  expect(citations[0]!.slug).toBe('notes/讨论');
+  expect(await recall(1)).toHaveLength(0);
+  await engine.executeRaw('UPDATE pages SET deleted_at=now() WHERE id=$1',[signed]);
+  expect((await read()).text).not.toContain('85万元');
+  await add('长文补充',26,'背景说明。'.repeat(5000)+'\n北斗项目签署补充条款，预算调整为88万元。');
+  await add('受限事实',27,'说明。'.repeat(2000)+'<!--- gbrain:facts:begin -->北斗项目隐藏预算');
+  const long=await read();
+  expect(long.text).toContain('88万元');
+  expect(long.text).not.toContain('隐藏预算');
+  expect(long.text.length).toBeLessThan(4000);
+  const key='mentions.newer_on_cards';
+  const previous=await engine.getConfig(key);
+  try{
+    for(const setting of ['false','OFF','0']){
+      await engine.setConfig(key,setting);
+      const disabled=await read();
+      expect(disabled.newer_mentions).toEqual([]);
+      expect(disabled.text).toContain(slug);
+      expect(disabled.text).not.toContain('88万元');
+    }
+  }finally{
+    if(previous===null)await engine.unsetConfig(key);
+    else await engine.setConfig(key,previous);
+  }
+  expect((await engine.getPage(slug,{sourceId}))?.compiled_truth).toContain('100万元');
+},60000);

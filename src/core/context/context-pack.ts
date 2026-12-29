@@ -1,4 +1,5 @@
 /** Deterministic, Source-scoped context pack and delta assembly. */
+import { newerProjectMentions, type ProjectMention } from '../mentions/referrers.ts';
 import { redactFindings } from '../secret-scan.ts';
 import type { BrainEngine } from '../engine.ts';
 import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, ambientQueryTopics, ambientTopicMatches } from '../facts/ambient-recall.ts';
@@ -21,6 +22,7 @@ export interface ContextPackResult {
   session_id: string;
   pointers: ReflexPointer[];
   checkpoints: CheckpointLink[];
+  newer_mentions: ProjectMention[];
   text: string;
 }
 
@@ -64,12 +66,14 @@ export async function buildContextPack(
   }
 
   let checkpoints = state?.checkpoint_manifest ?? [];
+  const projects = new Set<string>();
   const slugs = [...new Set([...pointers, ...checkpoints].map(row => row.slug))];
   if (slugs.length) {
-    const rows = await engine.executeRaw<{ slug: string; title: string }>(
-      `SELECT p.slug, p.title FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[])
+    const rows = await engine.executeRaw<{ slug: string; title: string; type: string }>(
+      `SELECT p.slug, p.title, p.type FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[])
        AND ${pageReadFilter('p', { excludePrivate: opts.excludePrivate }, [], true)}`, [opts.sourceId, slugs],
     );
+    for (const row of rows) if (row.type === 'project') projects.add(row.slug);
     const visible = new Map(rows.map(row => [row.slug, row.title]));
     pointers = pointers.filter(row => visible.has(row.slug));
     checkpoints = checkpoints.filter(row => visible.has(row.slug)).map(row => ({
@@ -94,12 +98,19 @@ export async function buildContextPack(
       lines.push(`- ${checkpoint.title} → \`${checkpoint.slug}\``);
     }
   }
+  const targets = pointers.map(row => row.slug).filter(slug => projects.has(slug));
+  const newer_mentions = await newerProjectMentions(engine, opts.sourceId, targets);
+  if (newer_mentions.length) {
+    lines.push('## 较项目页更新的关联资料（仅供核对，提案不等于已批准，日期可能为更新时间）');
+    lines.push(JSON.stringify(newer_mentions));
+  }
   const hasContent = pointers.length > 0 || checkpoints.length > 0;
   return {
     source_id: opts.sourceId,
     session_id: opts.sessionId,
     pointers,
     checkpoints,
+    newer_mentions,
     text: hasContent ? lines.join('\n') : '',
   };
 }

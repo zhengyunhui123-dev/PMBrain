@@ -4769,7 +4769,7 @@ const run_onboard: Operation = {
 
 const context_pack: Operation = {
   name: 'context_pack',
-  description: 'Restore a Source-scoped session context pack after cold start or compaction. Returns entity pointers, current checkpoint links and relevant facts with fact_id and provenance, never raw private page bodies.',
+  description: 'Restore a Source-scoped session context pack after cold start or compaction. Returns entity pointers, checkpoint links, facts with fact_id and provenance, and newer_mentions for linked project documents. Verify the source before treating a proposal as a decision.',
   params: {
     session_id: { type: 'string', required: true, description: 'Opaque caller session id' },
     entities: { type: 'array', items: { type: 'string' }, description: 'Optional standing entity names to resolve in this Source' },

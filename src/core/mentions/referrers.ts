@@ -21,7 +21,8 @@ import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePag
 import { isIdentityUnionEnabled, listEntityIdentities } from '../entity-identity.ts';
 import { stripTakesFence } from '../takes-fence.ts';
 import { stripFactsFence } from '../facts-fence.ts';
-import { redactFindings } from '../secret-scan.ts';
+import { pageReadFilter } from '../search/read-policy-sql.ts';
+import { redactFindings, scanText } from '../secret-scan.ts';
 import { typeAliasPairs, type PackTypes } from './policy.ts';
 
 export const PREVIEW_CHARS = 160;
@@ -222,3 +223,64 @@ export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerSco
   return { total: groups.reduce((n, g) => n + g.total, 0), groups };
 }
 
+
+export interface ProjectMention {
+  source_id: string;
+  project_slug: string;
+  project_date: string;
+  slug: string;
+  date: string;
+  date_source: string;
+  title: string;
+  preview: string;
+}
+
+export async function newerProjectMentions(engine: BrainEngine, sourceId: string, projects: string[]): Promise<ProjectMention[]> {
+  if (!projects.length) return [];
+  const enabled = await engine.getConfig('mentions.newer_on_cards');
+  if (enabled && ['false','0','off','no'].includes(enabled.trim().toLowerCase())) return [];
+  const visible = (alias: string) => pageReadFilter(alias, { excludePrivate: true }, [], true);
+  const rows = await engine.executeRaw<Omit<ProjectMention,'preview'> & { body: string; project_title: string }>(
+    `SELECT t.source_id, t.slug AS project_slug, t.title AS project_title,
+            ${dateText('COALESCE(t.effective_date,t.updated_at)')} AS project_date,
+            r.slug, left(r.title,160) AS title, ${dateText('r.d')} AS date, r.date_source,
+            CASE WHEN length(r.compiled_truth)<=4000 OR strpos(r.compiled_truth,'gbrain:')>0
+              THEN left(r.compiled_truth,4000)
+              ELSE substring(r.compiled_truth FROM greatest(1,strpos(r.compiled_truth,t.title)-120) FOR 640)
+            END AS body
+       FROM pages t
+       CROSS JOIN LATERAL (
+         SELECT p.slug,p.title,p.compiled_truth,COALESCE(p.effective_date,p.updated_at) AS d,
+                CASE WHEN p.effective_date IS NULL THEN 'updated_at' ELSE COALESCE(p.effective_date_source,'effective_date') END AS date_source
+           FROM pages p
+          WHERE p.source_id=t.source_id AND p.id<>t.id
+            AND p.id IN (SELECT l.from_page_id FROM links l WHERE l.to_page_id=t.id
+              AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
+                WHERE o.id=l.origin_page_id AND o.source_id=t.source_id AND ${visible('o')})))
+            AND COALESCE(p.effective_date,p.updated_at)>COALESCE(t.effective_date,t.updated_at)
+            AND ${visible('p')}
+            AND p.type NOT IN ('person','company','organization','entity','project','concept')
+            AND p.slug NOT LIKE 'wiki/agents/%'
+            AND p.slug NOT LIKE 'conversations/pmbrain/%'
+            AND COALESCE(p.frontmatter->>'dream_generated','false')<>'true'
+            AND COALESCE(p.frontmatter->>'document_ocr_deferred','false')<>'true'
+          ORDER BY d DESC,p.slug LIMIT 6
+       ) r
+      WHERE t.source_id=$1 AND t.slug=ANY($2::text[]) AND t.type='project' AND ${visible('t')}
+      ORDER BY r.d DESC,t.slug,r.slug`, [sourceId, projects]);
+  const result: ProjectMention[] = [];
+  const seen = new Set<string>();
+  for (const { body, project_title, ...row } of rows) {
+    if (seen.has(row.slug) || !body || !project_title || scanText(row.slug).length) continue;
+    const text = body.split(/<!---\s*gbrain:(?:facts|takes):begin/i, 1)[0]!;
+    const at = text.indexOf(project_title);
+    if (at < 0) continue;
+    const start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
+    const snippet = preview(text.slice(start).replace(/^#+\s+/, ''), ['world']);
+    if (!snippet || !snippet.includes(project_title)) continue;
+    seen.add(row.slug);
+    result.push({ ...row, title: redactFindings(row.title || row.slug).text, preview: snippet });
+    if (result.length === 8) break;
+  }
+  return result;
+}

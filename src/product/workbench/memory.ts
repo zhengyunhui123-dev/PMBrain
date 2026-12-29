@@ -160,10 +160,13 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
      FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[]) AND p.deleted_at IS NULL AND ${currentMemoryPageSql('p')}`,
     [opts.sourceId, wanted, restored]) : [];
   const pageBySlug = new Map(pages.map(page => [page.slug, page]));
-  const restoredPages: WorkbenchCitation[] = [];
+  const restoredPages: WorkbenchCitation[] = (pack?.newer_mentions ?? []).map(row => ({
+    sourceId: opts.sourceId, slug: row.slug, title: row.title,
+    snippet: `[${row.date_source === 'updated_at' ? '更新' : '资料日期'} ${row.date.slice(0, 10)}，请核对原文，提案不等于已批准] ${row.preview}`,
+  }));
   for (const slug of restored) {
     const page = pageBySlug.get(slug);
-    if (page?.snippet != null) restoredPages.push({ sourceId: opts.sourceId, slug, title: page.title, snippet: page.snippet.slice(0, 1600) });
+    if (page?.snippet != null && !restoredPages.some(row => row.slug === slug)) restoredPages.push({ sourceId: opts.sourceId, slug, title: page.title, snippet: page.snippet.slice(0, 1600) });
   }
   const directFacts = await findAmbientFacts(engine, { sourceId: opts.sourceId, query: opts.query, entities: pointers.map(row => row.slug) });
   const ids = new Set(directFacts.map(row => Number(row.id)));
