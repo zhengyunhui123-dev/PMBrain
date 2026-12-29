@@ -156,3 +156,56 @@ test('预算变更同时进入项目上下文和知识助手引用，按文档�
   }
   expect((await engine.getPage(slug,{sourceId}))?.compiled_truth).toContain('100万元');
 },60000);
+
+test('唯一简称找回未建链纪要，提案不覆盖确认金额，互相矛盾的确认记录须复核',async()=>{
+  const {recallWorkbenchMemory}=await import('../src/product/workbench/memory.ts');
+  const project='projects/atlas';
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date)
+    VALUES($1,$2,'星图数字化项目','project','原预算100万元','2026-11-01')`,[sourceId,project]);
+  await engine.setPageAliases(project,sourceId,['星图']);
+  const add=async(slug:string,day:number,body:string,meta={})=>{
+    await engine.executeRaw(`INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date,frontmatter)
+      VALUES($1,$2,$2,'note',$3,$4::text::timestamptz,$5::text::jsonb)`,
+      [sourceId,slug,body,'2026-11-'+day,JSON.stringify(meta)]);
+  };
+  await add('signed',10,'星图最终确认预算85万元。');
+  await add('repeat',11,'星图数字化项目批复预算850000元。');
+  await add('proposal',12,'星图预算建议调整为90万元，尚未批准。');
+  await add('hidden',13,'星图批准预算200万元。',{private:true});
+  await add('other',14,'星图二期项目确认预算500万元。');
+  const query='星图的预算是多少？';
+  const read=()=>buildContextPack(engine,{sourceId,query,sessionId:'alias',excludePrivate:true});
+  const first=await read();
+  const short=await buildContextPack(engine,{sourceId,query:'星图项目预算多少？',sessionId:'short',excludePrivate:true});
+  expect(short.newer_mentions.map(row=>row.slug)).toEqual(['proposal','repeat','signed']);
+  expect(first.newer_mentions.map(row=>row.slug)).toEqual(['proposal','repeat','signed']);
+  expect(first.text).toContain('尚未批准');
+  expect(first.newer_mentions.map(m=>m.linked)).toEqual([false,false,false]);
+  expect(first.newer_mentions.map(m=>m.budget?.status)).toEqual(['proposal','confirmed','confirmed']);
+  expect(first.text).not.toContain('金额冲突');
+  await add('conflict',15,'星图正式批准预算86万元。');
+  const result=await read();
+  expect(result.text).toContain('金额冲突');
+  expect(result.text).toContain('85万元');
+  expect(result.text).toContain('86万元');
+  expect(result.text).not.toContain('200万元');
+  const model=process.env.PMBRAIN_CONTEXT_EVAL_MODEL;
+  if(model){
+    const {chat,configureGateway,resetGateway}=await import('../src/core/ai/gateway.ts');
+    configureGateway({chat_model:model,env:process.env});
+    try{
+      for(const [pack,answer] of [[first,'850000'],[result,'CONFLICT']] as const){
+        const response=await chat({model,allowFallback:false,timeoutMs:25000,maxRetries:0,
+          messages:[{role:'user',content:`仅根据以下合成资料回答星图项目已确认的预算。排除提案，若确认金额不一致且未说明替代关系，仅输出 CONFLICT，否则仅输出以元计的整数。\n${pack.text}`}]});
+        expect(response.text.trim()).toBe(answer);
+      }
+    }finally{resetGateway();}
+  }
+  const citations=await recallWorkbenchMemory(engine,{sourceId,sessionId:'alias',query,lexicalOnly:true});
+  expect(citations.find(c=>c.slug==='conflict')?.snippet).toContain('金额冲突');
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,title,type,compiled_truth) VALUES($1,'projects/atlas2','星图二期项目','project','')`,[sourceId]);
+  await engine.setPageAliases('projects/atlas2',sourceId,['星图']);
+  expect((await read()).newer_mentions).toEqual([]);
+  const full=await buildContextPack(engine,{sourceId,query:'星图数字化项目预算多少',sessionId:'full',excludePrivate:true});
+  expect(full.newer_mentions.map(row=>row.slug)).toEqual(['repeat']);
+},60000);

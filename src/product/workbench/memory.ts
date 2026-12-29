@@ -162,7 +162,7 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
   const pageBySlug = new Map(pages.map(page => [page.slug, page]));
   const restoredPages: WorkbenchCitation[] = (pack?.newer_mentions ?? []).map(row => ({
     sourceId: opts.sourceId, slug: row.slug, title: row.title,
-    snippet: `[${row.date_source === 'updated_at' ? '更新' : '资料日期'} ${row.date.slice(0, 10)}，请核对原文，提案不等于已批准] ${row.preview}`,
+    snippet: `[${row.date_source === 'updated_at' ? '更新' : '资料日期'} ${row.date.slice(0, 10)}，${row.budget?.conflict ? '预算金额冲突，' : row.budget?.status === 'proposal' ? '预算提案，' : ''}请核对原文，提案不等于已批准] ${row.preview}`,
   }));
   for (const slug of restored) {
     const page = pageBySlug.get(slug);

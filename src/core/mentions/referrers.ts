@@ -16,6 +16,7 @@
  *   count as links to the page.
  */
 
+import { budgetEvidence, markBudgetConflicts, type BudgetEvidence } from './project-budget.ts';
 import type { BrainEngine } from '../engine.ts';
 import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePagesFilterFragment as privatePagesFilterFragmentFast } from '../search/private-visibility.ts';
 import { isIdentityUnionEnabled, listEntityIdentities } from '../entity-identity.ts';
@@ -227,6 +228,8 @@ export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerSco
 export interface ProjectMention {
   source_id: string;
   project_slug: string;
+  budget?: BudgetEvidence;
+  linked: boolean;
   project_date: string;
   slug: string;
   date: string;
@@ -241,22 +244,47 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
   if (enabled && ['false','0','off','no'].includes(enabled.trim().toLowerCase())) return [];
   const visible = (alias: string) => pageReadFilter(alias, { excludePrivate: true }, [], true);
   const rows = await engine.executeRaw<Omit<ProjectMention,'preview'> & { body: string; project_title: string }>(
-    `SELECT t.source_id, t.slug AS project_slug, t.title AS project_title,
+    `WITH recent AS MATERIALIZED (
+       SELECT id FROM pages WHERE source_id=$1 AND deleted_at IS NULL
+       ORDER BY COALESCE(effective_date,updated_at) DESC,id DESC LIMIT 48
+     ), targets AS MATERIALIZED (
+       SELECT t.id,t.source_id,t.slug,t.title,t.updated_at,t.effective_date,
+         ARRAY(SELECT a.alias_norm FROM page_aliases a
+           WHERE a.source_id=t.source_id AND a.slug=t.slug AND length(a.alias_norm) BETWEEN 2 AND 48
+             AND NOT EXISTS (SELECT 1 FROM page_aliases b JOIN pages q ON q.source_id=b.source_id AND q.slug=b.slug
+               WHERE b.source_id=a.source_id AND b.alias_norm=a.alias_norm AND b.slug<>a.slug AND q.deleted_at IS NULL)
+           ORDER BY length(a.alias_norm) DESC,a.alias_norm LIMIT 8) AS aliases
+       FROM pages t WHERE t.source_id=$1 AND t.slug=ANY($2::text[]) AND t.type='project' AND ${visible('t')}
+     )
+     SELECT t.source_id, t.slug AS project_slug, r.name AS project_title, r.linked,
             ${dateText('COALESCE(t.effective_date,t.updated_at)')} AS project_date,
             r.slug, left(r.title,160) AS title, ${dateText('r.d')} AS date, r.date_source,
             CASE WHEN length(r.compiled_truth)<=4000 OR strpos(r.compiled_truth,'gbrain:')>0
               THEN left(r.compiled_truth,4000)
-              ELSE substring(r.compiled_truth FROM greatest(1,strpos(r.compiled_truth,t.title)-120) FOR 640)
+              ELSE substring(r.compiled_truth FROM greatest(1,strpos(lower(r.compiled_truth),lower(r.name))-120) FOR 640)
             END AS body
-       FROM pages t
+       FROM targets t
        CROSS JOIN LATERAL (
-         SELECT p.slug,p.title,p.compiled_truth,COALESCE(p.effective_date,p.updated_at) AS d,
+         SELECT p.slug,p.title,p.compiled_truth,hit.name,c.linked,COALESCE(p.effective_date,p.updated_at) AS d,
                 CASE WHEN p.effective_date IS NULL THEN 'updated_at' ELSE COALESCE(p.effective_date_source,'effective_date') END AS date_source
-           FROM pages p
+           FROM (
+             (SELECT f.id,true AS linked FROM pages f
+               WHERE f.source_id=t.source_id AND ${visible('f')}
+                 AND f.id IN (SELECT l.from_page_id FROM links l WHERE l.to_page_id=t.id
+                   AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
+                     WHERE o.id=l.origin_page_id AND o.source_id=t.source_id AND ${visible('o')})))
+               ORDER BY COALESCE(f.effective_date,f.updated_at) DESC,f.slug LIMIT 24)
+             UNION ALL
+             SELECT recent.id,false FROM recent WHERE NOT EXISTS (
+               SELECT 1 FROM links l WHERE l.from_page_id=recent.id AND l.to_page_id=t.id)
+           ) c JOIN pages p ON p.id=c.id
+           CROSS JOIN LATERAL (
+             SELECT n.name FROM unnest(array_prepend(t.title,t.aliases)) WITH ORDINALITY n(name,ord)
+             WHERE length(n.name)>=2 AND (strpos(lower(left(p.compiled_truth,4000)),lower(n.name))>0
+               OR (n.ord=1 AND c.linked AND octet_length(p.compiled_truth)>4000))
+             ORDER BY n.ord LIMIT 1
+           ) hit
           WHERE p.source_id=t.source_id AND p.id<>t.id
-            AND p.id IN (SELECT l.from_page_id FROM links l WHERE l.to_page_id=t.id
-              AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
-                WHERE o.id=l.origin_page_id AND o.source_id=t.source_id AND ${visible('o')})))
             AND COALESCE(p.effective_date,p.updated_at)>COALESCE(t.effective_date,t.updated_at)
             AND ${visible('p')}
             AND p.type NOT IN ('person','company','organization','entity','project','concept')
@@ -264,23 +292,30 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
             AND p.slug NOT LIKE 'conversations/pmbrain/%'
             AND COALESCE(p.frontmatter->>'dream_generated','false')<>'true'
             AND COALESCE(p.frontmatter->>'document_ocr_deferred','false')<>'true'
-          ORDER BY d DESC,p.slug LIMIT 6
+          ORDER BY d DESC,p.slug LIMIT 12
        ) r
-      WHERE t.source_id=$1 AND t.slug=ANY($2::text[]) AND t.type='project' AND ${visible('t')}
       ORDER BY r.d DESC,t.slug,r.slug`, [sourceId, projects]);
   const result: ProjectMention[] = [];
   const seen = new Set<string>();
   for (const { body, project_title, ...row } of rows) {
     if (seen.has(row.slug) || !body || !project_title || scanText(row.slug).length) continue;
     const text = body.split(/<!---\s*gbrain:(?:facts|takes):begin/i, 1)[0]!;
-    const at = text.indexOf(project_title);
+    const at = text.toLowerCase().indexOf(project_title.toLowerCase());
     if (at < 0) continue;
+    const name = text.slice(at, at + project_title.length);
+    const suffix = text.slice(at + name.length);
+    if (/^(?:第?[一二三四五六七八九十0-9]+期|[甲乙丙丁]方)/.test(suffix)) continue;
+    if (!row.linked && /^\p{Script=Han}{1,12}项目/u.test(suffix) && !suffix.startsWith('项目')) continue;
+    if (/[a-z0-9]/i.test(name.at(-1)!) && /^[a-z0-9_-]/i.test(suffix)) continue;
+    if (/^[a-z0-9]/i.test(name) && at && /[a-z0-9_-]/i.test(text[at-1]!)) continue;
     const start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
     const snippet = preview(text.slice(start).replace(/^#+\s+/, ''), ['world']);
-    if (!snippet || !snippet.includes(project_title)) continue;
+    if (!snippet || !snippet.includes(name)) continue;
     seen.add(row.slug);
-    result.push({ ...row, title: redactFindings(row.title || row.slug).text, preview: snippet });
+    const budget = start > 0 && text[start - 1] !== '\n' ? undefined : budgetEvidence(snippet, name);
+    result.push({ ...row, budget, title: redactFindings(row.title || row.slug).text, preview: snippet });
     if (result.length === 8) break;
   }
+  markBudgetConflicts(result);
   return result;
 }

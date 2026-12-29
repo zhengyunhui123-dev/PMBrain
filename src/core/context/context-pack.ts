@@ -1,8 +1,9 @@
 /** Deterministic, Source-scoped context pack and delta assembly. */
+import { queryTerms } from '../facts/ambient-topics.ts';
 import { newerProjectMentions, type ProjectMention } from '../mentions/referrers.ts';
 import { redactFindings } from '../secret-scan.ts';
 import type { BrainEngine } from '../engine.ts';
-import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, ambientQueryTopics, ambientTopicMatches } from '../facts/ambient-recall.ts';
+import { ACTIVE_FACT_SQL, USEFUL_FACT_SQL, ambientTopicMatches } from '../facts/ambient-recall.ts';
 import { pageReadFilter } from '../search/read-policy-sql.ts';
 import { privateProvenanceFilterFragment } from '../search/private-visibility.ts';
 import { resolveEntitiesToPointers, type ReflexPointer } from './retrieval-reflex.ts';
@@ -54,12 +55,21 @@ export async function buildContextPack(
   }
 
   let pointers: ReflexPointer[] = [];
-  const topics = [...new Set([...(opts.query ? ambientQueryTopics(opts.query.slice(0, 240)) : []), ...entities])].slice(0, MAX_ENTITIES);
-  if (topics.length > 0) {
+  const terms = opts.query ? queryTerms(opts.query.slice(0, 240)) : { words: [], anchors: [] };
+  const leadingProject = opts.query?.trim().match(/^([\p{Script=Han}a-zA-Z0-9_-]{2,32}?项目)/u)?.[1];
+  const topics = [...new Set([...(leadingProject ? [leadingProject] : []), ...terms.anchors, ...entities])].slice(0, MAX_ENTITIES);
+  const aliasTerms = terms.anchors.length
+    ? terms.anchors.filter(topic => topic.endsWith('项目')).map(topic => topic.slice(0, -2))
+    : terms.words;
+  const aliases = aliasTerms
+    .map(word => word.replace(/的$/u, ''))
+    .filter(word => word.length >= 2 && !topics.includes(word) && !/^(预算|多少|进展|情况|时间|计划|项目|状态|验收|最新|现在)$/.test(word));
+  if (topics.length || aliases.length) {
     const block = await resolveEntitiesToPointers(
       engine,
       opts.sourceId,
-      topics.map((entity) => ({ display: entity, query: entity })),
+      [...topics.map(entity => ({ display: entity, query: entity })),
+       ...aliases.map(query => ({ display: query, query, weak: true }))],
       { maxPointers: MAX_ENTITIES, suppression: 'slug-only' },
     );
     pointers = block?.pointers ?? [];
@@ -75,14 +85,16 @@ export async function buildContextPack(
     );
     for (const row of rows) if (row.type === 'project') projects.add(row.slug);
     const visible = new Map(rows.map(row => [row.slug, row.title]));
-    pointers = pointers.filter(row => visible.has(row.slug));
+    pointers = pointers.filter(row => visible.has(row.slug)
+      && (!row.matchedNorm || !aliases.includes(row.matchedNorm) || projects.has(row.slug)));
     checkpoints = checkpoints.filter(row => visible.has(row.slug)).map(row => ({
       ...row, title: (visible.get(row.slug) || row.slug).replace(/\s+/g, ' ').trim().slice(0, 300),
     }));
   }
   if (opts.query) {
     const query = opts.query.slice(0, 240);
-    pointers = pointers.filter(pointer => ambientTopicMatches(query, pointer.display) || ambientTopicMatches(query, pointer.slug));
+    pointers = pointers.filter(pointer => ambientTopicMatches(query, pointer.display) || ambientTopicMatches(query, pointer.slug)
+      || (pointer.arm === 'alias' && pointer.matchedNorm && aliases.includes(pointer.matchedNorm)));
     checkpoints = checkpoints.filter(checkpoint => ambientTopicMatches(query, checkpoint.title) || ambientTopicMatches(query, checkpoint.slug));
   }
   const lines = [DATA_ENVELOPE];
@@ -102,6 +114,7 @@ export async function buildContextPack(
   const newer_mentions = await newerProjectMentions(engine, opts.sourceId, targets);
   if (newer_mentions.length) {
     lines.push('## 较项目页更新的关联资料（仅供核对，提案不等于已批准，日期可能为更新时间）');
+    if (newer_mentions.some(row => row.budget?.conflict)) lines.push('预算金额冲突，请核查原件、适用范围和生效顺序，不能仅按日期选定金额。');
     lines.push(JSON.stringify(newer_mentions));
   }
   const hasContent = pointers.length > 0 || checkpoints.length > 0;
