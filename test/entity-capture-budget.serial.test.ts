@@ -286,6 +286,8 @@ test('旧版成功凭据可沿用，标题或模型改变时重新识别',async(
   const [page]=(await selectEntityCaptureCandidates(engine,'vault'));
   await engine.executeRaw("UPDATE minion_jobs SET idempotency_key=$1,data=jsonb_set(data,'{system}',$2::jsonb) WHERE name='subagent'",[entityCaptureIdempotencyKey(page!),JSON.stringify(readIngestContract())]);
   calls=0;await runPhaseCaptureEntities(engine,options);expect(calls).toBe(0);
+  await engine.executeRaw("UPDATE minion_jobs SET idempotency_key=idempotency_key||':retry:123' WHERE name='subagent'");
+  await runPhaseCaptureEntities(engine,options);expect(calls).toBe(0);
   await engine.putPage('notes/legacy',{type:'note',title:'变更后的标题',compiled_truth:page!.body,frontmatter:{}},{sourceId:'vault'});
   await runPhaseCaptureEntities(engine,options);expect(calls).toBe(1);
   calls=0;

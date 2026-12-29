@@ -358,3 +358,82 @@ test('同一长文中反复命中的短回执只核验一次，不重复付费�
     expect((await runPhaseCaptureEntities(engine,options)).details.pages_cached).toBe(1);
   }
 },120000);
+
+test('长文规划按批核对旧回执，受限窗口不会逐段查询',async()=>{
+  for(const length of [8001,64000]){
+    await resetPgliteState(engine as PGLiteEngine);
+    await engine.setConfig('version','140');
+    await engine.setConfig('pmbrain.schema.version','140');
+    const slug='notes/legacy-plan';
+    await engine.putPage(slug,{type:'note',title:slug,compiled_truth:'甲'.repeat(length),frontmatter:{}});
+    let queries=0;
+    const raw=engine.executeRaw;
+    engine.executeRaw=function(this:BrainEngine,sql,params){
+      if(sql.includes('minion_jobs')&&JSON.stringify(params).includes('dream:entity-ingest:v3:'))queries++;
+      return raw.call(this,sql,params);
+    } as BrainEngine['executeRaw'];
+    try{
+      const run=await runPhaseCaptureEntities(engine,{model:'anthropic:claude-sonnet-4-6',budget:{costCapCny:null,ollama:true},window:{maxChunks:1,maxDurationMs:300000},
+        handler:async()=>({ingest_verified:true,ingest_entities:[],result:'{"entities":[],"relations":[],"no_entities":true}',tokens:{in:1,out:1},stop_reason:'end_turn'})});
+      expect(run.status,run.summary).not.toBe('error');
+      expect(queries).toBe(1);
+    }finally{engine.executeRaw=raw;}
+  }
+},120000);
+
+test('快速维护不复用已经转为私有的原件回执',async()=>{
+  for(const privacy of [{private:true},{visibility:'private'}]){
+    await resetPgliteState(engine as PGLiteEngine);
+    await engine.setConfig('version','140');
+    await engine.setConfig('pmbrain.schema.version','140');
+    const body='用于复核历史资料权限变化的日常工作记录，没有需要单独建档的内容。'.repeat(3);
+    const write=(slug:string,frontmatter:Record<string,unknown>)=>engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter});
+    const calls:string[]=[];
+    const handler:NonNullable<CaptureEntitiesOpts['handler']>=async ctx=>{
+      calls.push((ctx.data as any).ingest_context.slug);
+      return {ingest_verified:true,ingest_entities:[],result:'{"entities":[],"relations":[],"no_entities":true}',tokens:{in:1,out:1},stop_reason:'end_turn'};
+    };
+    const opts={sourceId:'default',quickEntitiesOnly:true,model:'anthropic:claude-sonnet-4-6',handler,budget:{costCapCny:null,ollama:true}};
+    await write('notes/original',{});
+    expect((await runPhaseCaptureEntities(engine,opts)).status).toBe('ok');
+    await write('notes/original',privacy);
+    await write('notes/copy',{});
+    expect((await runPhaseCaptureEntities(engine,opts)).status).toBe('ok');
+    expect(calls).toEqual(['notes/original','notes/copy']);
+  }
+},120000);
+
+test('复用长文回执时锁定两份来源只返回摘要，锁定前转为私有的原件不能复用',async()=>{
+  const {reuseCaptureReceipt}=await import('../src/core/pmbrain-adapters/entity-capture-receipts.ts');
+  await resetPgliteState(engine as PGLiteEngine);
+  await engine.setConfig('version','140');
+  await engine.setConfig('pmbrain.schema.version','140');
+  const measured=Object.create(engine) as BrainEngine;
+  let bytes=0;
+  measured.transaction=run=>engine.transaction(tx=>{
+    const wrapper=Object.create(tx) as BrainEngine;
+    wrapper.executeRaw=async<T>(sql:string,args?:unknown[])=>{
+      const rows=await tx.executeRaw<T>(sql,args);
+      bytes+=Buffer.byteLength(JSON.stringify(rows));
+      return rows;
+    };
+    return run(wrapper);
+  });
+  for(const n of [8001,160000]){
+    const body='资料📝'.repeat(n);
+    const make=async(slug:string)=>{
+      await engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter:{}});
+      const [page]=await engine.executeRaw<{id:number;incarnation:string}>(`SELECT p.id,s.incarnation::text FROM pages p JOIN sources s ON p.source_id=s.id WHERE p.slug=$1 AND p.source_id='default'`,[slug]);
+      return {slug,sourceId:'default',pageId:page!.id,sourceIncarnation:page!.incarnation,body,chunkBody:body.slice(0,8000)};
+    };
+    const original=await make('notes/old-'+n);
+    const copy=await make('notes/new-'+n);
+    const receipt={capture_proof:[],result:'{"entities":[],"relations":[],"no_entities":true}'};
+    bytes=0;
+    expect(await reuseCaptureReceipt(measured,copy,receipt,original)).not.toBeNull();
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThan(1024);
+    await engine.executeRaw("UPDATE pages SET frontmatter=jsonb_build_object('private',true) WHERE id=$1",[original.pageId]);
+    expect(await reuseCaptureReceipt(engine,copy,receipt,original)).toBeNull();
+  }
+},60000);

@@ -228,18 +228,20 @@ function legacyChunkKey(fullDigest:string,chunkIndex:number,chunkBody:string){
 
 }
 
-async function hasCompletedCaptureJob(engine: BrainEngine, baseKey: string,model?:string,system?:string,title?:string): Promise<boolean> {
-  const rows = await engine.executeRaw<{ done: number }>(
-    `SELECT 1::int AS done
-       FROM minion_jobs
-      WHERE status = 'completed' AND result->>'ingest_verified'='true' AND COALESCE(result->>'graph_reconciled','true')='true'
-        AND (idempotency_key = $1 OR idempotency_key LIKE $2)
-        AND ($3::text IS NULL OR data->>'model'=$3) AND ($4::text IS NULL OR data->>'system'=$4)
-        AND ($5::text IS NULL OR position($5 in data->>'prompt')>0)
-      LIMIT 1`,
-    [baseKey, `${baseKey}:retry:%`,model??null,system??null,title==null?null:`\n标题: ${title}\n`],
+async function completedLegacyKeys(engine: BrainEngine, keys: string[], model: string, system: string, title: string) {
+  const rows = await engine.executeRaw<{key:string}>(
+    `SELECT wanted.key FROM unnest($1::text[]) wanted(key)
+      WHERE EXISTS (
+        SELECT 1 FROM minion_jobs
+        WHERE status='completed' AND result->>'ingest_verified'='true'
+          AND COALESCE(result->>'graph_reconciled','true')='true'
+          AND idempotency_key >= wanted.key AND idempotency_key < (wanted.key || ':retrz')
+          AND (idempotency_key = wanted.key OR idempotency_key LIKE wanted.key || ':retry:%')
+          AND data->>'model'=$2 AND data->>'system'=$3 AND position($4 in data->>'prompt')>0
+      )`,
+    [keys,model,system,`\n标题: ${title}\n`],
   );
-  return rows.length > 0;
+  return new Set(rows.map(row=>row.key));
 }
 
 async function acknowledgedIngestEntities(engine:BrainEngine,page:EntityCaptureChunk,index:CaptureEntityBrief[],bodyHash:string):Promise<CaptureEntityBrief[]>{
@@ -773,7 +775,17 @@ export async function runPhaseCaptureEntities(
       AND result ? 'capture_proof' AND idempotency_key LIKE $1 AND idempotency_key >= $4 AND idempotency_key < $5 AND length(data->'ingest_context'->>'chunkBody')>0
       AND position(data->'ingest_context'->>'chunkBody' in $2)>0
       ORDER BY body,id DESC LIMIT $3`,[`${scopeKey}:%`,page.body,Math.ceil(page.body.length/(ENTITY_CAPTURE_CHUNK_CHARS-ENTITY_CAPTURE_CHUNK_OVERLAP))*4+4,`${scopeKey}:0`,`${scopeKey}:g`]);
-    const pendingChunks:Array<{start:number;length:number;index:number;force:boolean}>=[];
+    const pendingChunks:PendingPage['chunks']=[];
+    const window:Array<{chunk:PendingPage['chunks'][number];key?:string}>=[];
+    const flush=async()=>{
+      const keys=window.flatMap(item=>item.key?[item.key]:[]);
+      const completed=keys.length?await completedLegacyKeys(engine,keys,chosen.model,legacyContract,page.title):new Set<string>();
+      for(const {chunk,key} of window){
+        if(key&&completed.has(key)){manifest.eligible=false;previouslyCompleted++;}
+        else pendingChunks.push(chunk);
+      }
+      window.length=0;
+    };
     const manifest={page:reference,entities:new Map<string,{slug:string;sourceId:string}>(),proofs:[] as NonNullable<CaptureReceipt['capture_proof']>,receiptIds:new Set<number>(),chunks:0,complete:false,eligible:true,unresolved:[] as unknown[]};
     manifestPages.set(manifestId(reference),manifest);
     let chunkIndex=0;
@@ -801,12 +813,11 @@ export async function runPhaseCaptureEntities(
           continue;
         }
       }
-      if(!fragment.reused){
-        const key=legacyChunkKey(legacyDigest??=legacyPageDigest(page),index,fragment.body);
-        if(await hasCompletedCaptureJob(engine,key,chosen.model,legacyContract,page.title)){manifest.eligible=false;previouslyCompleted++;continue;}
-      }
-      pendingChunks.push({start:fragment.start,length:fragment.body.length,index,force:fragment.reused});
+      const key=fragment.reused?undefined:legacyChunkKey(legacyDigest??=legacyPageDigest(page),index,fragment.body);
+      window.push({chunk:{start:fragment.start,length:fragment.body.length,index,force:fragment.reused},key});
+      if(window.length===128){await flush();throwIfAborted(opts.signal,'[dream] capture planning');}
     }
+    if(window.length)await flush();
     manifest.chunks=chunkIndex;manifest.complete=pendingChunks.length===0;
     candidatesPlanned++;
     opts.onProgress?.({done:candidatesPlanned,total:candidates.length,remaining:candidates.length-candidatesPlanned,active:0,unit:'份资料',file:reference.slug,stage:'检查分块凭据',elapsed_ms:Date.now()-captureStartedAt});
@@ -832,7 +843,7 @@ export async function runPhaseCaptureEntities(
   const sourceSlugs = new Set<string>();
   const createdEntitySlugs = new Set<string>();
   const createdEntityRefs=new Map<string,{slug:string;sourceId:string}>();
-  const sourceRefs=new Map<string,EntityCaptureCandidate>(cachedSources);
+  const sourceRefs=new Map<string,EntityCaptureCandidate>();
   const relationSlugs = new Set<string>(initialRepair.slugs);
   let pagesSubmitted = 0;
   let pagesProcessed = 0;
@@ -851,7 +862,7 @@ export async function runPhaseCaptureEntities(
   let directLinks = 0;
   let pendingReview = 0;
   let itemFailures = 0;
-  const recognizedEntities=new Map<string,{slug:string;sourceId:string}>(cachedEntities);
+  const recognizedEntities=new Map<string,{slug:string;sourceId:string}>();
   const unresolvedReferences:unknown[]=[...cachedWarnings];
   let inputTokens = 0;
   let outputTokens = 0;
@@ -899,7 +910,9 @@ export async function runPhaseCaptureEntities(
   };
   const reuseDuplicateChunk=async(chunk:EntityCaptureChunk):Promise<boolean>=>{
     if(!opts.quickEntitiesOnly)return false;
-    const rows=await engine.executeRaw<{id:number;receipt:CaptureReceipt;origin:CaptureOrigin}>(`SELECT j.id,j.result AS receipt,j.data->'ingest_context' AS origin FROM minion_jobs j
+    const rows=await engine.executeRaw<{id:number;receipt:CaptureReceipt;origin:CaptureOrigin}>(`SELECT j.id,j.result AS receipt,jsonb_build_object(
+        'slug',p.slug,'sourceId',p.source_id,'pageId',p.id,'sourceIncarnation',s.incarnation::text,
+        'chunkBody',$2::text,'bodyHash',COALESCE(j.data->'ingest_context'->>'bodyHash',encode(sha256(convert_to(p.compiled_truth,'UTF8')),'hex'))) AS origin FROM minion_jobs j
       JOIN pages p ON p.slug=j.data->'ingest_context'->>'slug' AND p.source_id=j.data->'ingest_context'->>'sourceId'
       JOIN sources s ON s.id=p.source_id
       WHERE j.status='completed'
@@ -908,7 +921,10 @@ export async function runPhaseCaptureEntities(
         AND j.data->'ingest_context'->>'sourceId'=$1
         AND j.data->'ingest_context'->>'chunkBody'=$2
         AND (left(j.data->>'system',length($3))=$3 OR left(j.data->>'system',length($4))=$4)
-        AND p.deleted_at IS NULL AND NOT s.archived AND CASE WHEN j.data->'ingest_context' ? 'bodyHash'
+        AND p.deleted_at IS NULL AND NOT s.archived
+        AND COALESCE(p.frontmatter->>'private','false')<>'true'
+        AND COALESCE(p.frontmatter->>'visibility','world')<>'private'
+        AND CASE WHEN j.data->'ingest_context' ? 'bodyHash'
           THEN encode(sha256(convert_to(p.compiled_truth,'UTF8')),'hex')=j.data->'ingest_context'->>'bodyHash'
           ELSE p.compiled_truth=j.data->'ingest_context'->>'body' END
         AND p.id::text=j.data->'ingest_context'->>'pageId' AND s.incarnation::text=j.data->'ingest_context'->>'sourceIncarnation'
@@ -976,7 +992,6 @@ export async function runPhaseCaptureEntities(
       throwIfAborted(opts.signal, '[dream] capture entities');
       if (opts.roundWork && windowReached()) { windowDeferred = true; break; }
       if(stopState()){budgetStop='cost';break;}
-      const beforeIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
       let indexRead: Promise<CaptureEntityBrief[]> | undefined;
       const batchEnd = Math.min(candidates.length, cursor + (opts.memoryConstrained?.() ? Math.min(4, batchSize) : batchSize));
       const references=candidates.slice(cursor,batchEnd);
@@ -1019,8 +1034,12 @@ export async function runPhaseCaptureEntities(
         const repaired=await repairCaptureRelations(engine,opts,[...cachedEntities.values(),...cachedSources.values()]);
         cachedLinks+=repaired.ner+repaired.extracted;
         await engine.executeRaw("UPDATE minion_jobs SET result=jsonb_set(result,'{graph_reconciled}','true'::jsonb) WHERE id=ANY($1::int[]) AND status='completed'",[[...cachedJobIds]]);
-        cachedRepairNeeded=false;cachedJobIds.clear();
+        cachedRepairNeeded=false;
       }
+      cachedJobIds.clear();
+      cachedSources.clear();
+      cachedEntities.clear();
+      const beforeIndex = batch.length ? await loadCaptureEntityIndex(engine, opts.sourceId) : [];
       try{await runCaptureWindow(batch,(item,slot)=>withDuplicateLock(item,async()=>{
         throwIfAborted(opts.signal, '[dream] capture entities');
         const pageStop = stopState();
@@ -1271,7 +1290,7 @@ export async function runPhaseCaptureEntities(
         if(opts.signal?.aborted)failureReason=ingestAbortKind(opts.signal);
       }
       if(fatalState.result&&!opts.signal?.aborted){failureReason=fatalState.result.reason;modelError=fatalState.result.message;fatalFailure=true;}
-      const afterIndex = await loadCaptureEntityIndex(engine, opts.sourceId);
+      const afterIndex = batch.length ? await loadCaptureEntityIndex(engine, opts.sourceId) : [];
       const known = new Set(beforeIndex.map(entity => `${entity.sourceId}\0${entity.slug}`));
       for (const entity of afterIndex) {
         if (!known.has(`${entity.sourceId}\0${entity.slug}`)){createdEntitySlugs.add(entity.slug);createdEntityRefs.set(`${entity.sourceId}:${entity.slug}`,entity);}

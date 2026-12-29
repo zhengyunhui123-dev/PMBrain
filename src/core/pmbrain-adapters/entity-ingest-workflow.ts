@@ -91,12 +91,23 @@ export function readEntityCaptureContract(skillsDir=locateIngestSkillsDir()):str
   return compileCaptureContract(['ingest/SKILL.md','_brain-filing-rules.md','conventions/quality.md'].map(path=>readFileSync(join(skillsDir,path),'utf8')));
 }
 
-async function checkSourceIdentity(engine:BrainEngine,context:EntityIngestContext,pageId:number):Promise<void>{
-  if(context.pageId!=null&&context.pageId!==pageId)throw new UnrecoverableError('ingest source identity changed');
-  if(context.sourceIncarnation!=null){
-    const [source]=await engine.executeRaw<{incarnation:string}>('SELECT incarnation::text incarnation FROM sources WHERE id=$1 AND NOT archived FOR SHARE',[context.sourceId]);
-    if(source?.incarnation!==context.sourceIncarnation)throw new UnrecoverableError('ingest source incarnation changed');
-  }
+export async function lockIngestSource(engine:BrainEngine,context:Pick<EntityIngestContext,'sourceId'|'slug'>){
+  const [row]=await engine.executeRaw<{id:number;digest:string;incarnation:string}>(`
+    SELECT p.id,encode(sha256(convert_to(p.compiled_truth,'UTF8')),'hex') AS digest,s.incarnation::text AS incarnation
+    FROM pages p JOIN sources s ON s.id=p.source_id
+    WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived
+      AND COALESCE(p.frontmatter->>'private','false')<>'true'
+      AND COALESCE(p.frontmatter->>'visibility','world')<>'private'
+    FOR SHARE OF p,s`,[context.slug,context.sourceId]);
+  return row;
+}
+
+async function requireIngestSource(tx:BrainEngine,context:EntityIngestContext,message:string){
+  const source=await lockIngestSource(tx,context);
+  if(!source||source.digest!==createHash('sha256').update(context.body).digest('hex'))throw new UnrecoverableError(message);
+  if(context.pageId!=null&&context.pageId!==source.id)throw new UnrecoverableError('ingest source identity changed');
+  if(context.sourceIncarnation!=null&&context.sourceIncarnation!==source.incarnation)throw new UnrecoverableError('ingest source incarnation changed');
+  return source;
 }
 
 export function ingestOriginField(context:Pick<EntityIngestContext,'sourceId'|'body'>): string {
@@ -338,9 +349,7 @@ export function entityIngestTools(tools:ToolDef[],context:EntityIngestContext):T
         await relationEvidence(ctx.engine,context,relation,from,to);
         return await ctx.engine.transaction(async tx=>{
           await tx.executeRaw('SELECT id FROM pages WHERE (slug=$1 AND source_id=$2) OR(slug=$3 AND source_id=$4) OR(slug=$5 AND source_id=$6) ORDER BY id FOR SHARE',[context.slug,context.sourceId,from.slug,from.sourceId,to.slug,to.sourceId]);
-          const original=await tx.getPage(context.slug,{sourceId:context.sourceId});
-          if(!original||original.deleted_at||original.compiled_truth!==context.body)throw new UnrecoverableError('ingest source changed before relationship write');
-          await checkSourceIdentity(tx,context,original.id);
+          await requireIngestSource(tx,context,'ingest source changed before relationship write');
           const created=await tx.addLinksBatch([managedLink(context,from,to,relation.link_type,relation.evidence)]);
           const output={status:'ok',from:`${from.sourceId}:${from.slug}`,to:`${to.sourceId}:${to.slug}`,origin:context.slug,evidence:relation.evidence,ingest_links_created:created};
           await ctx.persistCommit?.(tx,output);
@@ -370,10 +379,7 @@ export function entityIngestTools(tools:ToolDef[],context:EntityIngestContext):T
       let prepared=await preparePageImport(ctx.engine,writeInput);
       return ctx.engine.transaction(async tx=>{
         if(name==='put_page')await tx.executeRaw('SELECT pg_advisory_xact_lock(hashtext($1))',[`entity-ingest:${sourceId}:${slug}`]);
-        await tx.executeRaw('SELECT id FROM pages WHERE slug=$1 AND source_id=$2 FOR SHARE',[context.slug,context.sourceId]);
-        const original=await tx.getPage(context.slug,{sourceId:context.sourceId});
-        if(!original||original.deleted_at||original.compiled_truth!==context.body)throw new UnrecoverableError('ingest source changed before entity write');
-        await checkSourceIdentity(tx,context,original.id);
+        await requireIngestSource(tx,context,'ingest source changed before entity write');
         const [current]=await tx.executeRaw<{revision:string}>('SELECT knowledge_revision::text revision FROM pages WHERE slug=$1 AND source_id=$2 FOR UPDATE',[slug,sourceId]);
         if(name==='put_page'){
           const [read]=await tx.executeRaw<{revision:string}>(`SELECT o->>'ingest_revision' revision FROM
@@ -484,10 +490,7 @@ export async function finalizeEntityIngest(engine:BrainEngine,context:EntityInge
   const rows=[...entities.flatMap(entity=>[managedLink(context,entity,origin,'mentions',entity.evidence),managedLink(context,origin,entity,'mentions',entity.evidence)]),
     ...relations.map(({relation,from,to})=>managedLink(context,from,to,relation.link_type,relation.evidence))];
   const linksCreated=await engine.transaction(async tx=>{
-    await tx.executeRaw('SELECT id FROM pages WHERE slug=$1 AND source_id=$2 FOR SHARE',[context.slug,context.sourceId]);
-    const source=await tx.getPage(context.slug,{sourceId:context.sourceId});
-    if(!source||source.deleted_at||source.compiled_truth!==context.body)throw new UnrecoverableError('ingest source changed; retry current document');
-    await checkSourceIdentity(tx,context,source.id);
+    const source=await requireIngestSource(tx,context,'ingest source changed; retry current document');
     const created=rows.length?await tx.addLinksBatch(rows):0;
     if (rows.length) {
       const [invalid] = await tx.executeRaw<{ from_slug: string; to_slug: string }>(

@@ -1,7 +1,7 @@
 import { currentMemoryPageSql } from './memory-projections.ts';
 import { createHash } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
-import { finalizeEntityIngest,type EntityIngestContext } from './entity-ingest-workflow.ts';
+import { finalizeEntityIngest,lockIngestSource,type EntityIngestContext } from './entity-ingest-workflow.ts';
 import { UnrecoverableError } from '../minions/types.ts';
 import { parseLlmJson } from '../llm-json.ts';
 
@@ -67,19 +67,18 @@ export async function reuseCaptureReceipt(engine:BrainEngine,context:EntityInges
   try{
     return await engine.transaction(async tx=>{
       let rebound=false;
-      const [source]=await tx.executeRaw<{id:number;body:string;incarnation:string}>(`SELECT p.id,p.compiled_truth AS body,s.incarnation::text incarnation
-        FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`,[context.slug,context.sourceId]);
-      if(!source||source.id!==context.pageId||source.body!==context.body||source.incarnation!==context.sourceIncarnation)throw new Error('实体识别原文身份或内容已改变');
+      const bodyHash=hash(context.body);
+      const source=await lockIngestSource(tx,context);
+      if(!source||source.id!==context.pageId||source.digest!==bodyHash||source.incarnation!==context.sourceIncarnation)throw new Error('实体识别原文身份或内容已改变');
       const originalHash=duplicateOf && (duplicateOf.bodyHash??(typeof duplicateOf.body==='string'?hash(duplicateOf.body):undefined));
       if(duplicateOf){
-        const [original]=await tx.executeRaw<{id:number;body:string;incarnation:string}>(`SELECT p.id,p.compiled_truth AS body,s.incarnation::text incarnation
-          FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`,[duplicateOf.slug,duplicateOf.sourceId]);
-        if(!original||original.id!==duplicateOf.pageId||hash(original.body)!==originalHash||original.incarnation!==duplicateOf.sourceIncarnation)throw new UnrecoverableError('cached original document changed');
+        const original=await lockIngestSource(tx,duplicateOf);
+        if(!original||original.id!==duplicateOf.pageId||original.digest!==originalHash||original.incarnation!==duplicateOf.sourceIncarnation)throw new UnrecoverableError('cached original document changed');
       }
       const proofs = receipt.capture_proof!;
       if (proofs.some(proof => ![context.sourceId,'default'].includes(proof.sourceId))) throw new Error('实体识别回执越过 Source 边界');
       const chunkHash = hash(context.chunkBody);
-      const bodyHash = hash(context.body);
+
 
       const grouped = new Map<number, EntityProof[]>();
       for (const proof of proofs) {

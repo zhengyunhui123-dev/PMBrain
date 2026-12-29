@@ -481,3 +481,16 @@ test('清理关联只返回失效来源，长文和有效来源不进入应用�
   console.log('prune peak response',Math.max(...sizes));
   expect(Math.max(...sizes)).toBeLessThan(1024);
 });
+
+test('原文在识别期间转为私有时拒绝实体写入和回执结算',async()=>{
+  let writes=0;
+  const tool:ToolDef={name:'brain_put_page',description:'',input_schema:{},idempotent:true,async execute(){writes++;return {status:'ok'};}};
+  const [write]=entityIngestTools([tool],context);
+  for(const privacy of [{private:true},{visibility:'private'}]){
+    await engine.putPage(context.slug,{type:'note',title:'申报',compiled_truth:context.body,frontmatter:privacy},{sourceId:context.sourceId});
+    expect((await engine.getPage(context.slug,{sourceId:context.sourceId}))?.frontmatter).toMatchObject(privacy);
+    await expectRejection(write!.execute({slug:'people/张三',content:'---\ntitle: 张三\ntype: person\n---\n张三负责川商出海项目。[Source: 申报.xlsx]'},{engine,jobId:1} as ToolCtx),'source changed');
+    expect(writes).toBe(0);
+    await expectRejection(finalizeEntityIngest(engine,context,JSON.stringify(receipt)),'source changed');
+  }
+});
