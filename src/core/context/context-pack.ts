@@ -1,5 +1,6 @@
 /** Deterministic, Source-scoped context pack and delta assembly. */
 import { queryTerms } from '../facts/ambient-topics.ts';
+import { changeLabels } from '../mentions/project-changes.ts';
 import { newerProjectMentions, type ProjectMention } from '../mentions/referrers.ts';
 import { redactFindings } from '../secret-scan.ts';
 import type { BrainEngine } from '../engine.ts';
@@ -115,6 +116,8 @@ export async function buildContextPack(
   if (newer_mentions.length) {
     lines.push('## 较项目页更新的关联资料（仅供核对，提案不等于已批准，日期可能为更新时间）');
     if (newer_mentions.some(row => row.budget?.conflict)) lines.push('预算金额冲突，请核查原件、适用范围和生效顺序，不能仅按日期选定金额。');
+    const labels = [...new Set(newer_mentions.flatMap(row => changeLabels(row.claims)))];
+    if (labels.length) lines.push(labels.join('、')+'。已替代仅指对应旧值，按 superseded_by 核对变更原件。冲突项请列出各自出处，不自行选定。');
     lines.push(JSON.stringify(newer_mentions));
   }
   const hasContent = pointers.length > 0 || checkpoints.length > 0;

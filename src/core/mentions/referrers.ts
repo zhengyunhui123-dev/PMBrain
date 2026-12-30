@@ -16,6 +16,7 @@
  *   count as links to the page.
  */
 
+import { projectClaims, reconcileProjectClaims, type ProjectClaim } from './project-changes.ts';
 import { budgetEvidence, markBudgetConflicts, type BudgetEvidence } from './project-budget.ts';
 import type { BrainEngine } from '../engine.ts';
 import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePagesFilterFragment as privatePagesFilterFragmentFast } from '../search/private-visibility.ts';
@@ -229,6 +230,7 @@ export interface ProjectMention {
   source_id: string;
   project_slug: string;
   budget?: BudgetEvidence;
+  claims: ProjectClaim[];
   linked: boolean;
   project_date: string;
   slug: string;
@@ -243,7 +245,7 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
   const enabled = await engine.getConfig('mentions.newer_on_cards');
   if (enabled && ['false','0','off','no'].includes(enabled.trim().toLowerCase())) return [];
   const visible = (alias: string) => pageReadFilter(alias, { excludePrivate: true }, [], true);
-  const rows = await engine.executeRaw<Omit<ProjectMention,'preview'> & { body: string; project_title: string }>(
+  const rows = await engine.executeRaw<Omit<ProjectMention,'preview' | 'claims'> & { body: string; project_title: string }>(
     `WITH recent AS MATERIALIZED (
        SELECT id FROM pages WHERE source_id=$1 AND deleted_at IS NULL
        ORDER BY COALESCE(effective_date,updated_at) DESC,id DESC LIMIT 48
@@ -312,10 +314,13 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
     const snippet = preview(text.slice(start).replace(/^#+\s+/, ''), ['world']);
     if (!snippet || !snippet.includes(name)) continue;
     seen.add(row.slug);
-    const budget = start > 0 && text[start - 1] !== '\n' ? undefined : budgetEvidence(snippet, name);
-    result.push({ ...row, budget, title: redactFindings(row.title || row.slug).text, preview: snippet });
+    const clippedStart = start > 0 && text[start - 1] !== '\n';
+    const budget = clippedStart ? undefined : budgetEvidence(snippet, name);
+    const claims = clippedStart ? [] : projectClaims(snippet, name, snippet.length >= PREVIEW_CHARS);
+    result.push({ ...row, budget, claims, title: redactFindings(row.title || row.slug).text, preview: snippet });
     if (result.length === 8) break;
   }
   markBudgetConflicts(result);
+  reconcileProjectClaims(result);
   return result;
 }

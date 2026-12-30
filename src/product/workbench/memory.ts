@@ -24,6 +24,7 @@ import { WorkbenchStore } from './store';
 import { memoryVersion } from './memory-identity';
 import { replaceDerivedLinks } from '../../core/derived-links';
 import { lockRelationPages, readRelationSnapshot } from '../../core/pmbrain-adapters/relation-writer';
+import { changeLabels } from '../../core/mentions/project-changes';
 import { buildContextPack } from '../../core/context/context-pack';
 import { appendCheckpointManifest } from '../../core/context/session-state';
 import { hybridSearch } from '../../core/search/hybrid';
@@ -160,10 +161,14 @@ export async function recallWorkbenchMemory(engine: BrainEngine, opts: { sourceI
      FROM pages p WHERE p.source_id=$1 AND p.slug=ANY($2::text[]) AND p.deleted_at IS NULL AND ${currentMemoryPageSql('p')}`,
     [opts.sourceId, wanted, restored]) : [];
   const pageBySlug = new Map(pages.map(page => [page.slug, page]));
-  const restoredPages: WorkbenchCitation[] = (pack?.newer_mentions ?? []).map(row => ({
-    sourceId: opts.sourceId, slug: row.slug, title: row.title,
-    snippet: `[${row.date_source === 'updated_at' ? '更新' : '资料日期'} ${row.date.slice(0, 10)}，${row.budget?.conflict ? '预算金额冲突，' : row.budget?.status === 'proposal' ? '预算提案，' : ''}请核对原文，提案不等于已批准] ${row.preview}`,
-  }));
+  const restoredPages: WorkbenchCitation[] = (pack?.newer_mentions ?? []).map(row => {
+    const dateLabel = row.date_source === 'updated_at' ? '更新' : '资料日期';
+    const labels = [`${dateLabel} ${row.date.slice(0, 10)}`, ...changeLabels(row.claims)];
+    if (row.budget?.conflict) labels.push('预算金额冲突');
+    if (row.budget?.status === 'proposal') labels.push('预算提案');
+    labels.push('请核对原文，提案不等于已批准');
+    return { sourceId: opts.sourceId, slug: row.slug, title: row.title, snippet: `[${labels.join('，')}] ${row.preview}` };
+  });
   for (const slug of restored) {
     const page = pageBySlug.get(slug);
     if (page?.snippet != null && !restoredPages.some(row => row.slug === slug)) restoredPages.push({ sourceId: opts.sourceId, slug, title: page.title, snippet: page.snippet.slice(0, 1600) });

@@ -209,3 +209,37 @@ test('唯一简称找回未建链纪要，提案不覆盖确认金额，互相�
   const full=await buildContextPack(engine,{sourceId,query:'星图数字化项目预算多少',sessionId:'full',excludePrivate:true});
   expect(full.newer_mentions.map(row=>row.slug)).toEqual(['repeat']);
 },60000);
+
+test('跨文档按事项提示冲突，明确变更只替代对应旧记录，撤下变更文件后恢复复核',async()=>{
+  const {operationsByName}=await import('../src/core/operations.ts');
+  const {recallWorkbenchMemory}=await import('../src/product/workbench/memory.ts');
+  const ctx={engine,sourceId,remote:true,config:{engine:engine.kind},dryRun:false,logger:{info(){},warn(){},error(){}}};
+  const query='云帆项目负责人和验收日期有变化吗？';
+  const read=async()=>await operationsByName.context_pack!.handler(ctx,{session_id:'change',query}) as Awaited<ReturnType<typeof buildContextPack>>;
+  const add=async(slug:string,day:number,body:string,meta={})=>{
+    await engine.executeRaw(`INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date,effective_date_source,frontmatter)
+      VALUES($1,$2,$3,$4,$5,$6::text::timestamptz,'date',$7::text::jsonb)`,
+      [sourceId,slug,day===10?'云帆项目':slug,day===10?'project':'note',body,'2026-12-'+day,JSON.stringify(meta)]);
+  };
+  await add('projects/yunfan',10,'云帆项目立项。');
+  await add('notes/earlier',11,'云帆项目负责人为张三。云帆项目验收日期为2027年1月5日。云帆项目状态为进行中。云帆项目决定采用方案A。');
+  await add('notes/second',12,'云帆项目负责人为李四。云帆项目验收日期为2027-01-06。云帆项目状态为暂停。云帆项目决定采用方案B。');
+  await add('notes/draft',13,'云帆项目建议将负责人由张三改为赵六。');
+  await add('notes/secret',14,'云帆项目负责人由张三改为钱七。',{private:true});
+  const first=await read();
+  for(const field of ['负责人','验收日期','项目状态','方案'])expect(first.text).toContain(field+'冲突');
+  expect(first.text).not.toContain('钱七');
+  await add('notes/approved',15,'云帆项目负责人由张三变更为李四。云帆项目验收日期由2027-01-05调整为2027年1月6日。云帆项目状态由进行中改为暂停。云帆项目决定由方案A改为方案B。');
+  const updated=await read();
+  expect(updated.text).not.toContain('负责人冲突');
+  expect(updated.text).not.toContain('验收日期冲突');
+  expect(updated.text).not.toContain('项目状态冲突');
+  expect(updated.text).not.toContain('方案冲突');
+  expect(updated.text).toContain('已替代');
+  expect(updated.text).toContain('notes/approved');
+  const cite=()=>recallWorkbenchMemory(engine,{sourceId,sessionId:'change',query,lexicalOnly:true});
+  expect((await cite()).find(row=>row.slug==='notes/earlier')?.snippet).toContain('已替代');
+  await engine.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id=$1 AND slug='notes/approved'",[sourceId]);
+  expect((await cite()).find(row=>row.slug==='notes/second')?.snippet).toContain('负责人冲突');
+  expect((await read()).text).not.toContain('notes/approved');
+},60000);
