@@ -26,6 +26,7 @@ export interface MaintenanceCheckpoint {
   deepProgress?: import('../../../shared/deep-organize-progress').DeepRoundProgress;
   priorRelations?: import('../../../shared/deep-organize-progress').PriorRelationWork;
   deepVectorHandoff?: true;
+  deepEntityPlans?: Record<string, string[]>;
   deepAtomPlans?: Record<string, string[]>;
   quickSync?: { sourceIds?: string[]; sources: Record<string, { root: string; paths: string[]; checked: number; checkedPaths: string[]; unchanged: number; entries: SyncFileInput[]; complete: boolean; nextRoundPaths?: string[] }> };
   retiredCapture?: Record<string, { phases: PhaseResult[]; report?: Record<string, unknown> }>;

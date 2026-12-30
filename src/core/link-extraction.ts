@@ -192,8 +192,10 @@ export function stripCodeBlocks(content: string): string {
       i = end + 1;
       continue;
     }
-    out += content[i];
-    i++;
+    const next = content.indexOf('`', i);
+    if (next < 0) return out + content.slice(i);
+    out += content.slice(i, next);
+    i = next;
   }
   return out;
 }

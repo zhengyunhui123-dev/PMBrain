@@ -37,6 +37,7 @@ function normalize(field: string, raw: string): string | undefined {
   if (field.endsWith('日期')) return calendarValue(value);
   if (field.endsWith('负责人')) {
     if (/不|尚|未|拟|等人|待定|待确认|暂无|另定|暂由|取消|空缺|团队|部门|公司|原定|候选|及|和|或|吗|离职|待选|待任命/.test(value)) return;
+    if (/^(?:另行|后续|稍后|另作|另择|另日|再行|择日)(?:通知|安排|确定|公布|指定|决定|任命|确认|选定)$/.test(value)) return;
     if (/负责|辞职|代理|待公布|暂缺|待安排|已确定|待分配|待指定|待选定|待通知|待补充|待落实|^未知$|^(?:tbd|unknown|none|null|tbc)$/i.test(value)) return;
     return /^(?:\p{Script=Han}{2,4}|[A-Za-z][A-Za-z.-]{1,24})$/u.test(value) ? value : undefined;
   }
@@ -81,25 +82,43 @@ function parseClause(clause: string): ProjectClaim | undefined {
   return previous && previous !== value ? {field,value,previous} : {field,value};
 }
 
+export function pendingDecision(text: string): boolean {
+  return /仅供讨论|仅为建议|尚未批准|未获批准|未批准|待审批|待批准|仍需审批|待确认|草案|尚未通过|未通过审批|待审议/.test(text);
+}
+
+function parseGroup(body: string, name: string) {
+  const claims: ProjectClaim[] = [];
+  let budget: string | undefined;
+  for (const part of body.split(/\s*[,，;；\n]\s*/u)) {
+    const clause = part.startsWith(name) ? part.slice(name.length).trim() : part;
+    if (/^(?:(?:最终确认|正式批准|已批准|批复|正式确认|审议通过)(?:的)?)?总?预算(?:为|是|[:：])?\s*\d+(?:\.\d+)?\s*[亿万]?元$/.test(clause)) {
+      if (budget) return;
+      budget = clause;
+      continue;
+    }
+    const claim = parseClause(clause);
+    if (!claim) return;
+    claims.push(claim);
+  }
+  return {claims, budget};
+}
+
+export function projectGroup(sentence: string, name: string) {
+  const text = sentence.trim().replace(/[。！!]$/, '');
+  if (!text.startsWith(name)) return;
+  const body = text.slice(name.length).trim().replace(/^(?:项目)?(?:的)?(?:当前)?[:：]?\s*/, '');
+  return parseGroup(body, name);
+}
+
 export function projectClaims(preview: string, name: string, truncated = false): ProjectClaim[] {
-  if (!name || /撤回|撤销|作废|失效|废止|仅供讨论|尚未批准|待审批|草案/.test(preview)) return [];
+  if (!name || pendingDecision(preview) || /撤回|撤销|作废|失效|废止/.test(preview)) return [];
   const sentences = preview.split(/(?<=[。！？!?])|\n[^\S\n]*\n/u);
   if (truncated) sentences.pop();
   const claims: ProjectClaim[] = [];
   for (const sentence of sentences) {
     if (/[?？]/.test(sentence)) continue;
-    const text = sentence.trim().replace(/[。！!]$/, '');
-    if (!text.startsWith(name)) continue;
-    const body = text.slice(name.length).trim().replace(/^(?:项目)?(?:的)?(?:当前)?[:：]?\s*/, '');
-    const parts = body.split(/\s*[,，;；\n]\s*/u);
-    const group: ProjectClaim[] = [];
-    for (const part of parts) {
-      const clause = part.startsWith(name) ? part.slice(name.length).trim() : part;
-      const claim = parseClause(clause);
-      if (!claim) break;
-      group.push(claim);
-    }
-    if (group.length === parts.length) claims.push(...group);
+    const group = projectGroup(sentence, name);
+    if (group) claims.push(...group.claims);
   }
   return claims;
 }

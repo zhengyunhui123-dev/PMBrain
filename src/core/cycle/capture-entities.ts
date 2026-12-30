@@ -37,7 +37,6 @@ import {
   captureFailureDisposition,
   captureReportLine,
   entityCaptureJobTimeoutMs,
-  deltaCaptureNeedles,
   isOllamaModel,
   rankCaptureCandidates,
   uniqueCaptureAliases,
@@ -482,20 +481,10 @@ export async function chooseCaptureModel(engine: BrainEngine, opts: CaptureEntit
   return selectReadyCaptureModel({ explicit, candidates, services });
 }
 
-async function linkNewCaptureEntities(
-  engine: BrainEngine,
-  opts: CaptureEntitiesOpts,
-  writtenSlugs: string[],
-): Promise<{ mention: number; ner: number; extracted: number; slugs: string[] }> {
-  const { runMentionPass } = await import('../mentions/pass.ts');
-  const mention=await runMentionPass(engine,{sourceId:opts.sourceId,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase});
-  if(mention.state==='failed')throw new Error(mention.error);
-  const written=writtenSlugs.length ? await engine.executeRaw<{slug:string;sourceId:string}>(`SELECT slug,source_id AS "sourceId" FROM pages WHERE slug=ANY($1::text[]) AND ($2::text IS NULL OR source_id=$2) AND deleted_at IS NULL`,[writtenSlugs,opts.sourceId ?? null]) : [];
-  const repaired=await repairCaptureRelations(engine,opts,[...mention.processedSlugs,...written]);
-  return {mention:mention.created,...repaired};
-}
+type RelationStep = <T>(key:string, label:string, work:()=>Promise<T>)=>Promise<T>;
+const directStep:RelationStep=(_key,_label,work)=>work();
 
-export async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>):Promise<{ner:number;extracted:number;slugs:string[]}>{
+export async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEntitiesOpts,refs:Array<{slug:string;sourceId:string}>,step:RelationStep=directStep):Promise<{ner:number;extracted:number;slugs:string[]}>{
   const groups=new Map<string,Set<string>>();
   for(const ref of refs){const slugs=groups.get(ref.sourceId)??new Set<string>();slugs.add(ref.slug);groups.set(ref.sourceId,slugs);}
   const { extractNerLinks } = await import('../extract-ner.ts');
@@ -503,16 +492,16 @@ export async function repairCaptureRelations(engine:BrainEngine,opts:CaptureEnti
   for(const [sourceId,set] of groups){
     const slugs=[...set];
     try{
-      ner+=(await extractNerLinks(engine,{sourceIdFilter:sourceId,slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase})).created;
-      extracted+=await materializeExtractedLinks(engine,{...opts,sourceId},slugs);
+      ner+=(await step('ner',`提取 ${slugs.length} 份资料的实体关系`,()=>extractNerLinks(engine,{sourceIdFilter:sourceId,slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase}))).created;
+      extracted+=await step('links',`核对 ${slugs.length} 份资料的链接和时间线`,()=>materializeExtractedLinks(engine,{...opts,sourceId},slugs));
       const { runMentionPass }=await import('../mentions/pass.ts');
-      const settled=await runMentionPass(engine,{sourceId,slugs,signal:opts.signal});
+      const settled=await step('settle','复核实体提及',()=>runMentionPass(engine,{sourceId,slugs,signal:opts.signal}));
       if(settled.state==='failed')throw new Error(settled.error);
       if(opts.roundWork && !opts.dryRun && sourceId===(opts.sourceId??'default')){
         const {repairVerifiedOrigins}=await import('../pmbrain-adapters/verified-origins.ts');
-        extracted+=await repairVerifiedOrigins(engine,sourceId,{
-          entitySlugs:slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase,deadlineAtMs:opts.roundWork.deadlineAtMs,
-        });
+        extracted+=await step('origins','核对实体出处',()=>repairVerifiedOrigins(engine,sourceId,{
+          entitySlugs:slugs,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase,deadlineAtMs:opts.roundWork?.deadlineAtMs,
+        }));
       }
     }catch(error){
       await engine.executeRaw('UPDATE page_mention_state SET mention_revision=NULL WHERE page_id IN (SELECT id FROM pages WHERE source_id=$1 AND slug=ANY($2::text[]))',[sourceId,slugs]);
@@ -565,7 +554,7 @@ async function countCaptureLinkGaps(
   const normalize=(value:string)=>value.replace(/[\s"'“”‘’]/gu,'');
   const rows=await engine.executeRaw<{slug:string;source_id:string;title:string;aliases:unknown}>(`SELECT slug,source_id,title,frontmatter->'aliases' aliases
     FROM pages WHERE deleted_at IS NULL AND source_id||':'||slug=ANY($1::text[])`,[entities.map(entity=>`${entity.sourceId}:${entity.slug}`)]);
-  const named=rows.map(page=>({slug:page.slug,sourceId:page.source_id,names:[page.title,...(Array.isArray(page.aliases)?page.aliases.filter((x):x is string=>typeof x==='string'):[])]}));
+  const named=rows.map(page=>({slug:page.slug,sourceId:page.source_id,names:[page.title,...(Array.isArray(page.aliases)?page.aliases:[])].filter((x):x is string=>typeof x==='string'&&x.trim().length>=2).map(normalize)}));
   const edges=await engine.executeRaw<{from_slug:string;from_source:string;to_slug:string;to_source:string}>(`SELECT f.slug from_slug,f.source_id from_source,t.slug to_slug,t.source_id to_source
     FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id WHERE f.deleted_at IS NULL AND t.deleted_at IS NULL
     AND ((f.source_id||':'||f.slug=ANY($1::text[]) AND t.source_id||':'||t.slug=ANY($2::text[]))
@@ -578,7 +567,7 @@ async function countCaptureLinkGaps(
     const normalized=normalize(body);
     for(const entity of named){
       if(entity.sourceId!==source.sourceId&&entity.sourceId!=='default')continue;
-      if(!entity.names.some(name=>name.trim().length>=2&&normalized.includes(normalize(name))))continue;
+      if(!entity.names.some(name=>normalized.includes(name)))continue;
       if(present.has(pair(`${source.sourceId}:${source.slug}`,`${entity.sourceId}:${entity.slug}`)))linked.add(`${entity.sourceId}:${entity.slug}`);else{unlinkedMentions++;missingPairs.add(JSON.stringify([`${source.sourceId}:${source.slug}`,`${entity.sourceId}:${entity.slug}`]));}
     }
   }
@@ -720,14 +709,31 @@ export async function runPhaseCaptureEntities(
     ? 'dream.entity_capture.turn.'+createHash('sha256').update(JSON.stringify([opts.sourceId,candidates[0].sourceIncarnation])).digest('hex') : undefined;
   const previousTurn=turnKey ? await engine.getConfig(turnKey) : null;
   const turns=opts.roundWork ? (await import('../pmbrain-adapters/deep-round-work.ts')).planEntityTurns(candidates,prioritySlugs,previousTurn) : undefined;
-  if(turns)candidates.splice(0,candidates.length,...turns.ordered);
+  if(turns){
+    const work=opts.roundWork!;
+    const selected=work.saveEntityPlan||work.entityPlan
+      ? (await import('../pmbrain-adapters/deep-round-work.ts')).planCaptureRound(turns.ordered,prioritySlugs,work.entityPlan)
+      : turns.ordered;
+    if(!work.entityPlan&&work.saveEntityPlan)await work.saveEntityPlan(selected.map(page=>page.slug));
+    candidates.splice(0,candidates.length,...selected);
+  }
+  const deferredPages=pendingCandidates.length-candidates.length;
+  if(!candidates.length)return phaseResult('warn','本轮清单已完成，其余资料留待下轮识别',{
+    ...modelDetails,pages_seen:pendingCandidates.length,pages_cached:skippedCandidates,pages_processed:0,pages_submitted:0,
+    pages_remaining:deferredPages,round_remaining:deferredPages,round_deferred:deferredPages,chunks_submitted:0,entities_written:0,relations_created:0,
+  });
   const submittedPages=new Set<EntityCaptureCandidate>();
   const prunedCounts={created:0};
   const relationsRemoved=await pruneEntityIngestLinks(engine,opts.sourceId,prunedCounts);
   const { runMentionPass } = await import('../mentions/pass.ts');
-  const initialMentions=await runMentionPass(engine,{sourceId:opts.sourceId,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase});
-  if(initialMentions.state==='failed')throw new Error(initialMentions.error);
-  const initialRepair=await repairCaptureRelations(engine,opts,initialMentions.processedSlugs);
+  const relationTimings:Record<string,number>={};
+  let notifyRelation=(stage:string)=>opts.onProgress?.({done:0,total:candidates.length,remaining:candidates.length,active:0,unit:'份资料',stage,elapsed_ms:Date.now()-captureStartedAt});
+  const step:RelationStep=async(key,label,work)=>{
+    notifyRelation(label);
+    const started=performance.now();
+    try{return await work();}
+    finally{relationTimings[key]=(relationTimings[key]??0)+Math.round(performance.now()-started);}
+  };
   const budgetOpt = opts.budget;
   const batchSize = Math.max(1, Math.min(32, opts.batchSize ?? ENTITY_CAPTURE_PAGE_BUDGET));
   const configuredCostCap = budgetOpt && 'costCapCny' in budgetOpt
@@ -755,9 +761,8 @@ export async function runPhaseCaptureEntities(
   const nonce = Date.now();
   const legacyContract=readIngestContract(skillsDir);
   let totalCaptureChunks = cachedChunks;
-  const cachedEntities=new Map<string,{slug:string;sourceId:string}>();
   const cachedSources=new Map<string,EntityCaptureCandidate>();
-  let cachedLinks=0,cachedRepairNeeded=false;
+  let cachedLinks=0;
   const cachedJobIds=new Set<number>();
   const manifestPages=new Map<string,{page:EntityCaptureCandidate;entities:Map<string,{slug:string;sourceId:string}>;proofs:NonNullable<CaptureReceipt['capture_proof']>;receiptIds:Set<number>;chunks:number;complete:boolean;eligible:boolean;unresolved:unknown[]}>();
   const manifestId=(page:EntityCaptureCandidate)=>JSON.stringify([page.sourceId,page.slug]);
@@ -803,13 +808,14 @@ export async function runPhaseCaptureEntities(
           for(const entity of reused.entities)manifest.entities.set(`${entity.sourceId}:${entity.slug}`,entity);
           manifest.proofs.push(...(receipt.receipt.capture_proof??[]));
           manifest.unresolved.push(...(reused.unresolved??[]));unresolvedReferences.push(...(reused.unresolved??[]));
-          for(const entity of reused.entities)cachedEntities.set(`${entity.sourceId}:${entity.slug}`,entity);
-          cachedSources.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash});cachedLinks+=reused.links;
+          if(reused.rebound||reused.links>0||receipt.receipt.graph_reconciled!==true){
+            cachedSources.set(manifestId(reference),reference);
+            cachedJobIds.add(receipt.id);
+          }
+          cachedLinks+=reused.links;
           for(const entity of reused.entities)recognizedEntities.set(`${entity.sourceId}:${entity.slug}`,entity);
           sourceRefs.set(`${page.sourceId}:${page.slug}`,{...reference,bodyHash});
           previouslyCompleted++;
-          cachedJobIds.add(receipt.id);
-          cachedRepairNeeded ||= reused.rebound||reused.links>0||receipt.receipt.graph_reconciled!==true;
           continue;
         }
       }
@@ -841,10 +847,10 @@ export async function runPhaseCaptureEntities(
   const childIds: number[] = [];
   const executedChildIds:number[]=[];
   const sourceSlugs = new Set<string>();
-  const createdEntitySlugs = new Set<string>();
+  let beforeIndex:CaptureEntityBrief[]|undefined;
   const createdEntityRefs=new Map<string,{slug:string;sourceId:string}>();
   const sourceRefs=new Map<string,EntityCaptureCandidate>();
-  const relationSlugs = new Set<string>(initialRepair.slugs);
+  const relationSlugs = new Set<string>();
   let pagesSubmitted = 0;
   let pagesProcessed = 0;
   let freshProcessed = 0;
@@ -858,6 +864,7 @@ export async function runPhaseCaptureEntities(
     remaining: Math.max(0, totalCaptureChunks - previouslyCompleted - chunksProcessed), active,
     unit: '分块', file, stage, elapsed_ms: Date.now() - captureStartedAt,totalKnown:candidatesPlanned===candidates.length,failed:failedChunks,
   });
+  notifyRelation=stage=>reportProgress(0,undefined,stage);
   reportProgress();
   let directLinks = 0;
   let pendingReview = 0;
@@ -868,9 +875,9 @@ export async function runPhaseCaptureEntities(
   let outputTokens = 0;
   let usageMissing = false;
   let sawPricedUsage = ollama;
-  let mentionLinks = initialMentions.created+prunedCounts.created;
-  let extractLinks = initialRepair.extracted;
-  let nerLinks = initialRepair.ner;
+  let mentionLinks = prunedCounts.created;
+  let extractLinks = 0;
+  let nerLinks = 0;
   let relationsRefreshed = false;
   let relationError = '';
   let modelError = '';
@@ -952,7 +959,7 @@ export async function runPhaseCaptureEntities(
     const message = error instanceof Error ? error.message : String(error);
     relationError = relationError ? `${relationError}；${message}` : message;
   };
-  const alignWrittenGraph = async (extra: string[], selectedSources?:Set<string>) => {
+  const alignWrittenGraph = async (extra: string[]) => {
     const refs=new Map([...createdEntityRefs,...recognizedEntities]);
     for(const reference of extra){const colon=reference.indexOf(':'),sourceId=colon<0?opts.sourceId??'default':reference.slice(0,colon),slug=colon<0?reference:reference.slice(colon+1);refs.set(`${sourceId}:${slug}`,{slug,sourceId});}
     if (refs.size === 0 || opts.signal?.aborted) return;
@@ -967,7 +974,6 @@ export async function runPhaseCaptureEntities(
         let sources:Array<{slug:string;body:string}>=[],bytes=0;
         const flush=async()=>{await alignCapturedEntityGraph(engine,{sourceId,entitySlugs,sources});sources=[];bytes=0;};
         for(const source of sourceRefs.values()){
-          if(selectedSources&&!selectedSources.has(manifestId(source)))continue;
           if(source.sourceId!==sourceId&&sourceId!=='default')continue;
           const page=await engine.getPage(source.slug,{sourceId:source.sourceId});
           if(!page||page.id!==source.pageId||source.bodyHash&&createHash('sha256').update(page.compiled_truth??'').digest('hex')!==source.bodyHash)throw new Error('实体关联原始资料已改变');
@@ -1030,16 +1036,7 @@ export async function runPhaseCaptureEntities(
         offset=end;
       }
       cursor=batchEnd;
-      if(cachedRepairNeeded){
-        const repaired=await repairCaptureRelations(engine,opts,[...cachedEntities.values(),...cachedSources.values()]);
-        cachedLinks+=repaired.ner+repaired.extracted;
-        await engine.executeRaw("UPDATE minion_jobs SET result=jsonb_set(result,'{graph_reconciled}','true'::jsonb) WHERE id=ANY($1::int[]) AND status='completed'",[[...cachedJobIds]]);
-        cachedRepairNeeded=false;
-      }
-      cachedJobIds.clear();
-      cachedSources.clear();
-      cachedEntities.clear();
-      const beforeIndex = batch.length ? await loadCaptureEntityIndex(engine, opts.sourceId) : [];
+      if(batch.length&&!beforeIndex)beforeIndex=await loadCaptureEntityIndex(engine,opts.sourceId);
       try{await runCaptureWindow(batch,(item,slot)=>withDuplicateLock(item,async()=>{
         throwIfAborted(opts.signal, '[dream] capture entities');
         const pageStop = stopState();
@@ -1239,7 +1236,7 @@ export async function runPhaseCaptureEntities(
           directLinks+=reused?0:Number(result?.ingest_links_created??0);
           pendingReview+=Number(result?.ingest_pending_review??0);
           itemFailures+=Number(result?.ingest_item_failures??0);
-          for(const ref of result?.ingest_entities??[])recognizedEntities.set(JSON.stringify([ref.sourceId,ref.slug]),ref);
+          for(const ref of result?.ingest_entities??[])recognizedEntities.set(`${ref.sourceId}:${ref.slug}`,ref);
           unresolvedReferences.push(...(result?.ingest_unresolved??[]));
           if (job.status !== 'completed' || result?.ingest_verified!==true || (result?.stop_reason && result.stop_reason!=='end_turn')) {
             failedChunks += 1;
@@ -1290,31 +1287,17 @@ export async function runPhaseCaptureEntities(
         if(opts.signal?.aborted)failureReason=ingestAbortKind(opts.signal);
       }
       if(fatalState.result&&!opts.signal?.aborted){failureReason=fatalState.result.reason;modelError=fatalState.result.message;fatalFailure=true;}
-      const afterIndex = batch.length ? await loadCaptureEntityIndex(engine, opts.sourceId) : [];
-      const known = new Set(beforeIndex.map(entity => `${entity.sourceId}\0${entity.slug}`));
-      for (const entity of afterIndex) {
-        if (!known.has(`${entity.sourceId}\0${entity.slug}`)){createdEntitySlugs.add(entity.slug);createdEntityRefs.set(`${entity.sourceId}:${entity.slug}`,entity);}
-      }
-      const needles = deltaCaptureNeedles(beforeIndex, afterIndex);
-      if (needles.length > 0 && !opts.signal?.aborted) {
-        try {
-          const linked = await linkNewCaptureEntities(engine, opts, [...createdEntitySlugs]);
-          mentionLinks += linked.mention;
-          nerLinks += linked.ner;
-          extractLinks += linked.extracted;
-          for (const slug of linked.slugs) relationSlugs.add(slug);
-          relationsRefreshed = true;
-        } catch (error) {
-          rememberRelationError(error);
-        }
-      }
-      reportProgress(0, undefined, '核对知识关联');
-      await alignWrittenGraph([],new Set(references.map(manifestId)));
        if(!opts.signal?.aborted)await opts.yieldDuringPhase?.();
        if(opts.signal?.aborted){failureStop=true;fatalFailure=true;failureReason=ingestAbortKind(opts.signal);}
       if (budgetStop || fatalFailure || windowDeferred) break;
     }
 
+    if(beforeIndex&&!opts.signal?.aborted){
+      const known=new Set(beforeIndex.map(entity=>JSON.stringify([entity.sourceId,entity.slug])));
+      for(const entity of await loadCaptureEntityIndex(engine,opts.sourceId)){
+        if(!known.has(JSON.stringify([entity.sourceId,entity.slug])))createdEntityRefs.set(`${entity.sourceId}:${entity.slug}`,entity);
+      }
+    }
     const written = executedChildIds.length === 0
       ? []
       : await engine.executeRaw<{ slug: string }>(
@@ -1328,19 +1311,28 @@ export async function runPhaseCaptureEntities(
     const batchOutputs=executedChildIds.length?await engine.executeRaw<{output:unknown}>("SELECT output FROM subagent_tool_executions WHERE job_id=ANY($1::int[]) AND tool_name='brain_capture_entities' AND output IS NOT NULL",[executedChildIds]):[];
     const batchWrites=batchOutputs.flatMap(row=>Object.values(((typeof row.output==='string'?JSON.parse(row.output):row.output) as {completed?:Record<string,{output:Record<string,unknown>}>}).completed??{}).map(step=>step.output));
     const writtenSlugs = [...new Set([...written.map(row=>row.slug),...batchWrites.filter(output=>output.status!=='unchanged').map(output=>String(output.slug))])].filter(slug => typeof slug === 'string' && slug.length > 0).sort();
-    reportProgress(0, undefined, '核对知识关联');
-    await alignWrittenGraph(writtenSlugs);
-    if(verifiedChildIds.length&&!opts.signal?.aborted){
+    if(!opts.signal?.aborted)await step('graph','核对知识关联',()=>alignWrittenGraph(writtenSlugs));
+    if(!opts.signal?.aborted&&!relationError){
       try{
-        const repaired=await repairCaptureRelations(engine,opts,[...recognizedEntities.values()]);
+        const mention=await step('mentions','查找旧资料中的实体',()=>runMentionPass(engine,{
+          sourceId:opts.sourceId,signal:opts.signal,yieldDuringPhase:opts.yieldDuringPhase,
+        }));
+        if(mention.state==='failed')throw new Error(mention.error);
+        mentionLinks+=mention.created;
+        const repaired=await repairCaptureRelations(engine,opts,[
+          ...mention.processedSlugs,...cachedSources.values(),...createdEntityRefs.values(),...recognizedEntities.values(),
+        ],step);
         nerLinks+=repaired.ner;extractLinks+=repaired.extracted;
         for(const slug of repaired.slugs)relationSlugs.add(slug);
+        relationsRefreshed=repaired.slugs.length>0;
       }catch(error){rememberRelationError(error);}
     }
-    await engine.executeRaw("UPDATE minion_jobs SET result=jsonb_set(result,'{graph_reconciled}',$2::text::jsonb) WHERE id=ANY($1::int[])",[verifiedChildIds,JSON.stringify(!relationError)]);
-    if(relationError)pagesProcessed=0;
+    const reconciled=!relationError&&!opts.signal?.aborted;
+    const receiptIds=[...new Set([...verifiedChildIds,...cachedJobIds])];
+    if(receiptIds.length)await engine.executeRaw("UPDATE minion_jobs SET result=jsonb_set(result,'{graph_reconciled}',$2::text::jsonb) WHERE id=ANY($1::int[]) AND status='completed'",[receiptIds,JSON.stringify(reconciled)]);
+    if(!reconciled)pagesProcessed=0;
     const failedPages = failedPageSlugs.size;
-    const pagesRemaining = candidates.length-candidatesPlanned+pendingPageCount-pagesProcessed;
+    const pagesRemaining = deferredPages+candidates.length-candidatesPlanned+pendingPageCount-pagesProcessed;
     const failedOrPartial = relationError ? pagesSubmitted : submittedIncomplete;
     const roundExpired = !!opts.roundWork && Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity);
     const entitiesCreated = createdEntityRefs.size;
@@ -1408,13 +1400,14 @@ export async function runPhaseCaptureEntities(
     const summary = `${reportLine}${failureLine}${modelError ? `具体错误：${modelError}` : ''}${relationError ? `关系补写失败：${relationError}` : ''}`;
     return phaseResult(status, summary, {
       ...modelDetails,
-      pages_seen: candidates.length,
+      pages_seen: pendingCandidates.length,
+      round_planned:candidates.length,round_deferred:deferredPages,
       pages_cached:skippedCandidates,
-      manifests_published:published,
+      manifests_published:published,relation_timings_ms:relationTimings,
       planning_body_reads:planningBodyReads,shared_source_pages:sharedSourcePages,shared_quote_count:sharedQuoteCount,
       pages_submitted: pagesSubmitted,
       pages_processed: pagesProcessed,
-      ...(opts.roundWork && { round_fresh_processed: relationError ? 0 : freshProcessed, round_older_processed: pagesProcessed - (relationError ? 0 : freshProcessed), round_remaining: pagesRemaining, round_time_reached: Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity) }),
+      ...(opts.roundWork && { round_fresh_processed: reconciled ? freshProcessed : 0, round_older_processed: reconciled ? pagesProcessed - freshProcessed : 0, round_remaining: pagesRemaining, round_time_reached: Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity) }),
       chunks_submitted: chunksSubmitted,
       chunks_processed: chunksProcessed,
       peak_active_chunks:peakChunks,

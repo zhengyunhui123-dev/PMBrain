@@ -87,6 +87,7 @@ export function resumeDeepOrganizeCheckpoint(checkpoint: MaintenanceCheckpoint, 
         checkpoint.phases[source] = phases.filter(phase => !reopenNames.has(phase.phase));
         delete checkpoint.reports[source];
       }
+      if (reopenNames.has('capture_entities')) delete checkpoint.deepEntityPlans;
       if (reopenNames.has('extract_atoms')) delete checkpoint.deepAtomPlans;
       return;
     }

@@ -25,6 +25,20 @@ test('legacy capture failure is archived while native completed phases survive r
   expect(saved.phases.one).toEqual([lint,sync]);
 });
 
+test('实体处理中断保留原计划，已结束轮次重新领取时清空计划',()=>{
+  const checkpoint:MaintenanceCheckpoint={
+    phases:{default:[]},reports:{},deepEntityPlans:{default:['notes/a']},
+    deepProgress:{stage:'entities',stages:[],scan:{scanned:1,unchanged:0,complete:true}},
+  };
+  resumeDeepOrganizeCheckpoint(checkpoint,Date.now());
+  expect(checkpoint.deepEntityPlans?.default).toEqual(['notes/a']);
+  checkpoint.deepProgress!.stage='done';
+  checkpoint.phases.default=[{phase:'capture_entities',status:'warn',summary:'',duration_ms:1,details:{pages_remaining:3}}];
+  resumeDeepOrganizeCheckpoint(checkpoint,Date.now());
+  expect(checkpoint.deepProgress).toMatchObject({stage:'entities'});
+  expect(checkpoint.deepEntityPlans).toBeUndefined();
+});
+
 test('a finished deep organize reopens the earliest stage that still has pending knowledge',()=>{
   const sync:PhaseResult={phase:'sync',status:'ok',summary:'已同步',duration_ms:1,details:{}};
   const extract:PhaseResult={phase:'extract_atoms',status:'warn',summary:'引用无法核对',duration_ms:1,details:{pages_remaining:1,failures:[{error:'atom_evidence_unverified'}]}};

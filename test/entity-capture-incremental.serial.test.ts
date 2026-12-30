@@ -295,12 +295,16 @@ test('恢复实体任务按原文身份与内容校验，拒绝换库、变更�
   await restoreCaptureBody(engine,restored);
   expect(restored).toMatchObject({body});
   for(const change of [{sourceId:'other'},{slug:'notes/other'},{sourceIncarnation:'old'},{pageId:row!.id+1},{bodyHash:'old'},{chunkBody:'并不存在'}]){
-    await expect(restoreCaptureBody(engine,{...stored,...change},{...stored,body})).rejects.toThrow('已改变');
+    const error=await restoreCaptureBody(engine,{...stored,...change},{...stored,body}).then(()=>null,reason=>reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('已改变');
   }
   for(const update of ["compiled_truth='本周交接已变更'","frontmatter='{\"private\":true}'","frontmatter='{\"visibility\":\"private\"}'","deleted_at=now()"]){
     await engine.executeRaw('UPDATE pages SET compiled_truth=$1,frontmatter=$2 WHERE id=$3',[body,{},row!.id]);
     await engine.executeRaw('UPDATE pages SET '+update+' WHERE id=$1',[row!.id]);
-    await expect(restoreCaptureBody(engine,{...stored})).rejects.toThrow('已改变');
+    const error=await restoreCaptureBody(engine,{...stored}).then(()=>null,reason=>reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('已改变');
   }
   const legacy={slug,body,chunkBody:body};
   await restoreCaptureBody(engine,legacy);

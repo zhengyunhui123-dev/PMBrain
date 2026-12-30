@@ -249,3 +249,29 @@ test('跨文档按事项提示冲突，明确变更只替代对应旧记录，�
   expect((await cite()).find(row=>row.slug==='notes/second')?.snippet).toContain('负责人冲突');
   expect((await read()).text).not.toContain('notes/approved');
 },60000);
+
+test('共享纪要在两个项目下独立核对预算和负责人，撤下后不残留', async () => {
+  const projects = ['青松项目','红枫项目'];
+  const add = async (slug:string,title:string,type:string,body:string,day:number) =>
+    engine.executeRaw("INSERT INTO pages(source_id,slug,title,type,compiled_truth,effective_date,effective_date_source) VALUES($1,$2,$3,$4,$5,$6::text::timestamptz,'date')",
+      [sourceId,slug,title,type,body,'2026-12-'+day]);
+  await add('projects/pine',projects[0]!,'project','',20);
+  await add('projects/maple',projects[1]!,'project','',20);
+  await add('notes/joint','联合会议','note','青松项目负责人为张三，正式批准预算为1.15亿元，状态为进行中。\n红枫项目负责人为李四；预算为100万元。',21);
+  await add('notes/pending','审批说明','note','青松项目正式批准预算为2亿元。以上仅为草案，尚未批准。',22);
+  await add('notes/joint-later','后续安排','note','青松项目负责人由张三改为另行通知。',23);
+  const read = async () => (await buildContextPack(engine,{sourceId,sessionId:'joint',entities:projects,excludePrivate:true})).newer_mentions;
+  const rows = await read();
+  const joint = rows.filter(r=>r.slug==='notes/joint');
+  expect(joint).toHaveLength(2);
+  const pine = joint.find(r=>r.project_slug==='projects/pine')!;
+  const maple = joint.find(r=>r.project_slug==='projects/maple')!;
+  expect(pine.claims).toEqual([{field:'负责人',value:'张三'},{field:'项目状态',value:'进行中'}]);
+  expect(pine.budget).toEqual({amount_yuan:115000000,status:'confirmed'});
+  expect(maple.claims).toEqual([{field:'负责人',value:'李四'}]);
+  expect(maple.budget).toEqual({amount_yuan:1000000,status:'unverified'});
+  expect(rows.find(r=>r.slug==='notes/pending')?.budget?.status).toBe('proposal');
+  expect(rows.find(r=>r.slug==='notes/joint-later')?.claims).toEqual([]);
+  await engine.executeRaw("UPDATE pages SET deleted_at=now() WHERE source_id=$1 AND slug='notes/joint'",[sourceId]);
+  expect((await read()).some(r=>r.slug==='notes/joint')).toBe(false);
+},60000);

@@ -795,6 +795,64 @@ test('识别模型未启用时不创建子任务，并直接说明模型不可�
   expect(Number(jobs[0]?.n ?? 0)).toBe(0);
 }, 60_000);
 
+test('深度整理固定实体计划，续跑不补位，新一轮才接手余量',async()=>{
+  const fresh='notes/fresh';
+  const older=Array.from({length:35},(_,i)=>'notes/old-'+i);
+  for(const slug of [...older,fresh])await note(slug,'单独的工作安排和具体工作内容 '+slug);
+  let plan:string[]|undefined;
+  const calls:string[]=[];
+  const run=()=>runPhaseCaptureEntities(engine,{
+    sourceId:'vault',quickEntitiesOnly:true,budget:{ollama:true},getConcurrency:()=>4,
+    roundWork:{prioritySlugs:[fresh],entityPlan:plan,saveEntityPlan:async slugs=>{plan=slugs;}},
+    handler:async ctx=>{
+      const slug=(ctx.data as any).ingest_context.slug;
+      expect(plan).toContain(slug);
+      calls.push(slug);
+      return {ingest_verified:true,stop_reason:'end_turn',tokens:{in:1,out:1}};
+    },
+  });
+  const first=await run();
+  expect(first.details).toMatchObject({round_planned:33,round_deferred:3,round_fresh_processed:1,round_older_processed:32,pages_remaining:3});
+  expect(calls).toContain(fresh);
+  expect(calls).toHaveLength(33);
+  await note('notes/later','新加入的资料只在下一轮接手，避免续跑不断增长。');
+  const resumed=await run();
+  expect(resumed.details.pages_remaining).toBe(4);
+  expect(calls).toHaveLength(33);
+  plan=undefined;
+  const next=await run();
+  expect(next.details.pages_remaining).toBe(0);
+  expect(calls.sort()).toEqual([...older,fresh,'notes/later'].sort());
+},180000);
+
+for(const batchSize of [1,2,4])test(`seed 30130 每批 ${batchSize} 页时整轮只补一次关系，前后批都能链接旧资料`,async()=>{
+  const names=['刘慈欣','钱学森','张仲景','李时珍','王安石'];
+  const slugs=names.map((_,i)=>'notes/round-'+i);
+  await note('notes/history',names.join('和')+'均出现在本次讨论清单中。');
+  for(const [i,slug] of slugs.entries())await note(slug,`第${i}份资料记录${names[i]}的工作情况和履历。`);
+  await runByMentionCore(engine,{sourceIdFilter:'vault',quiet:true});
+  let calls=0;
+  const stages:string[]=[];
+  const result=await runPhaseCaptureEntities(engine,{sourceId:'vault',slugs,batchSize,
+    onProgress:p=>{if(p.stage)stages.push(p.stage);},
+    handler:async ctx=>{
+      const i=slugs.indexOf((ctx.data as any).ingest_context.slug);
+      calls++;
+      await engine.putPage('people/round-'+i,{title:names[i]!,type:'person',compiled_truth:names[i]+'的工作情况。',timeline:'',frontmatter:{}},{sourceId:'vault'});
+      return {ingest_verified:true};
+    },
+  });
+  expect(calls).toBe(names.length);
+  expect(result.details.pages_remaining).toBe(0);
+  expect(stages.filter(s=>s==='查找旧资料中的实体')).toHaveLength(1);
+  expect(stages.filter(s=>s==='核对知识关联')).toHaveLength(1);
+  expect(stages.filter(s=>s.startsWith('提取 ')&&s.endsWith('份资料的实体关系'))).toHaveLength(1);
+  expect(stages.lastIndexOf('处理当前分块')).toBeLessThan(stages.indexOf('查找旧资料中的实体'));
+  const links=await engine.executeRaw<{slug:string}>(`SELECT DISTINCT t.slug FROM links l JOIN pages f ON f.id=l.from_page_id
+    JOIN pages t ON t.id=l.to_page_id WHERE f.source_id='vault' AND f.slug='notes/history' AND t.source_id='vault' ORDER BY t.slug`);
+  expect(links.map(row=>row.slug)).toEqual(names.map((_,i)=>'people/round-'+i));
+},60000);
+
 test('新实体落库后只连接提到它的旧页面', async () => {
   await note('notes/old-liu', '刘慈欣在这部小说里写了地球和三体文明。');
   await note('notes/weather', '这份资料只讨论明天的天气预报和降雨。');
@@ -803,9 +861,11 @@ test('新实体落库后只连接提到它的旧页面', async () => {
   );
   await note('notes/new-liu', '这份新资料需要识别实体，正文足够参与这一轮。');
   await runByMentionCore(engine,{sourceIdFilter:'vault',quiet:true});
+  const stages:string[]=[];
   const result = await runPhaseCaptureEntities(engine, {
     sourceId: 'vault',
     batchSize: 1,
+    onProgress:p=>{if(p.stage)stages.push(p.stage);},
     handler: async ctx => {
       if (promptOf(ctx).includes('notes/new-liu')) {
         await engine.putPage('people/liu', {
@@ -815,6 +875,8 @@ test('新实体落库后只连接提到它的旧页面', async () => {
       return { ingest_verified: true };
     },
   });
+  expect(stages).toContain('查找旧资料中的实体');
+  expect(result.details.relation_timings_ms).toHaveProperty('mentions');
   expect(result.status).toBe('ok');
   expect(result.details.stop_reason).toBe('completed');
   expect(result.details.pages_remaining).toBe(0);
@@ -982,6 +1044,22 @@ test('实体写出来但没有任何关系时，关系检查不报完全成功',
   expect(result.details.entities_isolated).toBe(1);
   expect(String(result.details.report_line)).toContain('关系检查：识别实体 1，已关联 0，孤立实体 1，未关联提及 0。');
 }, 60_000);
+
+test('实体时间线跨过32个实体仍按各自来源只取最近100条',async()=>{
+  const {alignCapturedEntityGraph}=await import('../src/core/cycle/entity-graph-align');
+  const slugs=Array.from({length:33},(_,i)=>'people/batch-'+i);
+  for(const [i,slug] of slugs.entries()){
+    await engine.putPage(slug,{type:'person',title:'人物编号'+String(i).padStart(3,'0'),compiled_truth:'记录',timeline:'',frontmatter:{}},{sourceId:'vault'});
+  }
+  await engine.putPage(slugs[0]!,{type:'person',title:'同名',compiled_truth:'其他库',timeline:'',frontmatter:{}},{sourceId:'default'});
+  await engine.addTimelineEntriesBatch(Array.from({length:101},(_,i)=>({
+    slug:slugs[0]!,source_id:'vault',date:new Date(Date.UTC(2025,0,i+1)).toISOString().slice(0,10),summary:'人物编号032 事项'+i,source:'a',
+  })));
+  await engine.addTimelineEntriesBatch([{slug:slugs[0]!,source_id:'default',date:'2026-01-01',summary:'人物编号032 其他库记录',source:'b'}]);
+  await alignCapturedEntityGraph(engine,{sourceId:'vault',entitySlugs:slugs,sources:[]});
+  const summaries=(await engine.getTimeline(slugs[32]!,{sourceId:'vault',limit:200})).map(row=>row.summary);
+  expect(summaries.sort()).toEqual(Array.from({length:100},(_,i)=>'人物编号032 事项'+(i+1)).sort());
+},60_000);
 
 test('同一件事写到每个实体的时间线，叠起来的当前状态只留最后一节', async () => {
   await note('notes/move', '2026-03-01，张三在星河科技任职，负责智慧水务项目。');

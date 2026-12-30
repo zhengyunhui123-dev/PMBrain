@@ -695,7 +695,7 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
             const prioritySlugs = contentStage ? await taskPlan!.priority(source.id, stage.id === 'concepts') : [];
             const relations = stage.id === 'relations'
               ? await planDeepRelations(engine, source.id, prioritySlugs, 'all') : undefined;
-            if (stage.id === 'entities') {
+            if (stage.id === 'entities' && !checkpoint.deepEntityPlans?.[source.id]) {
               const requested = await rpc('task.captureRequest', [source.id]) as string[] | undefined;
               if (requested) checkpoint.captureRequests = { ...checkpoint.captureRequests, [source.id]: requested };
             }
@@ -711,7 +711,15 @@ async function runDreamTask(session: TaskWorkerSession, engine: BrainEngine, inp
                 changedSlugs: relations?.slugs,
                 refreshRelationsAfterGeneration: false,
                 roundWork: {
-                  prioritySlugs, relationPending: relations?.pending,
+                  prioritySlugs: stage.id==='entities' ? [...new Set([...prioritySlugs,...(checkpoint.captureRequests?.[source.id]??[])])] : prioritySlugs,
+                  relationPending: relations?.pending,
+                  ...(stage.id === 'entities' && {
+                    entityPlan: checkpoint.deepEntityPlans?.[source.id],
+                    saveEntityPlan: async (slugs: string[]) => {
+                      checkpoint.deepEntityPlans = { ...checkpoint.deepEntityPlans, [source.id]: slugs };
+                      await rpc('task.maintenanceCheckpoint', [checkpoint]);
+                    },
+                  }),
                   ...((stage.id==='knowledge'||stage.id==='entities') && {evidence}),
                   ...(stage.id === 'knowledge' && {
                     atomPlan: checkpoint.deepAtomPlans?.[source.id],

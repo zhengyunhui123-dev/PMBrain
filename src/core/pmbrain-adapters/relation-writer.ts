@@ -18,9 +18,13 @@ export async function lockRelationPages(engine: BrainEngine, keys: Array<{ sourc
   }
 }
 
-export async function readRelationSnapshot(engine: BrainEngine, slug: string, sourceId: string) {
-  const [row] = await engine.executeRaw<{ id: string; slug: string; source_id: string; type: string; compiled_truth: string; timeline: string; frontmatter: Record<string, unknown>; deleted_at: string | null; revision: string | null; incarnation: string }>(
-    `SELECT p.id, p.slug, p.source_id, p.type, p.compiled_truth, p.timeline, p.frontmatter, p.deleted_at, p.knowledge_revision::text AS revision,
+type RelationPage = { id: string; slug: string; source_id: string; type: string; compiled_truth: string; timeline: string; frontmatter: Record<string, unknown>; deleted_at: string | null; revision: string | null; incarnation: string };
+type RelationSnapshot<T> = {page:T;revision:string;sourceIncarnation:string}|null;
+export function readRelationSnapshot(engine: BrainEngine, slug: string, sourceId: string):Promise<RelationSnapshot<RelationPage>>;
+export function readRelationSnapshot(engine: BrainEngine, slug: string, sourceId: string, metadataOnly:true):Promise<RelationSnapshot<Omit<RelationPage,'compiled_truth'|'timeline'|'frontmatter'>>>;
+export async function readRelationSnapshot(engine: BrainEngine, slug: string, sourceId: string, metadataOnly=false) {
+  const [row] = await engine.executeRaw<RelationPage>(
+    `SELECT p.id, p.slug, p.source_id, p.type, ${metadataOnly ? '' : 'p.compiled_truth, p.timeline, p.frontmatter,'} p.deleted_at, p.knowledge_revision::text AS revision,
             s.incarnation::text AS incarnation FROM pages p JOIN sources s ON s.id=p.source_id
       WHERE p.slug=$1 AND p.source_id=$2`, [slug, sourceId]);
   return row ? { page: row, revision: row.revision ?? 'backfill_pending', sourceIncarnation: row.incarnation } : null;

@@ -5,6 +5,8 @@ export interface DeepRoundWork {
   prioritySlugs: string[];
   deadlineAtMs?: number;
   relationPending?: number;
+  entityPlan?: string[];
+  saveEntityPlan?: (slugs: string[]) => Promise<void>;
   atomPlan?: string[];
   saveAtomPlan?: (slugs: string[]) => Promise<void>;
 }
@@ -34,6 +36,26 @@ export function orderRoundWork<T>(items: T[], isFresh: (item: T) => boolean, lim
   const older: T[] = [];
   for (const item of items) (isFresh(item) ? fresh : older).push(item);
   return mixRoundWork(fresh, older, limit, reservedOlder);
+}
+
+export function planCaptureRound<T extends {slug:string;bodyBytes?:number}>(ordered:T[],priority:ReadonlySet<string>,saved?:string[]):T[]{
+  if(saved){
+    const bySlug=new Map(ordered.map(page=>[page.slug,page]));
+    return saved.flatMap(slug=>bySlug.get(slug)??[]);
+  }
+  let older=0,bytes=0,full=false;
+  return ordered.filter(page=>{
+    if(priority.has(page.slug))return true;
+    if(full)return false;
+    const size=page.bodyBytes??0;
+    if(older>=32||(older>0&&bytes+size>256000)){
+      full=true;
+      return false;
+    }
+    older++;
+    bytes+=size;
+    return true;
+  });
 }
 
 type TurnPage = {slug:string; pageId?:number|string};

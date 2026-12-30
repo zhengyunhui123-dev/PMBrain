@@ -83,7 +83,7 @@ export async function replaceDerivedLinks(
     await lockRelationPages(tx, [{ sourceId: origin.sourceId, slug: origin.slug }, ...rows.flatMap(row => [
       { sourceId: row.from_source_id!, slug: row.from_slug }, { sourceId: row.to_source_id!, slug: row.to_slug },
     ]),...(opts.expectedEndpoints??[])]);
-    const snapshot = await readRelationSnapshot(tx, origin.slug, origin.sourceId);
+    const snapshot = await readRelationSnapshot(tx, origin.slug, origin.sourceId, true);
     assertPageRevision(snapshot, { expectedRevision: origin.expectedRevision });
     if (!snapshot || snapshot.sourceIncarnation !== origin.sourceIncarnation || snapshot.page.deleted_at) {
       throw new Error('Derived link origin changed or was deleted');
@@ -95,11 +95,11 @@ export async function replaceDerivedLinks(
         AND origin_page_id IS NULL AND (from_page_id=$1 OR to_page_id=$1) LIMIT 1`, [id]);
       if (ambiguous.length) throw new DerivedLinkRepairRequiredError();
     }
-    const missing = await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')
+    const missing = rows.length ? await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')
       AS v(from_slug text, to_slug text, from_source_id text, to_source_id text)
       LEFT JOIN pages f ON f.slug=v.from_slug AND f.source_id=v.from_source_id AND f.deleted_at IS NULL
       LEFT JOIN pages t ON t.slug=v.to_slug AND t.source_id=v.to_source_id AND t.deleted_at IS NULL
-      WHERE f.id IS NULL OR t.id IS NULL LIMIT 1`, [], [{ rows }]);
+      WHERE f.id IS NULL OR t.id IS NULL LIMIT 1`, [], [{ rows }]) : [];
     if (missing.length) throw new DerivedLinkEndpointChangedError('A derived link endpoint changed or was deleted');
     if (opts.expectedEndpoints?.length) {
       const changed = await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')

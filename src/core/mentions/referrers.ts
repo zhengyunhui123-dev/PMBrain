@@ -16,7 +16,7 @@
  *   count as links to the page.
  */
 
-import { projectClaims, reconcileProjectClaims, type ProjectClaim } from './project-changes.ts';
+import { pendingDecision, projectClaims, reconcileProjectClaims, type ProjectClaim } from './project-changes.ts';
 import { budgetEvidence, markBudgetConflicts, type BudgetEvidence } from './project-budget.ts';
 import type { BrainEngine } from '../engine.ts';
 import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePagesFilterFragment as privatePagesFilterFragmentFast } from '../search/private-visibility.ts';
@@ -303,7 +303,8 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
   const result: ProjectMention[] = [];
   const seen = new Set<string>();
   for (const { body, project_title, ...row } of rows) {
-    if (seen.has(row.slug) || !body || !project_title || scanText(row.slug).length) continue;
+    const key = JSON.stringify([row.project_slug, row.slug]);
+    if (seen.has(key) || !body || !project_title || scanText(row.slug).length) continue;
     const text = body.split(/<!---\s*gbrain:(?:facts|takes):begin/i, 1)[0]!;
     const at = text.toLowerCase().indexOf(project_title.toLowerCase());
     if (at < 0) continue;
@@ -313,14 +314,18 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
     if (!row.linked && /^\p{Script=Han}{1,12}项目/u.test(suffix) && !suffix.startsWith('项目')) continue;
     if (/[a-z0-9]/i.test(name.at(-1)!) && /^[a-z0-9_-]/i.test(suffix)) continue;
     if (/^[a-z0-9]/i.test(name) && at && /[a-z0-9_-]/i.test(text[at-1]!)) continue;
-    const start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
+    let start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
+    if (start > 0 && text[start - 1] === '\n') {
+      const previous = text.lastIndexOf('\n', start - 2) + 1;
+      if (at - previous <= 40 && pendingDecision(text.slice(previous, start))) start = previous;
+    }
     const lines = preview(text.slice(start).replace(/^#+\s+/, ''), ['world'], true);
     const snippet = lines.replace(/\n+/g, ' ');
     if (!snippet || !snippet.includes(name)) continue;
-    seen.add(row.slug);
+    seen.add(key);
     const clippedStart = start > 0 && text[start - 1] !== '\n';
     const truncated = lines.length >= PREVIEW_CHARS;
-    const budget = clippedStart || truncated ? undefined : budgetEvidence(snippet, name);
+    const budget = clippedStart || truncated ? undefined : budgetEvidence(lines, name);
     const claims = clippedStart ? [] : projectClaims(lines, name, truncated);
     result.push({ ...row, budget, claims, title: redactFindings(row.title || row.slug).text, preview: snippet });
     if (result.length === 8) break;

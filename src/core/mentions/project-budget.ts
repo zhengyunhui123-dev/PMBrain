@@ -1,3 +1,5 @@
+import { pendingDecision, projectGroup } from './project-changes.ts';
+
 export type BudgetEvidence = {
   amount_yuan: number;
   status: 'proposal' | 'confirmed' | 'unverified';
@@ -6,16 +8,26 @@ export type BudgetEvidence = {
 
 export function budgetEvidence(preview: string, name: string): BudgetEvidence | undefined {
   if (preview.length >= 160 || /[?？]|撤销|撤回|作废|已废止|已取消|失效/.test(preview)) return;
-  const sentences = preview.split(/[。！？；\n]/u).filter(line => line.includes(name) && line.includes('预算'));
+  const candidates = preview.split(/[。！？!]|\n[^\S\n]*\n/u)
+    .filter(line => line.includes(name) && line.includes('预算'));
+  if (candidates.some(line => line.indexOf('预算') !== line.lastIndexOf('预算'))) return;
+  const sentences = candidates.flatMap(line => {
+    const group = projectGroup(line, name);
+    if (group?.budget && group.claims.length) return [name + group.budget];
+    return line.split(/[；;\n]/u).filter(part => part.includes(name) && part.includes('预算'));
+  });
   if (sentences.length !== 1) return;
   const sentence = sentences[0]!;
   const amounts = [...sentence.matchAll(/(\d+(?:\.\d+)?)\s*(亿|万)?元/g)];
   if (amounts.length !== 1 || /\d[,，]\d|美元|港元|欧元|日元|约|左右|不超过|上限|下限|追加|增加|减少|分项|首期|年度|每年|至|~|～|[+-]\d/.test(sentence)) return;
   const amount = amounts[0]!;
   if (sentence.indexOf('预算') > amount.index!) return;
-  const yuan = Number(amount[1]) * (amount[2] === '亿' ? 1e8 : amount[2] === '万' ? 1e4 : 1);
+  const scale = amount[2] === '亿' ? 8 : amount[2] === '万' ? 4 : 0;
+  const [whole, fraction = ''] = amount[1]!.split('.');
+  if (/[1-9]/.test(fraction.slice(scale))) return;
+  const yuan = Number(whole + fraction.slice(0, scale).padEnd(scale, '0'));
   if (!Number.isSafeInteger(yuan) || yuan <= 0) return;
-  const proposal = /建议|拟|讨论|草案|方案待|待批|暂定|尚未|未获|提议|计划|预估|预计|申请|待确认/.test(sentence);
+  const proposal = pendingDecision(preview) || /建议|拟|讨论|草案|方案待|待批|暂定|尚未|未获|提议|计划|预估|预计|申请|待确认/.test(sentence);
   const before = sentence.slice(0, sentence.indexOf(name)).trim();
   const after = sentence.slice(sentence.indexOf(name) + name.length, amount.index).replace(/\s+/g, '');
   const confirmed = !before && !sentence.slice(amount.index! + amount[0].length).trim()
