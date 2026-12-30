@@ -140,6 +140,12 @@ test('预算变更同时进入项目上下文和知识助手引用，按文档�
   expect(long.text).toContain('88万元');
   expect(long.text).not.toContain('隐藏预算');
   expect(long.text.length).toBeLessThan(4000);
+  for (const [i, gap] of ['\n\n','\n  \n','\r\n\r\n'].entries()) {
+    await add('截断'+i,28,'北斗项目正式确认预算85万元。'+gap+'说明'.repeat(80)+'已撤回');
+  }
+  const clipped = (await read()).newer_mentions.filter(r => r.slug.startsWith('notes/截断'));
+  expect(clipped).toHaveLength(3);
+  for (const mention of clipped) expect('budget' in mention ? mention.budget : undefined).toBeUndefined();
   const key='mentions.newer_on_cards';
   const previous=await engine.getConfig(key);
   try{
@@ -223,7 +229,7 @@ test('跨文档按事项提示冲突，明确变更只替代对应旧记录，�
   };
   await add('projects/yunfan',10,'云帆项目立项。');
   await add('notes/earlier',11,'云帆项目负责人为张三。云帆项目验收日期为2027年1月5日。云帆项目状态为进行中。云帆项目决定采用方案A。');
-  await add('notes/second',12,'云帆项目负责人为李四。云帆项目验收日期为2027-01-06。云帆项目状态为暂停。云帆项目决定采用方案B。');
+  await add('notes/second',12,'云帆项目：负责人为李四，验收日期为2027-01-06。\n云帆项目状态为暂停\n云帆项目决定采用方案B。预算多少？');
   await add('notes/draft',13,'云帆项目建议将负责人由张三改为赵六。');
   await add('notes/secret',14,'云帆项目负责人由张三改为钱七。',{private:true});
   const first=await read();

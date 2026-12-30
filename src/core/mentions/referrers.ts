@@ -107,12 +107,15 @@ function referrersCte(scope: ReferrerScope): string {
 /** A timestamp as UTC ISO text with microseconds (a cursor compares at full precision). */
 const dateText = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
-function preview(body: string | null, keep: ('private' | 'world')[]): string {
+function preview(body: string | null, keep: ('private' | 'world')[], preserveLines = false): string {
   if (!body) return '';
   const clean = redactFindings(stripFactsFence(stripTakesFence(body), { keepVisibility: keep }), { highEntropy: true }).text
     .replace(/^---[\s\S]*?---\s*/, '')
     .replace(/^\s*#\s[^\n]*\n?/, '');
-  const text = clean.replace(/\s+/g, ' ').trim();
+  const text = clean.replace(/\s+/g, gap => {
+    if (!preserveLines || !gap.includes('\n')) return ' ';
+    return gap.indexOf('\n') === gap.lastIndexOf('\n') ? '\n' : '\n\n';
+  }).trim();
   return text.length > PREVIEW_CHARS ? text.slice(0, PREVIEW_CHARS) : text;
 }
 
@@ -311,12 +314,14 @@ export async function newerProjectMentions(engine: BrainEngine, sourceId: string
     if (/[a-z0-9]/i.test(name.at(-1)!) && /^[a-z0-9_-]/i.test(suffix)) continue;
     if (/^[a-z0-9]/i.test(name) && at && /[a-z0-9_-]/i.test(text[at-1]!)) continue;
     const start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
-    const snippet = preview(text.slice(start).replace(/^#+\s+/, ''), ['world']);
+    const lines = preview(text.slice(start).replace(/^#+\s+/, ''), ['world'], true);
+    const snippet = lines.replace(/\n+/g, ' ');
     if (!snippet || !snippet.includes(name)) continue;
     seen.add(row.slug);
     const clippedStart = start > 0 && text[start - 1] !== '\n';
-    const budget = clippedStart ? undefined : budgetEvidence(snippet, name);
-    const claims = clippedStart ? [] : projectClaims(snippet, name, snippet.length >= PREVIEW_CHARS);
+    const truncated = lines.length >= PREVIEW_CHARS;
+    const budget = clippedStart || truncated ? undefined : budgetEvidence(snippet, name);
+    const claims = clippedStart ? [] : projectClaims(lines, name, truncated);
     result.push({ ...row, budget, claims, title: redactFindings(row.title || row.slug).text, preview: snippet });
     if (result.length === 8) break;
   }

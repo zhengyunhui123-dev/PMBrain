@@ -37,6 +37,7 @@ function normalize(field: string, raw: string): string | undefined {
   if (field.endsWith('日期')) return calendarValue(value);
   if (field.endsWith('负责人')) {
     if (/不|尚|未|拟|等人|待定|待确认|暂无|另定|暂由|取消|空缺|团队|部门|公司|原定|候选|及|和|或|吗|离职|待选|待任命/.test(value)) return;
+    if (/负责|辞职|代理|待公布|暂缺|待安排|已确定|待分配|待指定|待选定|待通知|待补充|待落实|^未知$|^(?:tbd|unknown|none|null|tbc)$/i.test(value)) return;
     return /^(?:\p{Script=Han}{2,4}|[A-Za-z][A-Za-z.-]{1,24})$/u.test(value) ? value : undefined;
   }
   if (field === '项目状态') return statuses.get(value.replace(/^已/, ''));
@@ -70,6 +71,7 @@ function parseClause(clause: string): ProjectClaim | undefined {
     field = key+'日期';
     rest = rest.replace(/^(?:日期|时间|日)/,'');
   }
+  rest = rest.trimStart().replace(/^[:：]\s*(?=从|由)/, '');
   const change = rest.match(/^(?:从|由)\s*(.+?)\s*(?:正式)?(?:调整为|变更为|改为|改至|推迟至|提前至|改用|更换为)\s*(.+)$/);
   const previous = change ? normalize(field, change[1]!) : undefined;
   if (change && !previous) return;
@@ -80,16 +82,24 @@ function parseClause(clause: string): ProjectClaim | undefined {
 }
 
 export function projectClaims(preview: string, name: string, truncated = false): ProjectClaim[] {
-  if (!name || /[?？]|撤回|撤销|作废|失效|废止|仅供讨论|尚未批准|待审批|草案/.test(preview)) return [];
-  const sentences = preview.split(/[。；;！\n]/u);
+  if (!name || /撤回|撤销|作废|失效|废止|仅供讨论|尚未批准|待审批|草案/.test(preview)) return [];
+  const sentences = preview.split(/(?<=[。！？!?])|\n[^\S\n]*\n/u);
   if (truncated) sentences.pop();
   const claims: ProjectClaim[] = [];
   for (const sentence of sentences) {
-    const text = sentence.trim();
+    if (/[?？]/.test(sentence)) continue;
+    const text = sentence.trim().replace(/[。！!]$/, '');
     if (!text.startsWith(name)) continue;
     const body = text.slice(name.length).trim().replace(/^(?:项目)?(?:的)?(?:当前)?[:：]?\s*/, '');
-    const claim = parseClause(body);
-    if (claim) claims.push(claim);
+    const parts = body.split(/\s*[,，;；\n]\s*/u);
+    const group: ProjectClaim[] = [];
+    for (const part of parts) {
+      const clause = part.startsWith(name) ? part.slice(name.length).trim() : part;
+      const claim = parseClause(clause);
+      if (!claim) break;
+      group.push(claim);
+    }
+    if (group.length === parts.length) claims.push(...group);
   }
   return claims;
 }
