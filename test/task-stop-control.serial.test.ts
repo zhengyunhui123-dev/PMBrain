@@ -210,7 +210,7 @@ test('深度整理跨批检索让出连接，重启后按停止回执固定失�
       expect(count).toBe(stop);
     }),{numRuns:6,seed:445});
     await engine.executeRaw("INSERT INTO content_chunks(page_id,chunk_index,chunk_text) SELECT id,i,CASE WHEN i=8499 THEN '跨批尾部' ELSE '重复正文' END FROM pages CROSS JOIN generate_series(701,8500)i WHERE slug='batch/1' AND source_id='default'");
-    await fc.assert(fc.asyncProperty(fc.constantFrom('跨批尾部','重复正文','会议','Meeting会议','没有匹配'),fc.integer({min:1,max:8}),async(query,limit)=>{
+    await fc.assert(fc.asyncProperty(fc.constantFrom('跨批尾部','重复正文','会议','Meeting会议','AI%会议','会议\\_记录','AI不存在的项目','没有匹配'),fc.integer({min:1,max:8}),async(query,limit)=>{
       const options={sourceId:'default',limit};
       const reference=await engine.searchKeyword(query,options);
       let reads=0;
@@ -219,7 +219,7 @@ test('深度整理跨批检索让出连接，重启后按停止回执固定失�
       expect(reads).toBeLessThan(16);
     }),{numRuns:5,seed:448});
     await engine.executeRaw("UPDATE content_chunks SET chunk_text='会议。第3次，AI会议；12月24号' WHERE page_id=(SELECT id FROM pages WHERE slug='batch/618' AND source_id='default') AND chunk_index=1");
-    const terms=['会议。第3次','会议。第_次','会议。第%次','ai会议','12月24日','跨批尾部','重复正文','会议','Meeting会议','没有匹配','quartz','absent'];
+    const terms=['会议。第3次','会议。第_次','会议。第%次','ai会议','12月24日','跨批尾部','重复正文','会议','Meeting会议','AI%会议','会议\\_记录','AI不存在的项目','没有匹配','quartz','absent'];
     const reference=await Promise.all(terms.map(q=>engine.searchKeyword(q,opts)));
     await fc.assert(fc.asyncProperty(fc.shuffledSubarray(terms,{minLength:terms.length-1}),async queries=>{
       let reads=0;

@@ -1668,7 +1668,7 @@ export interface BrainEngine {
         preserveExpiredLegacy?: boolean;
       };
     },
-  ): Promise<{ inserted: number; ids: number[]; deleted: number }>;
+  ): Promise<{ inserted: number; ids: number[]; deleted: number; protectedConflicts?: number[] }>;
 
   /**
    * v0.32.2: hard-delete every fact row scoped to a single fence page.

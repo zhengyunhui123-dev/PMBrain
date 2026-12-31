@@ -58,6 +58,7 @@ import {
 } from './model-routing.ts';
 import {
   buildLinkManifest,
+  prepareManifestSearch,
   buildManifestContext,
   type ManifestContext,
 } from './link-manifest.ts';
@@ -464,6 +465,7 @@ export async function runPhaseSynthesize(
       deferred?: boolean;
     }> = [];
     const structuredVerdicts = new Map<string, DreamVerdict>();
+    const triageStart=performance.now();
     let triageTimeouts = 0;
     let triageStats = { judged: 0, cacheHits: 0, unreliable: 0, deferred: 0 };
     // Provider-aware judge client routes through gateway.chat, so any
@@ -556,6 +558,7 @@ export async function runPhaseSynthesize(
 
     // Fan-out: submit one subagent per worth-processing transcript (or one
     // per chunk for transcripts that exceed the model's per-prompt budget).
+    const triageMs=Math.round(performance.now()-triageStart);
     const allowedSlugPrefixes = await loadAllowedSlugPrefixes();
     if (allowedSlugPrefixes.length === 0) {
       return failed(makeError('InternalError', 'NO_ALLOWLIST',
@@ -603,6 +606,21 @@ export async function runPhaseSynthesize(
     );
 
     const batch = orderRoundWork ? orderRoundWork(worthProcessing, isFresh, 6, 2) : worthProcessing;
+    const searchStart = performance.now();
+    const prepared = new Map<DiscoveredTranscript, ReturnType<typeof splitTranscriptByBudget>>();
+    if (manifestCtx && opts.roundWork && engine.kind === 'pglite') {
+      for (const t of batch) {
+        throwIfAborted(opts.signal, '[dream] synthesize manifest');
+        if (Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity)) break;
+        if (findLegacyCompletion(successfulLegacyKeys, t.filePath, t.contentHash.slice(0, 16))) continue;
+        const chunks = splitTranscriptByBudget(t.content, t.contentHash, maxCharsPerChunk);
+        if (chunks.length <= config.maxChunksPerTranscript) prepared.set(t, chunks);
+      }
+    }
+    const search = prepared.size > 1 ? await prepareManifestSearch(engine,
+      Array.from(prepared.keys(), t => ({ verdict: structuredVerdicts.get(t.filePath), basename: t.basename })),
+      manifestSourceId) : undefined;
+    let manifestMs = performance.now() - searchStart;
     const transcriptJobs = new Map<DiscoveredTranscript, number[]>();
     let attempted = 0;
     for (const t of batch) {
@@ -632,7 +650,7 @@ export async function runPhaseSynthesize(
         continue;
       }
 
-      const chunks = splitTranscriptByBudget(t.content, t.contentHash, maxCharsPerChunk);
+      const chunks = prepared.get(t) ?? splitTranscriptByBudget(t.content, t.contentHash, maxCharsPerChunk);
 
       // D5 cap hit: log + skip; do NOT write to dream_verdicts. Closes the
       // poison-pill class — next cycle re-attempts under whatever budget
@@ -662,15 +680,17 @@ export async function runPhaseSynthesize(
         : config.model.toLowerCase().startsWith('claude-')
           ? `anthropic:${config.model}`
           : config.model;
+      const manifestStart=performance.now();
       const manifestBlock = manifestCtx
         ? (await buildLinkManifest(
             engine,
             manifestCtx,
             structuredVerdicts.get(t.filePath),
             t.basename,
-            { outputRoot: 'wiki', sourceId: manifestSourceId },
+            { outputRoot: 'wiki', sourceId: manifestSourceId, search },
           )).block
         : '';
+      manifestMs+=performance.now()-manifestStart;
       for (let i = 0; i < chunks.length; i++) {
         throwIfAborted(opts.signal, '[dream] synthesize submission');
         const triageMapBlock = buildStructuredTriageMapBlock(
@@ -856,6 +876,7 @@ export async function runPhaseSynthesize(
       // transcript for single-chunk). Differs from transcripts_processed
       // when chunking is in play.
       children_submitted: childIds.length,
+      triage_ms:triageMs,link_manifest_ms:Math.round(manifestMs),manifest_unique_queries:search?.size,
       // D5 cap hits + D8 legacy-key skips. Empty when nothing skipped.
       skips: skipReports,
       duplicate_skips: duplicateInputSkips,

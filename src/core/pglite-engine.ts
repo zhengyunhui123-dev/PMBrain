@@ -4310,7 +4310,7 @@ export class PGLiteEngine implements BrainEngine {
         preserveExpiredLegacy?: boolean;
       };
     },
-  ): Promise<{ inserted: number; ids: number[]; deleted: number }> {
+  ): Promise<{ inserted: number; ids: number[]; deleted: number; protectedConflicts?: number[] }> {
     if (rows.length === 0 && !opts?.deleteForPageFirst) {
       return { inserted: 0, ids: [], deleted: 0 };
     }
@@ -4321,6 +4321,8 @@ export class PGLiteEngine implements BrainEngine {
     // sizes are small (5-30 rows per page in practice) so the loop overhead
     // is negligible vs the embedding compute cost.
     let deleted = 0;
+    const retained = new Map<number,string>();
+    const protectedConflicts:number[] = [];
     const ids = await this.db.transaction(async (tx) => {
       if (opts?.deleteForPageFirst) {
         const excluded = (opts.deleteForPageFirst.excludeSourcePrefixes ?? []).map(prefix => `${prefix}%`);
@@ -4338,9 +4340,21 @@ export class PGLiteEngine implements BrainEngine {
           ],
         );
         deleted = result.affectedRows ?? 0;
+        if (rows.length && (excluded.length || opts.deleteForPageFirst.preserveExpiredLegacy)) {
+          const remaining = await tx.query<{row_num:number;fact:string}>(
+            `SELECT row_num, fact FROM facts WHERE source_id=$1 AND source_markdown_slug=$2 AND row_num IS NOT NULL
+              AND (source LIKE ANY($3::text[]) OR ($4::boolean AND expired_at IS NOT NULL)) FOR UPDATE`,
+            [ctx.source_id, opts.deleteForPageFirst.slug, excluded, opts.deleteForPageFirst.preserveExpiredLegacy === true],
+          );
+          for (const row of remaining.rows) retained.set(row.row_num,row.fact);
+        }
       }
       const out: number[] = [];
       for (const input of rows) {
+        if (input.source_markdown_slug===opts?.deleteForPageFirst?.slug && retained.has(input.row_num)) {
+          if (retained.get(input.row_num)!==input.fact) protectedConflicts.push(input.row_num);
+          continue;
+        }
         const validFrom = input.valid_from ?? new Date();
         const validUntil = input.valid_until ?? null;
         const kind = input.kind ?? 'fact';
@@ -4403,7 +4417,7 @@ export class PGLiteEngine implements BrainEngine {
       }
       return out;
     });
-    return { inserted: ids.length, ids, deleted };
+    return { inserted: ids.length, ids, deleted, ...(protectedConflicts.length ? {protectedConflicts} : {}) };
   }
 
   async deleteFactsForPage(slug: string, source_id: string): Promise<{ deleted: number }> {

@@ -89,18 +89,20 @@ async function scanKeywords(read:Read,queries:string[],opts:SearchOpts,cjk:boole
     const terms=expandCjkSearchTerms(query).filter(Boolean);
     const literal=terms.length===1&&terms[0]===query&&/^[\p{Script=Han}\p{Nd}\p{P}\p{Zs}]+$/u.test(query)&&!query.includes('_')&&!query.includes('%')&&!query.includes('\\');
     const patterns=literal?'NULL::text[]':`$${params.push(terms.map(term=>`%${term}%`))}::text[]`;
-    return `(${index},${raw},${patterns})`;
+    const required=!literal&&terms.length===1&&!query.includes('\\')
+      ? terms[0]!.match(/[一-鿿]+/gu)?.sort((a,b)=>b.length-a.length)[0] : undefined;
+    return `(${index},${raw},${patterns},$${params.push(required??null)}::text)`;
   });
   const pageOptions={...opts,language:undefined,symbolKind:undefined};
   const where = keywordFilters(params,pageOptions,cjk)+' '+exclude+' '+visible;
   const chunkFilter=keywordFilters(params,{language:opts.language,symbolKind:opts.symbolKind},cjk)
     + (opts.detail==='low'?" AND cc.chunk_source='compiled_truth'":'');
-  const match=(column:string)=>`CASE WHEN q.patterns IS NULL THEN strpos(${column},q.raw)>0 ELSE ${column} ILIKE ANY(q.patterns) END`;
+  const match=(column:string)=>`CASE WHEN q.patterns IS NULL THEN strpos(${column},q.raw)>0 WHEN q.required IS NOT NULL AND strpos(${column},q.required)=0 THEN false ELSE ${column} ILIKE ANY(q.patterns) END`;
   const endPage = params.push(end.page_id);
   const endChunk = params.push(end.chunk_index);
   const size=params.push(512);
   const priorFlags=cjk?params.push(null):0;
-  const sql = `WITH terms(idx,${cjk?'raw,patterns':'tsq'}) AS MATERIALIZED (VALUES ${values.join(',')}),
+  const sql = `WITH terms(idx,${cjk?'raw,patterns,required':'tsq'}) AS MATERIALIZED (VALUES ${values.join(',')}),
     batch AS MATERIALIZED (
       SELECT page_id,chunk_index,id,chunk_source,language,symbol_type,modality,${cjk?'chunk_text':'search_vector'}
       FROM content_chunks WHERE (page_id,chunk_index)>($1,$2)

@@ -4156,7 +4156,7 @@ export class PostgresEngine implements BrainEngine {
         preserveExpiredLegacy?: boolean;
       };
     },
-  ): Promise<{ inserted: number; ids: number[]; deleted: number }> {
+  ): Promise<{ inserted: number; ids: number[]; deleted: number; protectedConflicts?: number[] }> {
     if (rows.length === 0 && !opts?.deleteForPageFirst) {
       return { inserted: 0, ids: [], deleted: 0 };
     }
@@ -4173,6 +4173,8 @@ export class PostgresEngine implements BrainEngine {
     // No supersede flow in this path — fence reconciliation is the
     // canonical source-of-truth direction, not the consolidator path.
     let deleted = 0;
+    const retained = new Map<number,string>();
+    const protectedConflicts:number[] = [];
     const ids = await sql.begin(async (tx) => {
       if (opts?.deleteForPageFirst) {
         const excluded = (opts.deleteForPageFirst.excludeSourcePrefixes ?? []).map(prefix => `${prefix}%`);
@@ -4184,9 +4186,21 @@ export class PostgresEngine implements BrainEngine {
              AND (${opts.deleteForPageFirst.preserveExpiredLegacy === true}::boolean = false OR expired_at IS NULL)
         `;
         deleted = result.count ?? 0;
+        if (rows.length && (excluded.length || opts.deleteForPageFirst.preserveExpiredLegacy)) {
+          const remaining = await tx<{row_num:number;fact:string}[]>`
+            SELECT row_num, fact FROM facts WHERE source_id=${ctx.source_id}
+              AND source_markdown_slug=${opts.deleteForPageFirst.slug} AND row_num IS NOT NULL
+              AND (source LIKE ANY(${excluded}::text[]) OR (${opts.deleteForPageFirst.preserveExpiredLegacy === true}::boolean AND expired_at IS NOT NULL)) FOR UPDATE
+          `;
+          for (const row of remaining) retained.set(row.row_num,row.fact);
+        }
       }
       const out: number[] = [];
       for (const input of rows) {
+        if (input.source_markdown_slug===opts?.deleteForPageFirst?.slug && retained.has(input.row_num)) {
+          if (retained.get(input.row_num)!==input.fact) protectedConflicts.push(input.row_num);
+          continue;
+        }
         const validFrom = input.valid_from ?? new Date();
         const validUntil = input.valid_until ?? null;
         const kind = input.kind ?? 'fact';
@@ -4228,7 +4242,7 @@ export class PostgresEngine implements BrainEngine {
       }
       return out;
     });
-    return { inserted: ids.length, ids, deleted };
+    return { inserted: ids.length, ids, deleted, ...(protectedConflicts.length ? {protectedConflicts} : {}) };
   }
 
   async deleteFactsForPage(slug: string, source_id: string): Promise<{ deleted: number }> {

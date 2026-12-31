@@ -198,9 +198,18 @@ export async function extractStaleFromDB(
     const persistBatch = async (refs=processedRefs, expected=revisions, timelines=timelineRows): Promise<{ links: number; timeline: number }> => {
       opts.signal?.throwIfAborted();
       return engine.transaction(async tx=>{
-        for(const ref of expected){
-          const [current]=await tx.executeRaw<{revision:string}>('SELECT knowledge_revision::text AS revision FROM pages WHERE slug=$1 AND source_id=$2 AND deleted_at IS NULL FOR SHARE',[ref.slug,ref.sourceId]);
-          if(current?.revision!==ref.revision){const error=new Error('Page changed during relation extraction');Object.assign(error,{code:'revision_conflict'});throw error;}
+        if(expected.length){
+          const locked=await tx.executeRaw<{ord:number;revision:string}>(`
+            SELECT wanted.ord::int AS ord,p.knowledge_revision::text AS revision
+            FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS wanted(source_id,slug,ord)
+            JOIN pages p ON p.source_id=wanted.source_id AND p.slug=wanted.slug
+            WHERE p.deleted_at IS NULL ORDER BY p.id FOR SHARE OF p`,
+            [expected.map(ref=>ref.sourceId),expected.map(ref=>ref.slug)]);
+          if(locked.length!==expected.length||locked.some(row=>row.revision!==expected[row.ord-1]?.revision)){
+            const error=new Error('Page changed during relation extraction');
+            Object.assign(error,{code:'revision_conflict'});
+            throw error;
+          }
         }
         let timeline=0;
         const timelineStarted=performance.now();

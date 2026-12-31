@@ -184,3 +184,26 @@ test('同一份资料的实体、片段、文件名合批检索，顺序、来�
     expect(result.slugs).toEqual(unique.map(q=>'notes/'+q));
   }),{seed:648,numRuns:30});
 });
+
+test('seed 30552 六份对话一次查重，候选顺序和可见正文与逐份相同',async()=>{
+  const {prepareManifestSearch}=await import('../src/core/cycle/link-manifest');
+  const terms=['验收','项目','文档','四川','OpenAI'];
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...terms),{minLength:6,maxLength:6}),async names=>{
+    const batches:string[][]=[];
+    const engine={kind:'pglite',getPage:async(slug:string)=>({compiled_truth:slug+'。'}),
+      searchKeywordBatch:async(queries:string[],opts:any)=>{
+        expect(opts.sourceId).toBe('vault');batches.push(queries);
+        return queries.map(q=>[{slug:'notes/'+q}]);
+      }};
+    const ctx={slugs:new Set(terms.map(q=>'notes/'+q)),basenameIndex:new Map<string,string[]>()};
+    const items=names.map(name=>({verdict:VERDICT([name,'验收','项目']),basename:'x.md'}));
+    const options={sourceId:'vault',outputRoot:'wiki'};
+    const run=(search?:Map<string,string[]>)=>Promise.all(items.map(t=>buildLinkManifest(engine as any,ctx,t.verdict,t.basename,{...options,search})));
+    const baseline=await run();
+    batches.length=0;
+    const search=await prepareManifestSearch(engine as any,items,'vault');
+    expect(await run(search)).toEqual(baseline);
+    expect(batches).toHaveLength(1);
+    expect(new Set(batches[0]).size).toBe(batches[0]!.length);
+  }),{seed:30552,numRuns:20});
+});

@@ -229,10 +229,10 @@ export async function runExtractFacts(
     result.warnings.push('Protected legacy facts on affected pages. Review v0_32_2 before running apply-migrations.');
   }
   let candidates: Set<string> | undefined;
-  if (opts.slugs && targets.size > 30) {
+  if (targets.size > 0) {
     const rows = await engine.executeRaw<{slug:string; needed:boolean}>(
       `SELECT p.slug, (strpos(p.compiled_truth,$3)>0 OR strpos(p.compiled_truth,$4)>0
-          OR strpos(p.timeline,$3)>0 OR EXISTS (
+          OR strpos(p.timeline,$3)>0 OR strpos(p.timeline,$4)>0 OR EXISTS (
             SELECT 1 FROM facts f WHERE f.source_id=p.source_id AND f.source_markdown_slug=p.slug
           )) AS needed
        FROM pages p WHERE p.source_id=$1 AND p.deleted_at IS NULL AND p.slug=ANY($2::text[])`,
@@ -319,6 +319,9 @@ export async function runExtractFacts(
         },
       },
     ); // gbrain-allow-direct-insert: extract_facts cycle phase reconciles fence → DB
+    if (inserted.protectedConflicts?.length) {
+      result.warnings.push(`${slug}：事实表第 ${inserted.protectedConflicts.join('、')} 行与已过期或受保护的记录内容不同，保留原记录，请核对原文行号。`);
+    }
     result.factsDeleted += inserted.deleted;
     result.factsInserted += inserted.inserted;
     if (inserted.inserted > 0 && result.affectedSlugs.length < 100) {
