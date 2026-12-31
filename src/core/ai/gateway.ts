@@ -77,7 +77,7 @@ const DEFAULT_RERANKER_MODEL = 'zeroentropyai:zerank-2';
 
 let _config: AIGatewayConfig | null = null;
 const _modelCache = new Map<string, any>();
-const _rejectedChatOptions=new Map<string,Set<'reasoning'|'schema'|'tools'>>();
+const _rejectedChatOptions=new Map<string,Set<'reasoning'|'schema'|'object'|'tools'>>();
 
 /**
  * v0.31.12 recipe-models merge: per-gateway-instance set of model ids the
@@ -2403,6 +2403,16 @@ export interface ChatMessage {
   content: string | ChatBlock[];
 }
 
+export interface DirectJsonRequest {
+  allowCorrection?: boolean;
+  replaceSystem?: boolean;
+  name: string;
+  schema: Record<string,unknown>;
+  prompt: string;
+  messages: ChatMessage[];
+  decode: (value:unknown) => {input:unknown} | {error:string};
+}
+
 export interface ChatToolDef {
   name: string;
   description: string;
@@ -2588,21 +2598,22 @@ export function repairToolPairing(messages: ChatMessage[]): ChatMessage[] {
   return out;
 }
 
-async function resolveChatProvider(modelStr: string): Promise<{ model: any; recipe: Recipe; modelId: string }> {
+async function resolveChatProvider(modelStr: string, structured: boolean): Promise<{ model: any; recipe: Recipe; modelId: string }> {
   const { parsed, recipe } = resolveRecipe(modelStr);
   assertTouchpoint(recipe, 'chat', parsed.modelId, getExtendedModelsForProvider(parsed.providerId));
   const cfg = requireConfig();
 
-  const cacheKey = `chat:${recipe.id}:${parsed.modelId}:${configuredBaseURL(cfg, recipe.id, 'chat') ?? ''}`;
+  const finalContentOnly = structured && recipe.id === 'deepseek';
+  const cacheKey = `chat:${finalContentOnly?'structured:':''}${recipe.id}:${parsed.modelId}:${configuredBaseURL(cfg, recipe.id, 'chat') ?? ''}`;
   const cached = _modelCache.get(cacheKey);
   if (cached) return { model: cached, recipe, modelId: parsed.modelId };
 
-  const model = instantiateChat(recipe, parsed.modelId, cfg);
+  const model = instantiateChat(recipe, parsed.modelId, cfg, finalContentOnly);
   _modelCache.set(cacheKey, model);
   return { model, recipe, modelId: parsed.modelId };
 }
 
-function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig): any {
+function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig, finalContentOnly=false): any {
   switch (recipe.implementation) {
     case 'native-openai': {
       const apiKey = cfg.env.OPENAI_API_KEY;
@@ -2627,7 +2638,7 @@ function instantiateChat(recipe: Recipe, modelId: string, cfg: AIGatewayConfig):
       return createOpenAICompatible({
         name: recipe.id,
         baseURL: compat.baseURL,
-        fetch:chatRequestFetch(compat.fetch),
+        fetch:chatRequestFetch(finalContentOnly?undefined:compat.fetch),
         ...auth,
         supportsStructuredOutputs:true,
       }).languageModel(modelId);
@@ -2686,7 +2697,7 @@ export function chatOutputLimit(model:string,explicit?:number):number|undefined{
   const limits=[explicit,requireConfig().chat_output_limits?.[model],declared].filter((value):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0);
   return limits.length?Math.min(...limits):undefined;
 }
-function rejectedChatOptions(model:string):Set<'reasoning'|'schema'|'tools'>{
+function rejectedChatOptions(model:string):Set<'reasoning'|'schema'|'object'|'tools'>{
   const {recipe,parsed}=resolveRecipe(model);
   const endpoint=_chatTransport?'test-transport':recipe.implementation==='openai-compatible'?applyOpenAICompatConfig(recipe,requireConfig(),'chat').baseURL:'';
   const key=JSON.stringify([recipe.id,parsed.modelId,endpoint]);
@@ -2785,7 +2796,7 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
   }
 
   const modelStr = modelStrEarly;
-  const { model, recipe, modelId } = await resolveChatProvider(modelStr);
+  const { model, recipe, modelId } = await resolveChatProvider(modelStr, !!opts.responseSchema);
   const endpoint=recipe.implementation==='openai-compatible'?applyOpenAICompatConfig(recipe,requireConfig(),'chat').baseURL:'';
   const rejected=rejectedChatOptions(modelStr);
 
@@ -2844,6 +2855,17 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
       repairedMessages[index]={...message,content:typeof message.content==='string'?`${message.content}\n/no_think`:[...message.content,{type:'text',text:'/no_think'}]};
     };
     if(rejected.has('reasoning'))applySoftThinkingSwitch();
+    const structuredOutput = () => {
+      const spec = opts.responseSchema;
+      if (!spec || recipe.touchpoints.chat?.supports_structured_outputs === false || recipe.implementation !== 'openai-compatible') return undefined;
+      const objectOnly = rejected.has('schema');
+      if (objectOnly && (rejected.has('object') || spec.schema.type !== 'object' || !['mimo','deepseek'].includes(recipe.id))) return undefined;
+      return {
+        name:objectOnly?'json_object':'json_schema',
+        responseFormat:Promise.resolve(objectOnly ? {type:'json' as const} : {type:'json' as const,name:spec.name,schema:spec.schema}),
+        parseCompleteOutput:async({text}:{text:string})=>text,parsePartialOutput:async()=>undefined,createElementStreamTransform:()=>undefined,
+      } as Output.Output<string,string,never>;
+    };
     const generationOptions = {
       model,
       system: opts.system,
@@ -2856,10 +2878,7 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
       ...(opts.topP !== undefined ? { topP: opts.topP } : {}),
       abortSignal: chatAbortSignal(opts),
       providerOptions: Object.keys(providerOptions).length > 0 ? providerOptions : undefined,
-      output:opts.responseSchema&&!rejected.has('schema')&&recipe.touchpoints.chat?.supports_structured_outputs!==false&&recipe.implementation==='openai-compatible'?{
-        name:'json_schema',responseFormat:Promise.resolve({type:'json' as const,name:opts.responseSchema.name,schema:opts.responseSchema.schema}),
-        parseCompleteOutput:async({text}:{text:string})=>text,parsePartialOutput:async()=>undefined,createElementStreamTransform:()=>undefined,
-      } as Output.Output<string,string,never>:undefined,
+      output:structuredOutput(),
     };
     const nativeMessages: OllamaNativeMessage[] | null = (() => {
       if (recipe.id !== 'ollama' || ((opts.tools?.length ?? 0) > 0 && opts.contextWindow === undefined)) return null;
@@ -2930,7 +2949,7 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
             apiKey: auth.apiKey,
             headers: auth.headers,
             onText: qwenAnswerEnvelope ? undefined : opts.onTextDelta,
-            ...(opts.requestPolicy?{allowReasoningFallback:false}:{}),
+            ...(opts.requestPolicy||opts.responseSchema?{allowReasoningFallback:false}:{}),
             format: qwenAnswerEnvelope
               ? {
                   type: 'object',
@@ -2997,15 +3016,16 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
             else if (part.type === 'error') throw part.error;
           }
           if(opts.requestPolicy&&(!finishReason||finishReason==='unknown'))throw streamError??new IncompleteChatStream();
-          if (!streamedText.trim() && reasoningText.trim()) streamedText = reasoningText;
+          if (!opts.responseSchema && !streamedText.trim() && reasoningText.trim()) streamedText = reasoningText;
           return { content: [...(streamedText ? [{ type: 'text', text: streamedText }] : []), ...toolCalls], text: streamedText, toolCalls, finishReason, usage, providerMetadata };
         })()
         : await generateText(generationOptions);
         }catch(error){
-          if(attempt>=2||nativeMessages)throw error;
+          if(attempt>=3||nativeMessages)throw error;
           if(generationOptions.output&&isStructuredOutputRejection(error)){
-            rejected.add('schema');generationOptions.output=undefined;
-          }else if(reasoning&&!rejected.has('reasoning')&&isReasoningControlRejection(error)){
+            rejected.add(generationOptions.output.name==='json_object'?'object':'schema');
+            generationOptions.output=structuredOutput();
+          }else if(reasoning&&Object.keys(reasoning).some(key=>key in (providerOptions[recipe.id]??{}))&&isReasoningControlRejection(error)){
             rejected.add('reasoning');
             const namespace=providerOptions[recipe.id];
             for(const key of Object.keys(reasoning))delete namespace[key];
@@ -3034,7 +3054,7 @@ async function chatOnce(opts: ChatOpts): Promise<ChatResult> {
           });
         }
       }
-      if (!blocks.some(block => block.type === 'text' && block.text.trim()) && reasoningText.trim()) blocks.unshift({ type: 'text', text: reasoningText });
+      if (!opts.responseSchema && !blocks.some(block => block.type === 'text' && block.text.trim()) && reasoningText.trim()) blocks.unshift({ type: 'text', text: reasoningText });
     } else {
       // Fallback shape for SDK versions exposing flat .text and .toolCalls.
       if (typeof (result as any).text === 'string' && (result as any).text.length > 0) {
@@ -3242,7 +3262,7 @@ export interface ToolLoopOpts {
   jsonToolCalls?: boolean;
   jsonToolFallback?: boolean;
   jsonToolPrompt?: string;
-  jsonDirectTool?: string;
+  jsonDirectTool?: { name:string; prepare:(messages:ChatMessage[])=>DirectJsonRequest };
   jsonFinalAnswer?: boolean;
   parseToolText?: (text:string)=>{text:string;toolCalls:Array<{toolName:string;input:Record<string,unknown>}>};
   toolTextPreview?: (text:string)=>string;
@@ -3395,13 +3415,17 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
     opts.onHeartbeat?.('turn_start', { turn_idx: turnIdx });
 
     let chatResult: ChatResult;
+    let formatError: string | undefined;
+    let allowCorrection = false;
     let finalTurn=false;
     try {
       finalTurn=retry?.finalTurn??(!!opts.finalizeOnLastTurn&&(turnIdx===maxTurns-1||!!(await opts.shouldFinalize?.(messages))));
       let callMessages=retry?.messages??(finalTurn&&opts.prepareFinalMessages?await opts.prepareFinalMessages():messages);
+      const direct = !finalTurn && opts.jsonDirectTool ? opts.jsonDirectTool.prepare(messages) : undefined;
+      if(direct) callMessages=direct.messages;
       let callMaxTokens=retry?.maxTokens??maxTokens;
       let callContextWindow: number | undefined = opts.contextWindow;
-      let callSystem=opts.system??'';
+      let callSystem=direct ? (direct.replaceSystem ? direct.prompt : [opts.system,direct.prompt].join('\n')) : opts.system??'';
       let callToolChoice=opts.toolChoice;
       const prepared=await opts.beforeModelCall?.({ turnIdx, messages:callMessages,maxTokens:callMaxTokens,...(opts.finalizeOnLastTurn?{finalTurn}:{}) });
       if(prepared){
@@ -3418,11 +3442,12 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
         model: opts.model,
         ...(opts.allowFallback===undefined?{}:{allowFallback:opts.allowFallback}),
         ...(opts.maxRetries===undefined?{}:{maxRetries:opts.maxRetries}),
-        system: (finalTurn?`${callSystem}\n${opts.finalPrompt??'This is the reserved final verification turn. Return the requested JSON receipt of persisted entities and evidence-backed relations. Tools are unavailable; do not claim unwritten targets.'}`:callSystem)+(jsonToolCalls?`\n${opts.jsonToolPrompt??'Native tools are unavailable. To request an operation return JSON only: {"tool_calls":[{"name":"allowed tool name","arguments":{}}]}. Otherwise return the required final JSON receipt.'}${finalTurn?'':`\nUse only these definitions: ${JSON.stringify(opts.tools)}`}`:''),
+        system: direct ? callSystem : (finalTurn?`${callSystem}\n${opts.finalPrompt??'This is the reserved final verification turn. Return the requested JSON receipt of persisted entities and evidence-backed relations. Tools are unavailable; do not claim unwritten targets.'}`:callSystem)+(jsonToolCalls?`\n${opts.jsonToolPrompt??'Native tools are unavailable. To request an operation return JSON only: {"tool_calls":[{"name":"allowed tool name","arguments":{}}]}. Otherwise return the required final JSON receipt.'}${finalTurn?'':`\nUse only these definitions: ${JSON.stringify(opts.tools)}`}`:''),
         messages:jsonToolCalls?callMessages.map(message=>({role:message.role,content:typeof message.content==='string'?message.content:JSON.stringify(message.content)})):callMessages,
         tools: finalTurn||jsonToolCalls?undefined:opts.tools,
         ...(finalTurn||jsonToolCalls||!callToolChoice?{}:{toolChoice:callToolChoice}),
-        responseSchema:jsonToolCalls&&!opts.jsonDirectTool?{name:'entity_response',schema:{type:'object',additionalProperties:true}}:undefined,
+        responseSchema:direct ? {name:direct.name,schema:direct.schema}
+          : jsonToolCalls&&!opts.jsonDirectTool?{name:'entity_response',schema:{type:'object',additionalProperties:true}}:undefined,
         maxTokens:callMaxTokens,
         contextWindow:callContextWindow,
         fitRequest:opts.fitRequest,
@@ -3455,11 +3480,17 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
           const parsed=opts.parseToolText(chatResult.text);
           chatResult={...chatResult,text:parsed.text,stopReason:parsed.toolCalls.length?'tool_calls':chatResult.stopReason,blocks:[...(parsed.text?[{type:'text' as const,text:parsed.text}]:[]),...parsed.toolCalls.map((call,index)=>({type:'tool-call' as const,toolCallId:`text-${turnIdx}-${index}`,...call}))]};
         }
-        if(jsonToolCalls){
+        if(jsonToolCalls&&chatResult.stopReason!=='refusal'&&chatResult.stopReason!=='content_filter'){
           const parsed=parseLlmJson<{tool_calls?:Array<{name:string;arguments:unknown}>;answer?:string}>(chatResult.text);
-          if(opts.jsonDirectTool&&!finalTurn){
-            if(!parsed||!Array.isArray((parsed as any).entities)||!Array.isArray((parsed as any).relations)||!opts.toolHandlers.has(opts.jsonDirectTool))throw new Error('ingest_provider_parse: 模型没有返回完整的实体和关系 JSON');
-            chatResult={...chatResult,stopReason:'tool_calls',blocks:[{type:'tool-call',toolCallId:`json-${turnIdx}-0`,toolName:opts.jsonDirectTool,input:parsed}]};
+          if(direct && opts.jsonDirectTool){
+            const toolName=opts.jsonDirectTool.name;
+            if (!opts.toolHandlers.has(toolName)) throw new Error('ingest tool unavailable');
+            const decoded=direct.decode(parsed);
+            if ('error' in decoded) {
+              allowCorrection=direct.allowCorrection??turnIdx===0;
+              formatError=direct.name+' / '+(parsed ? decoded.error : chatResult.text.trim()?'JSON 语法错误':'空响应');
+            }
+            else chatResult={...chatResult,stopReason:'tool_calls',blocks:[{type:'tool-call',toolCallId:`json-${turnIdx}-0`,toolName,input:decoded.input}]};
           }else if(!finalTurn&&Array.isArray(parsed?.tool_calls)&&parsed.tool_calls.length>0&&!parsed.tool_calls.some(call=>!call||typeof call.name!=='string'||!opts.toolHandlers.has(call.name)||!call.arguments||typeof call.arguments!=='object'||Array.isArray(call.arguments))){
             chatResult={...chatResult,stopReason:'tool_calls',blocks:parsed.tool_calls.map((call,index)=>({type:'tool-call' as const,toolCallId:`json-${turnIdx}-${index}`,toolName:call.name,input:call.arguments}))};
           }else if(opts.jsonFinalAnswer){
@@ -3488,6 +3519,16 @@ export async function toolLoop(opts: ToolLoopOpts): Promise<ToolLoopResult> {
     const assistantMessageIdx = messageIdx++;
     await opts.onAssistantTurn?.(turnIdx, assistantMessageIdx, chatResult.blocks, chatResult.usage, chatResult.model);
     messages.push({ role: 'assistant', content: chatResult.blocks });
+    if (formatError) {
+      if (!allowCorrection || turnIdx + 1 >= maxTurns) {
+        throw new Error('ingest_provider_parse: '+formatError);
+      }
+      const correction: ChatBlock[] = [{type:'text',text:'上次输出未保存。请重新核对原文，按要求返回完整 JSON。错误：'+formatError}];
+      await opts.onToolResultTurn?.(turnIdx, messageIdx++, correction);
+      messages.push({role:'user',content:correction});
+      turnIdx++;
+      continue;
+    }
     if(chatResult.stopReason==='length'&&opts.retryLength){
       messages.pop();
       if(retry){

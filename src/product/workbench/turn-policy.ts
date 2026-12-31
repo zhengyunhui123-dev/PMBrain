@@ -23,6 +23,11 @@ const workCue = /周报|生成|写一|写成|按上次|按上周|还是按|继�
 const greeting = /^(?:你好|您好|谢谢|感谢|你是谁|你能做什么|在吗)[！!。.?？\s]*$/;
 const quotedOrQuestion = /^(?:为什么|为何|怎么|如何|是否|请问|文档(?:原文|里|中)|原文|他说|她说|资料(?:里|中)|引用)/;
 
+export function isPlainConversation(text: string): boolean {
+  const value = text.trim();
+  return greeting.test(value) || /^(?:请)?(?:不用|不必|无需|不要)(?:查|搜索|检索|使用)(?:我的|这个)?知识库(?:[\s，,。；;：:]|$)/.test(value);
+}
+
 export function isTaskAmendment(text: string): boolean {
   const value = text.replace(/\s+/g, '');
   if (quotedOrQuestion.test(value)) return false;

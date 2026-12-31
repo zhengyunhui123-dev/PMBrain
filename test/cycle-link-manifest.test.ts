@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 /**
  * #4216 — LINK CANDIDATES manifest (pre-retrieval for dream synthesis).
  *
@@ -17,12 +18,18 @@ import {
   MANIFEST_MAX_CHARS,
 } from '../src/core/cycle/link-manifest.ts';
 
-let engine: PGLiteEngine;
+import type { BrainEngine } from '../src/core/engine.ts';
+import { PostgresEngine } from '../src/core/postgres-engine.ts';
+import { assertSafeE2eDatabaseUrl } from './helpers/db-guard.ts';
+
+let engine: BrainEngine;
 let schemaVersion: string;
 
 beforeAll(async () => {
-  engine = new PGLiteEngine();
-  await engine.connect({ database_url: '' });
+  const url=process.env.PMBRAIN_RELATION_TEST_DATABASE_URL;
+  if(url)assertSafeE2eDatabaseUrl(url);
+  engine=url?new PostgresEngine():new PGLiteEngine();
+  await engine.connect(url?{database_url:url}:{});
   await engine.initSchema();
   schemaVersion = (await engine.getConfig('version')) ?? '7';
 }, 60_000);
@@ -32,7 +39,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  await resetPgliteState(engine);
+  await resetPgliteState(engine as PGLiteEngine);
   await engine.setConfig('version', schemaVersion);
 });
 
@@ -162,3 +169,41 @@ describe('one-liner privacy strip (untrusted-reader boundary)', () => {
 });
 
 
+
+test('同一份资料的实体、片段、文件名合批检索，顺序、来源和候选去重保持一致',async()=>{
+  const terms=['甲方','乙方','资料','验收','Project'];
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...terms),{minLength:3,maxLength:12}),async names=>{
+    const calls:string[][]=[];
+    const fake={kind:'pglite',getPage:async()=>null,searchKeywordBatch:async(queries:string[],opts:any)=>{
+      expect(opts.sourceId).toBe('work');calls.push(queries);
+      return queries.map(q=>[{slug:'notes/'+q}]);
+    }};
+    const result=await buildLinkManifest(fake as any,{slugs:new Set([...terms,'example'].map(q=>'notes/'+q)),basenameIndex:new Map()},VERDICT(names),'example.md',{outputRoot:'wiki',sourceId:'work'});
+    const unique=[...new Set([...names,'example'])];
+    expect(calls).toEqual([unique]);
+    expect(result.slugs).toEqual(unique.map(q=>'notes/'+q));
+  }),{seed:648,numRuns:30});
+});
+
+test('seed 30552 六份对话一次查重，候选顺序和可见正文与逐份相同',async()=>{
+  const {prepareManifestSearch}=await import('../src/core/cycle/link-manifest');
+  const terms=['验收','项目','文档','四川','OpenAI'];
+  await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom(...terms),{minLength:6,maxLength:6}),async names=>{
+    const batches:string[][]=[];
+    const engine={kind:'pglite',getPage:async(slug:string)=>({compiled_truth:slug+'。'}),
+      searchKeywordBatch:async(queries:string[],opts:any)=>{
+        expect(opts.sourceId).toBe('vault');batches.push(queries);
+        return queries.map(q=>[{slug:'notes/'+q}]);
+      }};
+    const ctx={slugs:new Set(terms.map(q=>'notes/'+q)),basenameIndex:new Map<string,string[]>()};
+    const items=names.map(name=>({verdict:VERDICT([name,'验收','项目']),basename:'x.md'}));
+    const options={sourceId:'vault',outputRoot:'wiki'};
+    const run=(search?:Map<string,string[]>)=>Promise.all(items.map(t=>buildLinkManifest(engine as any,ctx,t.verdict,t.basename,{...options,search})));
+    const baseline=await run();
+    batches.length=0;
+    const search=await prepareManifestSearch(engine as any,items,'vault');
+    expect(await run(search)).toEqual(baseline);
+    expect(batches).toHaveLength(1);
+    expect(new Set(batches[0]).size).toBe(batches[0]!.length);
+  }),{seed:30552,numRuns:20});
+});

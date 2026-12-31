@@ -25,10 +25,11 @@ export async function appendOoxmlImageOcr(
   const prefix = document.format === 'docx' ? 'word/media/' : document.format === 'pptx' ? 'ppt/media/' : 'xl/media/';
   const zip = await DocumentZip.open(filePath,opts.runtime);
   try{
-  const media = zip.names()
-    .filter(name => !name.endsWith('/') && name.startsWith(prefix) && MIME_BY_EXTENSION[extname(name).toLowerCase()])
-    .filter(name=>!opts.ocrItems||opts.ocrItems.includes(name)).sort();
-  if(opts.ocrItems?.some(name=>!media.includes(name)))throw new Error('旧资料识图回执中的图片不存在，已有内容保留');
+  const requested = opts.ocrItems ? new Set(opts.ocrItems) : undefined;
+  const media = (requested ? [...requested] : zip.names())
+    .filter(name => !name.endsWith('/') && name.startsWith(prefix) && MIME_BY_EXTENSION[extname(name).toLowerCase()] && (!requested || zip.has(name)))
+    .sort();
+  if (requested && media.length !== requested.size) throw new Error('旧资料识图回执中的图片不存在，已有内容保留');
   if (media.length === 0) return document;
   if(opts.deferOcr){document.metadata.imageCount=Math.max(document.metadata.imageCount,media.length);document.metadata.ocrSkipped=media.length;document.metadata.ocrWarnings=media.map(name=>`${name}: 后台识图待完成`);return document;}
 

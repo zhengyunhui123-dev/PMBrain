@@ -1774,7 +1774,7 @@ export function registerPmbrainAdminRoutes(options: PmbrainAdminRouteOptions): {
       await productTasks.adjustResourcePressure(req.body.constrained);
       res.status(202).json({status:req.body.constrained?'throttled':'normal'});return;
     }
-    const reason=typeof req.body?.message==='string'?req.body.message.slice(0,1024):'资源保护：本地服务内存不足，已停止后台任务，请释放内存后重启服务并手动继续。';
+    const reason=typeof req.body?.message==='string'?req.body.message.slice(0,1024):'资源保护：本地服务内存不足，已暂停领取后台任务，内存恢复后自动继续可安全恢复的任务。';
     productTasks.stopForResourcePressure(reason);
     res.status(202).json({status:'stopping'});
   });

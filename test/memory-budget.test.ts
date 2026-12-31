@@ -35,3 +35,22 @@ test('物理内存耗尽和两项同时耗尽分别说明，真实零余量仍�
   expect(memoryPressure({bytes:1024**3,availableBytes:256*1024**2,commitHeadroomBytes:256*1024**2}).level).toBe('constrained');
   expect(memoryPressure({bytes:1024**3,availableBytes:200*1024**2}).reason).not.toContain('提交余量');
 });
+
+import fc from 'fast-check';
+import { MemoryRecovery } from '../src/product/tasks/resource-guard';
+
+test('重复低内存和短暂回升不能恢复领单，连续正常 15 秒后自动恢复',()=>{
+  fc.assert(fc.property(fc.array(fc.record({critical:fc.boolean(),duration:fc.integer({min:0,max:14999})}),{minLength:1,maxLength:60}),samples=>{
+    const gate=new MemoryRecovery();
+    let now=0;
+    expect(gate.sample(true,false,now)).toBe(true);
+    for(const sample of samples){
+      expect(gate.sample(false,true,++now)).toBe(true);
+      now+=sample.duration;
+      expect(gate.sample(false,true,now)).toBe(true);
+      expect(gate.sample(sample.critical,false,++now)).toBe(true);
+    }
+    expect(gate.sample(false,true,++now)).toBe(true);
+    expect(gate.sample(false,true,now+15000)).toBe(false);
+  }),{seed:1668,numRuns:100});
+});

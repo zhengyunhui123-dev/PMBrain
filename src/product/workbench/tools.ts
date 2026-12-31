@@ -257,10 +257,10 @@ export async function runWorkbenchTools(input: WorkbenchAnswerInput & {
           checkedCompletion=true;composed=turnPrefix;segment='';visibleSegment='';input.onReplace?.(composed,answeredModel);
           return '当前只有用户记忆，还没有核对知识库中的资料。请先使用 knowledge_search 检索当前问题的一个主题关键词，再判断所问信息是否有依据。记忆命中或本地目录为空，都不能证明知识库没有相关资料。';
         }
-        if(!requireCitation||!input.knowledge||!canContinue||citations.length||[...calls.values()].some(call=>call.status==='complete'&&!['knowledge_search','knowledge_read'].includes(call.name)))return null;
+        if(!requireCitation||!input.knowledge||!canContinue||checkedCompletion||citations.length||[...calls.values()].some(call=>call.status==='error'&&['knowledge_search','knowledge_read'].includes(call.name)||call.status==='complete'&&!['knowledge_search','knowledge_read'].includes(call.name)))return null;
         const searches=[...calls.values()].filter(call=>call.name==='knowledge_search'&&call.status==='complete');
         const correction=!searches.length?'首次整句预检索为空。请先调用 knowledge_search 检索精炼关键词；不能仅凭首次预检索就断言没有相关资料。':!searches.some(call=>{const query=JSON.parse(call.input).query;return typeof query==='string'&&query.trim().length<=24&&!/\s/.test(query.trim());})?'多词检索均未命中。请先用单独的人物名、项目名或一个主题关键词再调用一次 knowledge_search；query 不含空格，保留用户使用的中文名称，不组合经历、兴趣等多个条件。':null;
-        if(correction){composed=turnPrefix;segment='';input.onReplace?.(composed,answeredModel);}
+        if(correction){checkedCompletion=true;composed=turnPrefix;segment='';input.onReplace?.(composed,answeredModel);}
         return correction;
       },
       jsonToolFallback:true,jsonFinalAnswer:true,jsonToolPrompt:'本轮使用结构化执行协议。需要执行任何操作时仅输出 JSON：{"tool_calls":[{"name":"工具名称","arguments":{}}]}。工具会由应用真正执行，随后返回实际结果。未执行的文件操作不能输出成功回答。只有操作已完成或确有阻碍时才输出 {"answer":"给用户的中文回答"}。不要输出自造的工具回执或 verified；最后回答回合只输出 answer。',
@@ -284,7 +284,7 @@ export async function runWorkbenchTools(input: WorkbenchAnswerInput & {
         signal.throwIfAborted(); answeredModel = model;
         turnPrefix=composed;
         const text = blocks.filter((block): block is Extract<ChatBlock, { type: 'text' }> => block.type === 'text').map(block => block.text).join('');
-        if(!isWorkbenchDraftInstructionEcho(text)&&answerProtocolOffset(text)<0&&!blocks.some(block=>block.type==='tool-call')&&(!input.knowledge||citations.length||[...calls.values()].some(call=>call.status==='complete')))composed+=text;
+        if(!isWorkbenchDraftInstructionEcho(text)&&answerProtocolOffset(text)<0&&!blocks.some(block=>block.type==='tool-call'))composed+=text;
         segment = ''; visibleSegment = ''; input.onReplace?.(composed, model);
         input.context.observeUsage(usage.input_tokens);
         allocation = input.context.allocate(requestTokens, blocks);

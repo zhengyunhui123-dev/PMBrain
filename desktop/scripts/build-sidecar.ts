@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { chmod, copyFile, cp, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { compactEncoders } from './compact-encoders.ts';
 import JSZip from 'jszip';
 import { getDesktopRuntimeContract } from '../src/main/runtime-contract.ts';
 
@@ -164,6 +165,9 @@ const build = Bun.spawn([
   '--target=bun',
   '--outdir', outputDirectory,
   '--entry-naming', '[name].js',
+  '--splitting',
+  '--chunk-naming', 'pmbrain-chunk-[hash].js',
+  '--external', '@napi-rs/canvas',
   '--external', '@electric-sql/pglite',
   '--external', '@electric-sql/pglite/*',
   '--external', '*/pglite-embedded-assets.ts',
@@ -235,5 +239,7 @@ if (!existsSync(join(schemaPackOutput, 'gbrain-base-v2.yaml'))) {
 for (const runtimePackage of runtimePackages) {
   await copyRuntimePackage(runtimePackage);
 }
+
+await compactEncoders(join(outputDirectory, 'node_modules', '@dqbd', 'tiktoken', 'encoders'));
 
 console.log(`PMBrain runtime assembled at ${outputDirectory}`);

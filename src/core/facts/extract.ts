@@ -30,7 +30,7 @@ import { normalizeMetricLabel } from './extract-from-fence.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import {defaultMaxOutputTokens,isThinkingModel} from '../ai/model-compatibility.ts';
 import { parseDurationShorthandMs, isValidTransientTtl } from './ttl-parse.ts';
-import { ambientDayDeadline, isAmbientMemoryNoise, isShortLivedMemory } from './ambient-policy.ts';
+import { ambientDayDeadline, supportedAmbientEvidence, isAmbientMemoryNoise, isShortLivedMemory } from './ambient-policy.ts';
 import { normalizeTurnText } from './writeback-gate.ts';
 import { scanText } from '../secret-scan.ts';
 
@@ -267,6 +267,7 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
   const junkFilterOn = await isJunkFilterEnabled(input.engine);
   if(input.transientTtl&&parsedRaw.some(row=>typeof row.transient!=='boolean'))throw new FactsExtractionOutputError('Facts extraction missing transient classification');
   const facts: ExtractedFact[] = [];
+  const seen = new Set<string>();
   const normalizedEvidence = input.ambient ? normalizeTurnText(cleaned) : '';
   for (const candidate of parsedRaw.slice(0, cap)) {
     if (input.abortSignal?.aborted) {
@@ -287,11 +288,17 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
     const notability = ['high', 'medium', 'low'].includes(candidate.notability || '')
       ? (candidate.notability as 'high' | 'medium' | 'low')
       : 'medium';
-    const evidence = input.ambient ? normalizeTurnText(candidate.evidence ?? '') : '';
+    let evidence = input.ambient ? normalizeTurnText(candidate.evidence ?? '') : '';
     if (input.ambient) {
       if (evidence.length < 4 || !normalizedEvidence.includes(evidence) || isAmbientMemoryNoise(factText) || scanText(factText).length) continue;
       if (!candidate.notability || !['high', 'medium', 'low'].includes(candidate.notability)) continue;
       if (input.ambient.mode === 'salient' && notability === 'low') continue;
+      const supported = supportedAmbientEvidence(factText, evidence);
+      if (!supported) continue;
+      evidence = supported;
+      const key = JSON.stringify([normalizeTurnText(factText).replace(/。+$/u, ''), kind, candidate.entity, candidate.supersedes, candidate.transient]);
+      if (seen.has(key)) continue;
+      seen.add(key);
     }
 
     let embedding: Float32Array | null = null;
@@ -312,7 +319,7 @@ export async function extractFactsFromTurn(input: ExtractInput): Promise<Extract
     const claimValue  = candidate.value ?? null;
     const claimUnit   = candidate.unit ?? null;
     const claimPeriod = candidate.period ?? null;
-    const transient = input.transientTtl && (candidate.transient === true || input.ambient && isShortLivedMemory(factText));
+    const transient = input.transientTtl && (candidate.transient === true || input.ambient && isShortLivedMemory(factText, evidence));
     const validFrom = input.validFrom ?? new Date();
     const dayDeadline = transient && input.ambient ? ambientDayDeadline(factText, validFrom) ?? ambientDayDeadline(evidence, validFrom) : undefined;
     const validUntil = transient ? new Date(Math.min(

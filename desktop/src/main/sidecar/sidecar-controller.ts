@@ -72,7 +72,7 @@ export class SidecarController {
     return pending;
   }
 
-  private async startOnce(openAdmin: boolean): Promise<void> {
+  private async startOnce(openAdmin: boolean, checkEmbedding = false): Promise<void> {
     const mainWindow = this.dependencies.getMainWindow();
     const logger = this.dependencies.getLogger();
     if (!mainWindow || !logger) return;
@@ -117,6 +117,7 @@ export class SidecarController {
         clientVersion: app.getVersion(),
         systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
         healthTimeoutMs,
+        reconcileEmbedding: checkEmbedding ? () => this.dependencies.reconcileConfiguredEmbeddingIndex() : undefined,
         logger,
         onStderr: (_chunk, recent) => {
           if (this.manager !== manager) return;
@@ -212,7 +213,7 @@ export class SidecarController {
     }
   }
 
-  async start(openAdmin: boolean): Promise<void> {
+  async start(openAdmin: boolean, checkEmbedding = false): Promise<void> {
     if (this.startupPromise) {
       await this.startupPromise;
       if (openAdmin && this.manager && this.stateValue?.phase === 'ready') {
@@ -220,7 +221,7 @@ export class SidecarController {
       }
       return;
     }
-    const pending = this.queueTransition(() => this.startOnce(openAdmin));
+    const pending = this.queueTransition(() => this.startOnce(openAdmin, checkEmbedding));
     this.startupPromise = pending;
     try {
       await pending;
@@ -366,7 +367,7 @@ export class SidecarController {
     const pending = (async () => {
       const {
         POST_UPGRADE_READY_ATTEMPTS,
-        POST_UPGRADE_SETTLE_MS,
+        waitForBackupLockRelease,
         postUpgradeRetryDelayMs,
         sanitizeStartupFailureMessage,
         sleep,
@@ -381,7 +382,8 @@ export class SidecarController {
       // PGLite migrations are intentionally performed by the sidecar's sole
       // database owner. Inspect only after that migration has completed on a
       // later startup; never let the preflight CLI open a pending upgrade DB.
-      if (!(migrationRequired && setup.current.engine === 'pglite')) {
+      const checkEmbedding = !migrationRequired && setup.current.engine === 'pglite' && !!setup.current.embeddingModel?.trim();
+      if (!checkEmbedding && !(migrationRequired && setup.current.engine === 'pglite')) {
         this.dependencies.getLogger()?.write('desktop', 'startup embedding-preflight started');
         await this.dependencies.reconcileConfiguredEmbeddingIndex();
         this.dependencies.getLogger()?.write('desktop', 'startup embedding-preflight completed');
@@ -401,7 +403,7 @@ export class SidecarController {
             ? '正在启动本地服务，完成数据库升级和健康检查。'
             : '正在启动本地服务并自动重试，请稍候，无需手动点击重启。',
         });
-        if (backedUp) await sleep(POST_UPGRADE_SETTLE_MS);
+        if (backedUp) await waitForBackupLockRelease(setup.current.databasePath);
       }
 
       const maxAttempts = migrationRequired ? POST_UPGRADE_READY_ATTEMPTS : 1;
@@ -413,7 +415,8 @@ export class SidecarController {
             await this.stopNow();
           }
           if (!this.manager || this.stateValue?.phase !== 'ready') {
-            await this.start(false);
+            if (checkEmbedding) await this.start(false, true);
+            else await this.start(false);
           }
           if (this.manager && this.stateValue?.phase === 'ready') {
             if (migrationRequired && setup.current.engine === 'pglite') {

@@ -2,10 +2,21 @@ import type { BrainEngine, ChunkReadOpts, PageIdentity } from '../engine.ts';
 import { currentMemoryPageSql } from './memory-projections.ts';
 import { rowToChunk } from '../utils.ts';
 
+function visiblePageFilter(slugs: readonly string[]) {
+  return 'AND p.deleted_at IS NULL' + (slugs.some(slug => slug.startsWith('conversations/pmbrain/'))
+    ? ` AND ${currentMemoryPageSql('p')}` : '');
+}
+
+export async function readPageRevisions(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, slugs: string[]) {
+  if (!slugs.length) return [];
+  return engine.executeRaw<{ slug: string; content_hash: string | null }>(
+    `SELECT p.slug,p.content_hash FROM pages p
+     WHERE p.source_id=$1 AND p.slug=ANY($2::text[]) ${visiblePageFilter(slugs)}`, [sourceId, slugs]);
+}
+
 export async function readPageIdentity(engine: Pick<BrainEngine, 'executeRaw'>, slug: string, opts?: { sourceId?: string; includeDeleted?: boolean }): Promise<PageIdentity | null> {
-  const rows = await engine.executeRaw<PageIdentity>(`SELECT p.id,p.source_id,p.slug,p.content_hash,p.updated_at,p.deleted_at FROM pages p
-    WHERE p.slug=$1 AND p.source_id=$2 ${opts?.includeDeleted ? '' : 'AND p.deleted_at IS NULL'}
-    ${!opts?.includeDeleted && slug.startsWith('conversations/pmbrain/') ? `AND ${currentMemoryPageSql('p')}` : ''}`, [slug, opts?.sourceId ?? 'default']);
+  const rows = await engine.executeRaw<PageIdentity>(`SELECT p.id,p.source_id,p.slug,p.content_hash,p.updated_at,p.deleted_at,p.chunker_version FROM pages p
+    WHERE p.slug=$1 AND p.source_id=$2 ${opts?.includeDeleted ? '' : visiblePageFilter([slug])}`, [slug, opts?.sourceId ?? 'default']);
   const page = rows[0];
   return page ? { ...page, updated_at: new Date(page.updated_at), deleted_at: page.deleted_at ? new Date(page.deleted_at) : null } : null;
 }

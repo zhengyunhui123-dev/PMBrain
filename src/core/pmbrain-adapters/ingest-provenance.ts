@@ -14,7 +14,7 @@ function records(frontmatter:Record<string,unknown>):Provenance[]{
 
 export function ingestMentionOrigin(frontmatter:Record<string,unknown>,body:string,offset:number):Partial<LinkBatchInput>{
   const start=body.lastIndexOf('\n',Math.max(0,offset-1))+1,end=body.indexOf('\n',offset);
-  const line=body.slice(start,end<0?body.length:end),record=records(frontmatter).find(value=>value.line===hash(line));
+  const line=body.slice(start,end<0?body.length:end),lineHash=hash(line),record=records(frontmatter).find(value=>value.line===lineHash);
   return record?{origin_slug:record.slug,origin_source_id:record.sourceId,origin_field:`ingest_ner:${record.sourceId}:${record.bodyHash}`} : {};
 }
 
@@ -67,15 +67,25 @@ export async function annotateIngestContent(engine:BrainEngine,context:EntityIng
   const preserved=preserveExisting(existing,parsed.compiled_truth,parsed.timeline,!!context.quickEntitiesOnly);
   const previous=records(existing?.frontmatter??{});
   const lines=`${preserved.body}\n${preserved.timeline}`.split('\n');
-  const next=previous.filter(record=>lines.some(line=>hash(line)===record.line));
+  const retained=new Set(lines.map(hash));
+  const next=previous.filter(record=>retained.has(record.line));
+  const ownedLines=new Map<string,Provenance>();
+  for(const record of next){
+    if(record.sourceId===context.sourceId&&record.slug===context.slug&&record.pageId===origin.id&&!ownedLines.has(record.line))ownedLines.set(record.line,record);
+  }
+  let bodyHash:string|undefined,chunkHash:string|undefined;
   const incoming=new Set(`${parsed.compiled_truth}\n${parsed.timeline}`.split('\n').map(hash));
   const incomingFacts=new Set(context.quickEntitiesOnly?`${parsed.compiled_truth}\n${parsed.timeline}`.split('\n').filter(line=>line.includes(context.slug)).map(citationFact).filter((fact):fact is string=>!!fact):[]);
   for(const line of lines){
     if(!line.includes(context.slug)&&!(citationFact(line)&&incomingFacts.has(citationFact(line)!)))continue;
     const lineHash=hash(line);
-    const owned=next.find(record=>record.line===lineHash&&record.sourceId===context.sourceId&&record.slug===context.slug&&record.pageId===origin.id);
-    if(owned){if((incoming.has(lineHash)||incomingFacts.has(citationFact(line)??''))&&owned.bodyHash!==hash(context.body)){owned.bodyHash=hash(context.body);owned.chunkHash=hash(context.chunkBody);}continue;}
-    next.push({line:lineHash,sourceId:context.sourceId,slug:context.slug,pageId:origin.id,bodyHash:hash(context.body),chunkHash:hash(context.chunkBody)});
+    const owned=ownedLines.get(lineHash);
+    bodyHash??=hash(context.body);
+    chunkHash??=hash(context.chunkBody);
+    if(owned){if((incoming.has(lineHash)||incomingFacts.has(citationFact(line)??''))&&owned.bodyHash!==bodyHash){owned.bodyHash=bodyHash;owned.chunkHash=chunkHash;}continue;}
+    const record={line:lineHash,sourceId:context.sourceId,slug:context.slug,pageId:origin.id,bodyHash,chunkHash};
+    next.push(record);
+    ownedLines.set(lineHash,record);
   }
   const frontmatter:Record<string,unknown>={...existing?.frontmatter,...parsed.frontmatter,[key]:next};
   const aliases=[existing?.frontmatter.aliases,parsed.frontmatter.aliases].flatMap(value=>Array.isArray(value)?value.filter((name):name is string=>typeof name==='string'):[]);
@@ -88,21 +98,40 @@ export async function annotateIngestContent(engine:BrainEngine,context:EntityIng
   return serializeMarkdown(orderedMetadata(frontmatter) as Record<string,unknown>,preserved.body,preserved.timeline,{type:(metadata.type??existing?.type??parsed.type) as typeof parsed.type,title,tags});
 }
 
-export async function activeIngestContent(engine:Pick<BrainEngine,'executeRaw'>,page:{compiled_truth:string|null;timeline?:string|null;frontmatter?:Record<string,unknown>}):Promise<{compiled_truth:string;timeline:string;origins:Array<{slug:string;sourceId:string;revision:string}>}>{
-  const provenance=records(page.frontmatter??{});
-  if(!provenance.length)return {compiled_truth:page.compiled_truth??'',timeline:page.timeline??'',origins:[]};
-  const cache=new Map<string,boolean>();const invalid=new Set<string>(),valid=new Set<string>();
-  const origins=new Map<string,{slug:string;sourceId:string;revision:string}>();
-  for(const record of provenance){
-    const identity=JSON.stringify([record.pageId,record.sourceId,record.bodyHash]);
-    let active=cache.get(identity);
-    if(active===undefined){
-      const [origin]=await engine.executeRaw<{compiled_truth:string;deleted_at:string|null;source_id:string;slug:string;revision:string}>('SELECT compiled_truth,deleted_at,source_id,slug,knowledge_revision::text revision FROM pages WHERE id=$1',[record.pageId]);
-      active=!!origin&&!origin.deleted_at&&origin.source_id===record.sourceId&&origin.slug===record.slug&&hash(origin.compiled_truth??'')===record.bodyHash;cache.set(identity,active);
-      if(active)origins.set(identity,{slug:origin!.slug,sourceId:origin!.source_id,revision:origin!.revision});
-    }
-    if(!active)invalid.add(record.line);else valid.add(record.line);
+type IngestPage={compiled_truth:string|null;timeline?:string|null;frontmatter?:Record<string,unknown>};
+type ActiveContent={compiled_truth:string;timeline:string;origins:Array<{slug:string;sourceId:string;revision:string}>};
+
+export async function activeIngestContent(engine:Pick<BrainEngine,'executeRaw'>,page:IngestPage):Promise<ActiveContent>{
+  return (await activeIngestBatch(engine,[page]))[0]!;
+}
+
+export async function activeIngestBatch(engine:Pick<BrainEngine,'executeRaw'>,pages:IngestPage[]):Promise<ActiveContent[]>{
+  const proofs=pages.map(page=>records(page.frontmatter??{}));
+  const ids=[...new Set(proofs.flatMap(list=>list.map(record=>record.pageId)))];
+  type Origin={id:string;sourceId:string;slug:string;revision:string;bodyHash:string};
+  const byId=new Map<string,Origin>();
+  for(let offset=0;offset<ids.length;offset+=64){
+    const rows=await engine.executeRaw<Origin>(`SELECT id::text AS id,source_id AS "sourceId",slug,knowledge_revision::text AS revision,
+      encode(sha256(convert_to(coalesce(compiled_truth,''),'UTF8')),'hex') AS "bodyHash"
+      FROM pages WHERE id=ANY($1::int[]) AND deleted_at IS NULL`,[ids.slice(offset,offset+64)]);
+    for(const row of rows)byId.set(row.id,row);
   }
-  const filter=(body:string)=>body.split('\n').map(line=>invalid.has(hash(line))&&!valid.has(hash(line))?'':line).join('\n');
-  return {compiled_truth:filter(page.compiled_truth??''),timeline:filter(page.timeline??''),origins:[...origins.values()]};
+  return pages.map((page,index)=>{
+    const provenance=proofs[index]!;
+    if(!provenance.length)return {compiled_truth:page.compiled_truth??'',timeline:page.timeline??'',origins:[]};
+    const invalid=new Set<string>(),valid=new Set<string>();
+    const origins=new Map<string,{slug:string;sourceId:string;revision:string}>();
+    for(const record of provenance){
+      const origin=byId.get(record.pageId);
+      if(origin&&origin.sourceId===record.sourceId&&origin.slug===record.slug&&origin.bodyHash===record.bodyHash){
+        valid.add(record.line);
+        origins.set(origin.id,{slug:origin.slug,sourceId:origin.sourceId,revision:origin.revision});
+      }else invalid.add(record.line);
+    }
+    const filter=(body:string)=>body.split('\n').map(line=>{
+      const digest=hash(line);
+      return invalid.has(digest)&&!valid.has(digest)?'':line;
+    }).join('\n');
+    return {compiled_truth:filter(page.compiled_truth??''),timeline:filter(page.timeline??''),origins:[...origins.values()]};
+  });
 }

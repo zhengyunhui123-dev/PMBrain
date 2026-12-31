@@ -435,3 +435,27 @@ describe.serial('PGLite upgrade cold backup and recovery verification', () => {
     }
   }, 240_000);
 });
+
+test('备份统计与有序清单在不同目录深度、空文件及运行时文件下保持一致', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pmbrain-backup-count-'));
+  const databasePath = join(root, 'brain.pglite');
+  try {
+    for (let n = 0; n < 40; n++) {
+      const folder = join(databasePath, ...Array(n % 5).fill('资料'));
+      mkdirSync(folder, {recursive:true});
+      writeFileSync(join(folder, String(40-n)), Buffer.alloc(n * 17, n));
+      writeFileSync(join(folder, 'postmaster.pid'), String(n));
+    }
+    mkdirSync(join(databasePath,'empty'));
+    const source = await inventoryPgliteDirectory(databasePath);
+    const backup = await createVerifiedPgliteUpgradeBackup({databasePath, backupRoot:join(root,'backup'),targetVersion:'1.6.50'});
+    const inventory = await inventoryPgliteDirectory(backup.backupDatabasePath);
+    expect(existsSync(join(backup.backupDatabasePath,'empty'))).toBe(true);
+    expect(inventory).toEqual(source);
+    expect(inventory.files).toBe(44);
+    expect(backup.manifest.backup_inventory).toMatchObject({files:inventory.files,bytes:inventory.bytes});
+    expect((await verifyPgliteUpgradeBackup(backup.backupDirectory)).status).toBe('verified');
+  } finally {
+    rmSync(root,{recursive:true,force:true});
+  }
+});

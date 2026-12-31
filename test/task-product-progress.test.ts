@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { describe, expect, test } from 'bun:test';
 import { TaskProgressAdapter, finishTaskProgress, taskRunSummary, taskErrorReason } from '../src/product/tasks/progress-adapter.ts';
 import { resumeMaintenanceCheckpoint } from '../src/product/tasks/checkpoint.ts';
@@ -296,4 +297,14 @@ describe('任务的产品进度', () => {
     expect(adapter.view.processed).toBe(2);expect(adapter.view.total).toBe(3);expect(adapter.view.phaseProgress?.remaining).toBe(1);
     adapter.event({phase:'import.process.ocr',event:'tick',done:3,total:3});adapter.event({phase:'ocr',event:'finish'});const done=finishTaskProgress(adapter.view,'completed',{status:'completed'},null);expect(done.processed).toBe(3);expect(done.total).toBe(3);
   });
+});
+
+test('分段日志中的整理阶段传给关系审计，子进度和无关日志不能覆盖归属',()=>{
+  fc.assert(fc.property(fc.integer({min:1,max:88}),fc.constantFrom('extract','synthesize','capture_entities','extract_atoms'),(size,phase)=>{
+    const adapter=new TaskProgressAdapter('dream_full');
+    const phases:string[]=[];
+    const text=['sync',phase].map(name=>JSON.stringify({event:'start',phase:'cycle.'+name})+'\n').join('')+'{"phase":"extract.by_mention.scan","event":"tick"}\nnoise\n';
+    for(let i=0;i<text.length;i+=size)adapter.write(text.slice(i,i+size),next=>phases.push(next));
+    expect(phases).toEqual(['cycle.sync','cycle.'+phase]);
+  }),{seed:28811});
 });

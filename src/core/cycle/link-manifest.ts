@@ -123,31 +123,45 @@ function isDreamOutputSlug(slug: string, outputRoot: string): boolean {
     || slug.startsWith(`${outputRoot}/originals/`);
 }
 
+function manifestQueries(verdict:ManifestVerdict|undefined,transcriptBasename:string){
+  const queries: string[] = [];
+  for (const e of (verdict?.entities ?? []).slice(0, 12)) {
+    if (typeof e === 'string' && e.trim()) queries.push(collapse(e));
+  }
+  for (const s of (verdict?.segments ?? []).slice(0, 8)) {
+    if (s?.note && s.note.trim()) queries.push(collapse(s.note).slice(0, 80));
+  }
+  const baseWords = transcriptBasename
+    .replace(/\.[a-z0-9]+$/i, '')
+    .replace(/^\d{4}-\d{2}-\d{2}[-_]?/, '')
+    .replace(/[-_]+/g, ' ')
+    .trim();
+  if (baseWords.length >= 4) queries.push(baseWords);
+  return queries;
+}
+
+export async function prepareManifestSearch(engine:BrainEngine,items:Array<{verdict?:ManifestVerdict;basename:string}>,sourceId:string){
+  if(engine.kind!=='pglite'||!engine.searchKeywordBatch||items.length<2)return undefined;
+  try{
+    const queries=[...new Set(items.flatMap(item=>manifestQueries(item.verdict,item.basename)))];
+    if(!queries.length)return undefined;
+    const rows=await engine.searchKeywordBatch(queries,{sourceId,limit:KEYWORD_LIMIT_PER_QUERY});
+    return new Map(queries.map((q,i)=>[q,rows[i]!.map(row=>row.slug)]));
+  }catch{return undefined;}
+}
+
 export async function buildLinkManifest(
   engine: BrainEngine,
   ctx: ManifestContext,
   verdict: ManifestVerdict | undefined,
   transcriptBasename: string,
-  opts: { outputRoot: string; sourceId?: string },
+  opts: { outputRoot: string; sourceId?: string; search?:Map<string,string[]> },
 ): Promise<LinkManifestResult> {
   try {
     // Queries: triage entities (≤12, already extracted + cached by the
     // cascade), segment notes (short topical strings; quotes are too long to
     // be useful keyword queries), and the transcript basename's words.
-    const queries: string[] = [];
-    for (const e of (verdict?.entities ?? []).slice(0, 12)) {
-      if (typeof e === 'string' && e.trim()) queries.push(collapse(e));
-    }
-    for (const s of (verdict?.segments ?? []).slice(0, 8)) {
-      if (s?.note && s.note.trim()) queries.push(collapse(s.note).slice(0, 80));
-    }
-    const baseWords = transcriptBasename
-      .replace(/\.[a-z0-9]+$/i, '')
-      .replace(/^\d{4}-\d{2}-\d{2}[-_]?/, '')
-      .replace(/[-_]+/g, ' ')
-      .trim();
-    if (baseWords.length >= 4) queries.push(baseWords);
-
+    const queries=manifestQueries(verdict,transcriptBasename);
     const candidates: string[] = [];
     const seen = new Set<string>();
     const add = (slug: string): void => {
@@ -167,17 +181,15 @@ export async function buildLinkManifest(
 
     // Arm 2 — keyword search per query (bounded; FTS, no embeddings).
     if (candidates.length < MANIFEST_MAX_PAGES) {
-      for (const q of queries) {
+      const unique=[...new Set(queries)];
+      const options={limit:KEYWORD_LIMIT_PER_QUERY,...(opts.sourceId?{sourceId:opts.sourceId}:{})};
+      const batch=!opts.search&&engine.kind==='pglite' && unique.length>1 && engine.searchKeywordBatch
+        ? await engine.searchKeywordBatch(unique,options).catch(()=>undefined) : undefined;
+      for (const [index,q] of unique.entries()) {
         if (candidates.length >= MANIFEST_MAX_PAGES) break;
-        let results;
-        try {
-          results = await engine.searchKeyword(q, {
-            limit: KEYWORD_LIMIT_PER_QUERY,
-            ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
-          });
-        } catch {
-          continue; // per-query degradation; other arms still contribute
-        }
+        const saved=opts.search?.get(q);
+        if(saved){for(const slug of saved)add(slug);continue;}
+        const results=batch?.[index]??await engine.searchKeyword(q,options).catch(()=>[]);
         for (const r of results) add(r.slug);
       }
     }

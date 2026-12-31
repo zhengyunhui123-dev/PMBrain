@@ -1,12 +1,11 @@
 import { readdirSync, lstatSync, existsSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { dirname, join, relative, resolve, isAbsolute } from 'path';
-import { cpus, totalmem } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
 import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
 import { isMissingSyncPath, type SyncFileRuntime, type SyncFileOptions } from '../core/sync-file-runtime.ts';
 import { importOfficeFile, isOfficeFilePath } from '../core/office-import.ts';
-import type {DocumentRuntime} from '../core/document/resource-policy.ts';
+import {SheetWindowDeferred,type DocumentRuntime} from '../core/document/resource-policy.ts';
 import { importSessionExport, isSessionExportPath } from '../core/conversation-parser/session-import.ts';
 import { loadConfig, gbrainPath } from '../core/config.ts';
 import { createProgress } from '../core/progress.ts';
@@ -39,19 +38,9 @@ import {
   repairPgliteGinIndexes,
 } from '../core/pglite-gin-repair.ts';
 
-function defaultWorkers(): number {
-  const cpuCount = cpus().length;
-  const memGB = totalmem() / (1024 ** 3);
-  // Network-bound, so we can go higher than CPU count.
-  // Cap by: DB pool (leave 2 for other queries), CPU, memory.
-  const byPool = 8;
-  const byCpu = Math.max(2, cpuCount);
-  const byMem = Math.floor(memGB * 2);
-  return Math.min(byPool, byCpu, byMem);
-}
-
 /** Bug 9 — surface per-file failures so callers (performFullSync) can gate state advances. */
 export interface RunImportResult {
+  completedPaths?: ReadonlySet<string>;
   ocrPending?:number;
   ocrTaskIds?:number[];
   imported: number;
@@ -71,6 +60,11 @@ export interface RunImportResult {
   importedSlugs: string[];
 }
 
+interface ImportFileProbe {
+  rawFileHash?: string;
+  onRawFileHash?: (hash: string) => void;
+}
+
 export interface ImportOptions {
     preparedFiles?: string[];
     documentRuntime?:DocumentRuntime;
@@ -87,8 +81,8 @@ export interface ImportOptions {
     strictPaths?: boolean;
     runtime?: {
       signal: AbortSignal;
-      onFile: (result: Record<string, unknown>) => Promise<void>;
-      beforeFile?: (path: string) => Promise<void | string | { rawFileHash: string }>;
+      onFile: (result: Record<string, unknown>, unchanged?: boolean) => Promise<void>;
+      beforeFile?: (path: string) => Promise<void | string | ImportFileProbe>;
       completedPaths?: string[];
     };
 }
@@ -110,7 +104,10 @@ export interface StructuredImportInput {
   workers?: string;
 }
 
-export async function importSyncFile(engine: BrainEngine, path: string, relativePath: string, options: SyncFileOptions,documentRuntime?:DocumentRuntime) {
+export async function importSyncFile(
+  engine: BrainEngine, path: string, relativePath: string,
+  options: SyncFileOptions & ImportFileProbe, documentRuntime?: DocumentRuntime,
+) {
   if (options.session && isSessionExportPath(relativePath)) return importSessionExport(engine, path, relativePath, options);
   if (options.includeImages && isImageFilePath(relativePath)) return importImageFile(engine, path, relativePath, { ...options, sourcePath: options.imageSourcePath, forceOcr: options.documentOcr });
   if (options.includeOffice && isOfficeFilePath(relativePath)) return importOfficeFile(engine, path, relativePath, {...options,runtime:documentRuntime});
@@ -324,7 +321,7 @@ export async function runStructuredImport(
   // (parallel-import silent-skip and failed-file no-retry).
   const checkpointPath = gbrainPath('import-checkpoint.json');
   const completed = new Set<string>();
-  if (!fresh && !opts.checkpointKey) {
+  if (!fresh && !opts.checkpointKey && sourceType === 'directory') {
     const cp = loadCheckpoint(checkpointPath, importRoot);
     if (cp?.completedPaths.length) {
       for (const path of cp.completedPaths) completed.add(path);
@@ -332,6 +329,16 @@ export async function runStructuredImport(
     }
   }
   const files = resumeFilter(allFiles, importRoot, completed);
+  if (includeOffice && opts.fileRuntime) {
+    const priority = new Map<string, number>();
+    for (const path of files) {
+      if (/\.xls[xm]$/i.test(path)) {
+        const size = lstatSync(path, { throwIfNoEntry: false })?.size ?? 0;
+        priority.set(path, size >= 8 * 1024 ** 2 ? 2 : 1);
+      }
+    }
+    files.sort((a, b) => (priority.get(a) ?? 0) - (priority.get(b) ?? 0));
+  }
 
   // Determine actual worker count
   const actualWorkers = workerCount > 1 ? workerCount : 1;
@@ -395,6 +402,7 @@ export async function runStructuredImport(
       return;
     }
     let savedSlug = '';
+    let reused = false;
     let vectorize = false;
     // v0.31.2 (D5): per-file slow-path log. Fires only when a single
     // file takes >5s. The user's hang surfaces as one file taking
@@ -406,24 +414,19 @@ export async function runStructuredImport(
       // up images when GBRAIN_EMBEDDING_MULTIMODAL=true so this branch is
       // unreachable when the gate is off; defense-in-depth check anyway.
       const imageImportEnabled = input.includeImages===false?false:includeImages || (process.env.PMBRAIN_EMBEDDING_MULTIMODAL ?? process.env.GBRAIN_EMBEDDING_MULTIMODAL) === 'true';
+      const options: SyncFileOptions = {
+        noEmbed, sourceId, includeOffice, includeImages: imageImportEnabled, documentOcr,
+        structured: structuredDocuments, session: sourceType === 'file' && strategy !== 'code', activePack: importActivePack,
+      };
       let result = opts.fileRuntime
-        ? await opts.fileRuntime.importFile(filePath, relativePath, { noEmbed, sourceId, includeOffice, includeImages: imageImportEnabled, documentOcr, structured: structuredDocuments, session: sourceType === 'file' && strategy !== 'code', activePack: importActivePack })
-        : sourceType === 'file' && strategy !== 'code' && isSessionExportPath(relativePath)
-        ? await importSessionExport(eng, filePath, relativePath, { noEmbed, sourceId })
-        : isImageFilePath(relativePath) && imageImportEnabled
-        ? await importImageFile(eng, filePath, relativePath, { noEmbed, sourceId, forceOcr: documentOcr,deferDocumentOcr:input.deferDocumentOcr,deferredOcrVectors:input.deferredOcrVectors,ocrOriginalPath:input.transientDocumentSource?null:undefined })
-        : includeOffice && isOfficeFilePath(relativePath)
-          ? await importOfficeFile(eng, filePath, relativePath, {
-              runtime:opts.documentRuntime,
-              rawFileHash: typeof preflight === 'object' ? preflight.rawFileHash : undefined,
-              noEmbed,
-              sourceId,
-              structured: structuredDocuments,
-              documentOcr,
-              deferDocumentOcr:input.deferDocumentOcr,deferredOcrVectors:input.deferredOcrVectors,ocrOriginalPath:input.transientDocumentSource?null:undefined,
-              activePack: importActivePack,
-            })
-        : await importFile(eng, filePath, relativePath, { noEmbed, sourceId, activePack: importActivePack });
+        ? await opts.fileRuntime.importFile(filePath, relativePath, options)
+        : await importSyncFile(eng, filePath, relativePath, {
+          ...options,
+          rawFileHash: typeof preflight === 'object' ? preflight.rawFileHash : undefined,
+          onRawFileHash: typeof preflight === 'object' ? preflight.onRawFileHash : undefined,
+          deferDocumentOcr: input.deferDocumentOcr, deferredOcrVectors: input.deferredOcrVectors,
+          ocrOriginalPath: input.transientDocumentSource ? null : undefined,
+        }, opts.documentRuntime);
       if ('nextRound' in result && result.nextRound) {
         skipped++;
         processed++;
@@ -495,14 +498,16 @@ export async function runStructuredImport(
         );
       } else {
         skipped++;
-        if (result.error && result.error !== 'unchanged') {
+        if (result.status === 'error' || (result.error && result.error !== 'unchanged')) {
+          const reason = result.error || '文件导入失败，未收到成功回执';
           errors++;
-          console.error(`  Skipped ${relativePath}: ${result.error}`);
-          reportFile({ status: 'failed', path: relativePath, reason: result.error, document: result.documentSummary });
+          console.error(`  Skipped ${relativePath}: ${reason}`);
+          reportFile({ status: 'failed', path: relativePath, reason, document: result.documentSummary });
           // Bug 9 — non-"unchanged" skips carry a real error reason.
-          failures.push({ path: relativePath, error: result.error });
+          failures.push({ path: relativePath, error: reason });
         } else {
           unchanged++;
+          reused = true;
           reportFile({ status: 'unchanged', path: relativePath, reason: '内容未变化或知识库已有相同资料', document: result.documentSummary });
           if (result.embeddingPending&&!result.ocrPending) { savedSlug = result.slug; vectorize = true; }
           // 'unchanged' or no-error skip: content_hash matched a prior
@@ -512,7 +517,7 @@ export async function runStructuredImport(
       }
     } catch (e: unknown) {
       opts.runtime?.signal.throwIfAborted();
-      if (opts.fileRuntime?.collectOnly) throw e;
+      if (e instanceof SheetWindowDeferred || opts.fileRuntime?.collectOnly) throw e;
       if (eng.kind === 'pglite' && isGinCorruptionError(e)) {
         if (ginRepaired) {
           throw e instanceof GinIndexUnusableError
@@ -540,7 +545,7 @@ export async function runStructuredImport(
       failures.push({ path: relativePath, error: msg });
     }
     processed++;
-    await opts.runtime?.onFile({ path: relativePath, completed: completed.has(relativePath), processed, imported, skipped, errors, unchanged, partialFiles, chunksCreated, slug: savedSlug, vectorize });
+    await opts.runtime?.onFile({ path: relativePath, completed: completed.has(relativePath), processed, imported, skipped, errors, unchanged, partialFiles, chunksCreated, slug: savedSlug, vectorize }, reused);
     tickProgress();
     // Save checkpoint every 100 SUCCESSFUL adds (not every 100 processed).
     // Failed files never enter `completed`, so a flaky file can't push the
@@ -638,7 +643,7 @@ export async function runStructuredImport(
   // failed files automatically (they never entered `completed`).
   if (!opts.runtime && errors === 0) {
     if (opts.checkpointKey) await clearOpCheckpoint(engine, opts.checkpointKey);
-    else clearCheckpoint(checkpointPath);
+    else if (sourceType === 'directory') clearCheckpoint(checkpointPath);
   } else if (!opts.runtime && (opts.checkpointKey || existsSync(checkpointPath))) {
     if (opts.checkpointKey && completed.size > 0) {
       await recordOpCompleted(engine, opts.checkpointKey, Array.from(completed));
@@ -713,7 +718,17 @@ export async function runStructuredImport(
     // Not a git repo or git not available
   }
 
-  if (gitHead && !opts.managedBookmark) {
+  if (sourceType === 'file' && !opts.managedBookmark && sourceId && allFiles.length === 1) {
+    const [source] = await engine.executeRaw<{local_path:string | null}>('SELECT local_path FROM sources WHERE id=$1',[sourceId]);
+    if (source?.local_path && pathContains(source.local_path, dirArg)) {
+      const { clearFailures, recordFailures, loadSyncFailures } = await import('../core/sync-failure-ledger.ts');
+      const path = relative(source.local_path, dirArg);
+      if (failures.length) recordFailures(sourceId, failures, gitHead ?? 'single-file');
+      else if (completed.has(path) && loadSyncFailures().some(row => row.source_id === sourceId && row.path === path)) {
+        clearFailures(sourceId, [path]);
+      }
+    }
+  } else if (sourceType === 'directory' && gitHead && !opts.managedBookmark) {
     // Record failures into the central JSONL so doctor can surface them.
     // Use gitHead as the commit so a later sync can tell "same broken
     // state as last time" from "new broken state."
@@ -734,7 +749,7 @@ export async function runStructuredImport(
     await engine.setConfig('sync.repo_path', importRoot);
   }
 
-  return { imported, skipped, errors, unchanged, partialFiles, processed, total: files.length, chunksCreated, failures, importedSlugs,...(ocrPending?{ocrPending,ocrTaskIds:[...ocrTaskIds]}:{}) };
+  return { ...(opts.managedBookmark ? {completedPaths: completed} : {}), imported, skipped, errors, unchanged, partialFiles, processed, total: files.length, chunksCreated, failures, importedSlugs,...(ocrPending?{ocrPending,ocrTaskIds:[...ocrTaskIds]}:{}) };
 }
 
 /**

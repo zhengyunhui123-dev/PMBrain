@@ -101,28 +101,32 @@ export function providerKindLabel(service: Pick<ModelService, 'id' | 'provider'>
   return isCustomProvider(service) ? '自定义服务商' : '模型服务';
 }
 export function configuredProvidersFirst<T extends { enabled: boolean }>(services: T[]): T[] {
-  return services.map((service, index) => ({ service, index })).sort((left, right) => Number(right.service.enabled) - Number(left.service.enabled) || left.index - right.index).map(item => item.service);
+  return services.filter(service => service.enabled).concat(services.filter(service => !service.enabled));
 }
 export function serviceModelSections(models: ServiceModel[]): Array<{ group: string | null; models: ServiceModel[] }> {
   const label = (model: ServiceModel) => model.group || '其他模型';
-  const counts = new Map<string, number>();
-  for (const model of models) counts.set(label(model), (counts.get(label(model)) ?? 0) + 1);
-  const emitted = new Set<string>();
+  const groups = new Map<string, ServiceModel[]>();
+  for (const model of models) {
+    const group = label(model);
+    const members = groups.get(group);
+    if (members) members.push(model);
+    else groups.set(group, [model]);
+  }
   const sections: Array<{ group: string | null; models: ServiceModel[] }> = [];
   for (const model of models) {
     const group = label(model);
     const auto = model.id.split('/')[0].split(':')[0] || model.id;
-    const shared = (counts.get(group) ?? 0) > 1;
+    const members = groups.get(group);
+    if (!members) continue;
     const namedByUser = group !== model.id && group !== model.name && group !== auto && group !== '其他模型';
-    if (!shared && !namedByUser) {
+    if (members.length === 1 && !namedByUser) {
       const last = sections.at(-1);
       if (last?.group === null) last.models.push(model);
       else sections.push({ group: null, models: [model] });
       continue;
     }
-    if (emitted.has(group)) continue;
-    emitted.add(group);
-    sections.push({ group, models: models.filter(item => label(item) === group) });
+    groups.delete(group);
+    sections.push({ group, models: members });
   }
   return sections;
 }
@@ -158,10 +162,13 @@ export const SERVICE_KEY_PAGES: Record<string, string> = {
   'service-moonshot': 'https://platform.moonshot.cn/console/api-keys',
   groq: 'https://console.groq.com/keys',
 };
+export function validServiceEndpoint(url: URL): boolean {
+  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+}
 export function serviceEndpointError(service: { name: string; baseUrl: string }): string | null {
   try {
     const url = new URL(service.baseUrl.trim());
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) return `${service.name}：API 地址必须为不含账号、查询参数的 HTTP(S) 地址`;
+    if (!validServiceEndpoint(url)) return `${service.name}：API 地址必须为不含账号、查询参数的 HTTP(S) 地址`;
   } catch { return `${service.name}：请填写完整的 API 地址，例如 http://localhost:1234/v1`; }
   return null;
 }

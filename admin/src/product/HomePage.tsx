@@ -52,7 +52,7 @@ function FeatureCard({ icon, tone, title, detail, onClick }: {
 }
 
 function HomeAsk({ onOpen, serviceReady, databaseReady }: { onOpen: () => void; serviceReady: boolean; databaseReady: boolean }) {
-  const wb = useWorkbench({ serviceReady, databaseReady, surface: 'home' });
+  const wb = useWorkbench({ serviceReady, surface: 'home' });
   const composer = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState('');

@@ -21,22 +21,20 @@ import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'fs
 import { join } from 'path';
 import { tmpdir } from 'os';
 
-// Point HOME at a tmpdir so we don't stomp the real ~/.gbrain/sync-failures.jsonl
 let tmpHome: string;
-const originalHome = process.env.HOME;
+const originalHome = process.env.PMBRAIN_HOME;
 
 beforeEach(async () => {
   tmpHome = mkdtempSync(join(tmpdir(), 'gbrain-sync-failures-'));
-  process.env.HOME = tmpHome;
-  // Belt-and-suspenders: explicitly clear the jsonl at the resolved path.
+  process.env.PMBRAIN_HOME = tmpHome;
   const { syncFailuresPath } = await import('../src/core/sync.ts');
-  try { rmSync(syncFailuresPath(), { force: true }); } catch { /* none */ }
+  expect(syncFailuresPath()).toBe(join(tmpHome, '.pmbrain', 'sync-failures.jsonl'));
 });
 
 afterEach(() => {
-  if (originalHome) process.env.HOME = originalHome;
-  else delete process.env.HOME;
-  try { rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+  if (originalHome !== undefined) process.env.PMBRAIN_HOME = originalHome;
+  else delete process.env.PMBRAIN_HOME;
+  rmSync(tmpHome, { recursive: true, force: true });
 });
 
 describe('Bug 9 — sync-failures JSONL helpers', () => {

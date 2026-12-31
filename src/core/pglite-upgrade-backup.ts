@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  constants,
   cpSync,
   createReadStream,
   existsSync,
@@ -13,6 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { copyFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { PGlite } from '@electric-sql/pglite';
 import { configDir } from './config.ts';
@@ -166,9 +168,10 @@ function isPgliteRuntimePath(relativePath: string): boolean {
     || topLevel === 'postmaster.opts';
 }
 
-function listInventoryFiles(root: string): string[] {
+function listInventoryFiles(root: string, onDirectory?: (path: string) => void): string[] {
   const files: string[] = [];
   const visit = (directory: string): void => {
+    onDirectory?.(directory);
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const full = join(directory, entry.name);
       const rel = relative(root, full);
@@ -182,7 +185,7 @@ function listInventoryFiles(root: string): string[] {
     }
   };
   visit(root);
-  return files.sort((a, b) => relative(root, a).localeCompare(relative(root, b)));
+  return files;
 }
 
 async function hashFile(hash: ReturnType<typeof createHash>, path: string): Promise<void> {
@@ -196,7 +199,7 @@ async function hashFile(hash: ReturnType<typeof createHash>, path: string): Prom
 
 export async function inventoryPgliteDirectory(root: string): Promise<PgliteDirectoryInventory> {
   assertDirectoryNotSymlink(root, 'PGLite database directory');
-  const files = listInventoryFiles(root);
+  const files = listInventoryFiles(root).sort((a, b) => relative(root, a).localeCompare(relative(root, b)));
   const hash = createHash('sha256');
   let bytes = 0;
   for (const path of files) {
@@ -231,6 +234,30 @@ function copyColdDatabase(source: string, destination: string): void {
       return rel === '' || !isPgliteRuntimePath(rel);
     },
   });
+}
+
+async function copyUpgradeBackup(source: string, destination: string): Promise<void> {
+  if (process.platform !== 'win32') return copyColdDatabase(source, destination);
+  const files = listInventoryFiles(source, directory => {
+    mkdirSync(join(destination, relative(source, directory)), { mode: 0o700 });
+  });
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < files.length) {
+      const file = files[next++];
+      try {
+        await copyFile(file, join(destination, relative(source, file)), constants.COPYFILE_EXCL);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  const results = await Promise.allSettled(Array.from({ length: Math.min(4, files.length) }, worker));
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
+  }
 }
 
 function isWasmAbortMessage(message: string): boolean {
@@ -358,7 +385,7 @@ export async function createVerifiedPgliteUpgradeBackup(
     const backupDatabasePath = join(backupDirectory, BACKUP_DATABASE_DIR);
     mkdirSync(backupDirectory, { recursive: false, mode: 0o700 });
     try {
-      copyColdDatabase(databasePath, backupDatabasePath);
+      await copyUpgradeBackup(databasePath, backupDatabasePath);
       const measured = measurePgliteDirectory(backupDatabasePath);
       const inventory: PgliteDirectoryInventory = {
         files: measured.files,

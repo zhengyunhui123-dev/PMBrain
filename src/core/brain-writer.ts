@@ -18,7 +18,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, copyFileSync, writeFileSync, mkdirSync, lstatSync } from 'fs';
-import { join, relative, resolve, dirname, basename, isAbsolute } from 'path';
+import { join, relative, resolve, dirname, basename, isAbsolute, sep } from 'path';
 import type { BrainEngine } from './engine.ts';
 import type { ProgressReporter } from './progress.ts';
 import { gbrainPath } from './config.ts';
@@ -154,7 +154,7 @@ export function autoFixFrontmatter(
         if (t === '---') { closeIdx = i; break; }
         if (/^#{1,6}\s/.test(t)) { headingIdx = i; break; }
       }
-      if (closeIdx === -1 && headingIdx >= 0) {
+      if (closeIdx === -1 && headingIdx >= 0 && parseMarkdown(working, opts?.filePath, {validate:true}).errors?.some(e=>e.code==='MISSING_CLOSE')) {
         const fixed = [
           ...lines.slice(0, headingIdx),
           '---',
@@ -335,12 +335,21 @@ export function writeBrainPage(
 ): { fixes: AuditFix[]; backupPath?: string } {
   const resolvedSource = resolve(opts.sourcePath);
   const resolvedTarget = resolve(filePath);
-  if (resolvedTarget !== resolvedSource && !resolvedTarget.startsWith(resolvedSource + '/')) {
+  const targetPath = relative(resolvedSource, resolvedTarget);
+  if (isAbsolute(targetPath) || targetPath === '..' || targetPath.startsWith('..' + sep)) {
     throw new BrainWriterError(
       'PATH_OUTSIDE_SOURCE',
       `writeBrainPage: ${filePath} is not under ${opts.sourcePath}`,
       'Pass --source <id> matching the source the file lives in.',
     );
+  }
+
+  let ancestor = resolvedTarget;
+  while (ancestor !== resolvedSource && dirname(ancestor) !== ancestor) {
+    if (lstatSync(ancestor, {throwIfNoEntry:false})?.isSymbolicLink()) {
+      throw new BrainWriterError('PATH_OUTSIDE_SOURCE', 'Refusing to write through a symbolic link: ' + ancestor, 'Use a file inside the source directory.');
+    }
+    ancestor = dirname(ancestor);
   }
 
   let toWrite = content;

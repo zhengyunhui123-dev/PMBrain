@@ -1,0 +1,1 @@
+export const EMBEDDING_PREFLIGHT_EXIT = 78;

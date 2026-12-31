@@ -38,10 +38,15 @@ test('实体查重只读取相关来源的实体，仍拒绝同名重复并允�
   let inspected=-1;
   (engine as any).executeRaw=async(sql:string,params?:unknown[])=>{
     const rows=await original.call(engine,sql,params);
-    if(sql.includes('jsonb_agg')&&sql.includes('page_aliases'))inspected=rows.length;
+    if(sql.includes('page_aliases'))inspected=rows.length;
     return rows;
   };
   try{
+    const [search] = entityIngestTools([{ name: 'brain_search', description: '', input_schema: {}, idempotent: true, async execute() { throw new Error('unexpected'); } }], context);
+    expect(await search.execute({query:'独立公司'}, {engine} as ToolCtx)).toEqual([]);
+    expect(inspected).toBeGreaterThanOrEqual(0);
+    expect(inspected).toBeLessThanOrEqual(3);
+    inspected = -1;
     const body='独立公司开始参与本地项目。';
     await validateIngestWrite(engine,{...context,body,chunkBody:body,quickEntitiesOnly:true},'put_page',{slug:'companies/local-company',content:'---\ntitle: 独立公司\ntype: company\n---\n独立公司参与项目。[Source: 申报.xlsx]'});
     expect(inspected).toBeGreaterThanOrEqual(0);expect(inspected).toBeLessThanOrEqual(3);
@@ -419,4 +424,73 @@ test('真实 NER 抽取给新生成事实记录原文归属，原文变化后只
   await page(source.slug,'note','原始任职资料','Dana 的任职信息已移除。');
   await pruneEntityIngestLinks(engine,'vault');
   expect(await engine.executeRaw("SELECT l.id FROM links l JOIN pages f ON f.id=l.from_page_id WHERE f.slug='people/dana' AND l.link_kind='typed_ner'")).toHaveLength(0);
+});
+
+test('同一份清单批量解析实体和核对关系，缺一条就回滚，重放不重复写入', async () => {
+  const counted = Object.create(engine) as BrainEngine;
+  let catalogs = 0, checks = 0, omit = true;
+  counted.executeRaw = (async (sql: string, args?: unknown[]) => {
+    if (sql.includes('page_aliases')) catalogs++;
+    return engine.executeRaw(sql, args);
+  }) as BrainEngine['executeRaw'];
+  counted.transaction = run => engine.transaction(tx => run(new Proxy(tx, {
+    get(target, key) {
+      if (key === 'addLinksBatch') return (rows: Parameters<BrainEngine['addLinksBatch']>[0]) => target.addLinksBatch(omit ? rows.slice(0,-1) : rows);
+      if (key === 'executeRaw') return (sql: string, args?: unknown[]) => {
+        if (/\b(?:FROM|JOIN) links l\b/.test(sql)) checks++;
+        return target.executeRaw(sql, args);
+      };
+      return Reflect.get(target, key);
+    },
+  })));
+  const text = JSON.stringify(receipt);
+  await expectRejection(finalizeEntityIngest(counted, context, text), 'relationship readback failed');
+  expect(await engine.executeRaw('SELECT id FROM links WHERE origin_field=$1',[ingestOriginField(context)])).toHaveLength(0);
+  omit = false;
+  catalogs = checks = 0;
+  const first = await finalizeEntityIngest(counted, context, text);
+  expect(first.entities).toHaveLength(3);
+  expect(first.linksCreated).toBe(7);
+  console.log('LINK_READS',engine.kind,catalogs,checks);
+  expect(catalogs).toBeLessThanOrEqual(2);
+  expect(checks).toBe(1);
+  await finalizeEntityIngest(counted, context, text);
+  expect(await engine.executeRaw('SELECT id FROM links WHERE origin_field=$1',[ingestOriginField(context)])).toHaveLength(7);
+}, 60000);
+
+test('清理关联只返回失效来源，长文和有效来源不进入应用层，旧版本仅清一次',async()=>{
+  const original=engine.executeRaw.bind(engine);
+  const slug='notes/provenance';
+  const body='独立长文。'.repeat(20000);
+  await page(slug,'note','来源',body);
+  const link={from_slug:'companies/四川省商务厅',to_slug:'projects/川商出海',from_source_id:'vault',to_source_id:'vault',origin_source_id:'vault',origin_slug:slug,link_source:'manual' as const};
+  for(const [index,text] of [body,body+'变更一',body+'变更二'].entries()){
+    await engine.addLinksBatch([{...link,link_type:'proof'+index,origin_field:ingestOriginField({sourceId:'vault',body:text})}]);
+  }
+  const sizes:number[]=[];
+  const measured=Object.create(engine) as BrainEngine;
+  measured.executeRaw=async <T>(sql:string,params?:unknown[])=>{
+    const rows=await original<T>(sql,params);
+    sizes.push(Buffer.byteLength(JSON.stringify(rows)));
+    return rows;
+  };
+  expect(await pruneEntityIngestLinks(measured,'other')).toBe(0);
+  expect(await pruneEntityIngestLinks(measured,'vault')).toBe(2);
+  expect(await pruneEntityIngestLinks(measured,'vault')).toBe(0);
+  expect((await original("SELECT link_type FROM links WHERE link_type LIKE 'proof%'"))).toEqual([{link_type:'proof0'}]);
+  console.log('prune peak response',Math.max(...sizes));
+  expect(Math.max(...sizes)).toBeLessThan(1024);
+});
+
+test('原文在识别期间转为私有时拒绝实体写入和回执结算',async()=>{
+  let writes=0;
+  const tool:ToolDef={name:'brain_put_page',description:'',input_schema:{},idempotent:true,async execute(){writes++;return {status:'ok'};}};
+  const [write]=entityIngestTools([tool],context);
+  for(const privacy of [{private:true},{visibility:'private'}]){
+    await engine.putPage(context.slug,{type:'note',title:'申报',compiled_truth:context.body,frontmatter:privacy},{sourceId:context.sourceId});
+    expect((await engine.getPage(context.slug,{sourceId:context.sourceId}))?.frontmatter).toMatchObject(privacy);
+    await expectRejection(write!.execute({slug:'people/张三',content:'---\ntitle: 张三\ntype: person\n---\n张三负责川商出海项目。[Source: 申报.xlsx]'},{engine,jobId:1} as ToolCtx),'source changed');
+    expect(writes).toBe(0);
+    await expectRejection(finalizeEntityIngest(engine,context,JSON.stringify(receipt)),'source changed');
+  }
 });

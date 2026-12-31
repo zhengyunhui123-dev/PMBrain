@@ -5,7 +5,7 @@ import { usesSyncFileQueue } from '../../../shared/task-progress.ts';
 
 export function maintenanceFailure(result: unknown): string | null {
   if (!result || typeof result !== 'object') return null;
-  const report = result as { status?: string; reason?: string; phases?: Array<{ phase?: string; status?: string; error?: { message?: string }; details?: Record<string,unknown> & { stop_reason?: string; page_failures?: Array<{ reason?: string }> } }> };
+  const report = result as { status?: string; reason?: string; phases?: Array<{ phase?: string; status?: string; error?: { message?: string }; details?: Record<string,unknown> & { stop_reason?: string; page_failures?: Array<{ reason?: string; kind?: string }> } }> };
   if (report.status === 'skipped') return report.reason === 'cycle_already_running' ? '未执行：其他整理任务占用数据库，请排队后继续。' : `未执行：${report.reason ?? '整理被跳过'}`;
   const errorKeys=['ner_error','by_mention_error','relation_backfill_error'];
   const failed = report.phases?.find(phase => {
@@ -15,6 +15,13 @@ export function maintenanceFailure(result: unknown): string | null {
       const failures = phase.details?.page_failures ?? [];
       const timeoutHeld = reason === 'timeout' || reason === 'failure' && failures.length > 0
         && failures.every(item => /^(?:(?:wall-clock )?timeout exceeded|ingest_provider_timeout:.*)$/i.test((item.reason ?? '').trim()));
+      const outputErrors = ['parse','truncated','ingest_validation'];
+      if (outputErrors.includes(reason) && (reason === 'parse' || failures.some(item => item.kind === 'parse'))) {
+        return !!phase.error || phase.details?.isolated_output_failures !== true
+          || phase.details.fatal_failure !== false || !(Number(phase.details.pages_processed) > 0)
+          || !failures.some(item => item.kind === 'parse')
+          || !failures.every(item => outputErrors.includes(item.kind ?? ''));
+      }
       const isolatedValidation = reason === 'ingest_validation' || phase.details?.isolated_output_failures === true;
       if (timeoutHeld && (!phase.error || /timeout exceeded|ingest_provider_timeout|模型.*超时/.test(phase.error.message ?? ''))) return false;
       if (isolatedValidation && !phase.error && !['failure', 'model_unavailable', 'relation_failure', 'parse', 'network', 'provider_5xx', 'rate_limit'].includes(reason)) return false;

@@ -211,38 +211,7 @@ export function createAuditWriter<T extends { ts: string }>(
   }
 
   function readRecent(days = 7, now: Date = new Date()): T[] {
-    const dir = resolveAuditDir();
-    const cutoff = now.getTime() - days * 86400000;
-    const out: T[] = [];
-    // Walk current + previous ISO week so a 7-day window straddling
-    // Monday-midnight stays covered. Order: current week first, then
-    // previous — matches the pre-v0.40.4 behavior of every refactored
-    // module (rerank-audit, slug-fallback, phantom-audit). Callers
-    // wanting strict chronological order sort by ts.
-    const filenames = [
-      computeFilename(now),
-      computeFilename(new Date(now.getTime() - 7 * 86400000)),
-    ];
-    for (const filename of filenames) {
-      const file = path.join(dir, filename);
-      let content: string;
-      try {
-        content = fs.readFileSync(file, 'utf8');
-      } catch {
-        continue;
-      }
-      for (const line of content.split('\n')) {
-        if (line.length === 0) continue;
-        try {
-          const ev = JSON.parse(line) as T;
-          const ts = Date.parse(ev.ts);
-          if (Number.isFinite(ts) && ts >= cutoff) out.push(ev);
-        } catch {
-          // Corrupt row — skip.
-        }
-      }
-    }
-    return out;
+    return readWeeklyEvents<T>(featureName, now, now.getTime() - days * 86400000).events;
   }
 
   return {
@@ -251,4 +220,44 @@ export function createAuditWriter<T extends { ts: string }>(
     computeFilename,
     resolveDir: resolveAuditDir,
   };
+}
+
+export function readWeeklyEvents<T extends { ts: string }>(featureName: string, now: Date, cutoff: number) {
+  const dir = resolveAuditDir();
+  const events: T[] = [];
+  let corruptedLines = 0;
+  let filesScanned = 0;
+  let filesUnreadable = 0;
+
+  const filenames = [
+    computeIsoWeekFilename(featureName, now),
+    computeIsoWeekFilename(featureName, new Date(now.getTime() - 7 * 86400_000)),
+  ];
+
+  for (const filename of filenames) {
+    const file = path.join(dir, filename);
+    let content: string;
+    try {
+      content = fs.readFileSync(file, 'utf8');
+      filesScanned++;
+    } catch (err) {
+      // ENOENT is expected when no events have fired for this window;
+      // count actual permission / IO failures separately so doctor can
+      // surface them (codex H-9).
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code && code !== 'ENOENT') filesUnreadable++;
+      continue;
+    }
+    for (const line of content.split('\n')) {
+      if (line.length === 0) continue;
+      try {
+        const ev = JSON.parse(line) as T;
+        const ts = Date.parse(ev.ts);
+        if (Number.isFinite(ts) && ts >= cutoff) events.push(ev);
+      } catch {
+        corruptedLines++;
+      }
+    }
+  }
+  return { events, corrupted_lines: corruptedLines, files_scanned: filesScanned, files_unreadable: filesUnreadable };
 }

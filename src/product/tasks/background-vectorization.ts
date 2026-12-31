@@ -1,5 +1,5 @@
 import { cpus, freemem, totalmem } from 'node:os';
-import { vectorizationSchedule, type BackgroundResourceSample, type VectorizationSchedule } from '../../../shared/background-vectorization';
+import { vectorizationSchedule, type BackgroundResourceSample, type VectorizationSchedule } from '../../../shared/background-vectorization.ts';
 
 export interface BackgroundVectorizationOptions {
   sample?: () => BackgroundResourceSample;

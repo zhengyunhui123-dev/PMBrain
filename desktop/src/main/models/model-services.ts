@@ -3,7 +3,7 @@ import { assertModelRevision, modelConfigRevision } from './model-config-revisio
 import { desktopConfigPath, backupFile, writeJsonConfig, getSetupInfo } from '../config-manager.js';
 import type { SetupInfo } from '../config-manager.js';
 import { getRecipe } from '../../../../src/core/ai/recipes/index.js';
-import { SERVICE_PRESETS, isCustomProvider, newServiceModel, type ModelService, type ModelServicesState, type ServiceModel, mergeServiceModels, serviceConnection, serviceModelValue } from '../../../../shared/model-services.js';
+import { SERVICE_PRESETS, isCustomProvider, newServiceModel, validServiceEndpoint, type ModelService, type ModelServicesState, type ServiceModel, mergeServiceModels, serviceConnection, serviceModelValue } from '../../../../shared/model-services.js';
 import { modelServiceRuntimeChanged } from './model-runtime-refresh.js';
 
 function rawConfig(): Record<string, any> {
@@ -72,11 +72,11 @@ function validateService(service: ModelService): void {
   if (!service || typeof service.id !== 'string' || !/^[a-z0-9-]{1,100}$/.test(service.id) || !getRecipe(service.provider)) throw new Error('无效的模型平台');
   if (!service.name?.trim() || service.name.length > 100 || typeof service.apiKey !== 'string' || service.apiKey.length > 8192 || typeof service.enabled !== 'boolean') throw new Error('请检查平台名称与密钥');
   const url = new URL(service.baseUrl);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('API 地址必须为不含账号、查询参数的 HTTP(S) 地址');
+  if (!validServiceEndpoint(url)) throw new Error('API 地址必须为不含账号、查询参数的 HTTP(S) 地址');
   for (const connection of Object.values(service.connections ?? {})) {
     if (!connection || typeof connection.apiKey !== 'string') throw new Error('独立接口密钥无效');
     const endpoint = new URL(connection.baseUrl);
-    if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error('独立接口地址无效');
+    if (!validServiceEndpoint(endpoint)) throw new Error('独立接口地址无效');
   }
   if (!Array.isArray(service.models) || service.models.length > 5000 || new Set(service.models.map(m => m.id)).size !== service.models.length) throw new Error('模型列表无效或有重复 ID');
   for (const model of service.models) {

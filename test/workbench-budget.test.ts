@@ -77,3 +77,11 @@ test('summary batches respect a small summary model window and include the end o
   expect(transcripts.join('')).toContain('末尾决定');
   expect(store.get(thread.id).messages.at(-1)?.status).toBe('complete');
 });
+
+test('中文、混排、纯英文和特殊标记的预算边界与完整计数一致',async()=>{
+  const {exceedsTokenBudget}=await import('../src/product/workbench/context');
+  for(const text of ['', 'hello  abc', '资料'.repeat(200), '中 abc\n\tあ한🙂', '<|endoftext|>中文', '日'.repeat(32)+' '.repeat(120)]){
+    const cost=estimateTokens(text);
+    for(const limit of [0,1,cost-1,cost,cost+1]) expect(exceedsTokenBudget(text,limit)).toBe(cost>limit);
+  }
+});

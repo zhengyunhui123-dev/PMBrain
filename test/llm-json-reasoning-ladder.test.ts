@@ -65,3 +65,10 @@ describe('extractors route through the ladder', () => {
     expect(atoms[0]?.title).toBe('Water');
   });
 });
+
+test('JSON 内嵌代码围栏不应被当作外层包装',()=>{
+ const data={entities:[{content:'示例 ```json {"a":1} ```'}],relations:[]};
+ expect(parseLlmJson<typeof data>(JSON.stringify(data))).toEqual(data);
+ expect(parseLlmJson<typeof data>('```json\n'+JSON.stringify(data)+'\n```')).toEqual(data);
+ expect(parseLlmJson<Array<typeof data>>(JSON.stringify([data]),{array:true})).toEqual([data]);
+});

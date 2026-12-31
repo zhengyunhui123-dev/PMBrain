@@ -158,7 +158,10 @@ export function isTriageCacheValid(
     && cached.model === model;
 }
 
+export class VerdictTimeoutError extends Error {}
+
 export interface TriagePassCfg {
+  deferVerdictTimeout?: boolean;
   rescue?: import('./triage-rescue.ts').RescueConfig;
   model: string;
   maxChars: number;
@@ -180,6 +183,7 @@ export interface TriageFileReport {
   cached: boolean;
   unreliable?: string;
   deferred?: boolean;
+  timeout?: boolean;
 }
 
 export interface TriagePassResult {
@@ -210,9 +214,27 @@ export async function runTriagePass(
   let deferred = 0;
   let hardError: unknown = null;
 
+  const cache=cfg.maxJudgments!==undefined && transcripts.length>12 ? new Map<number,DreamVerdict>() : undefined;
+  if(cache){
+    for(let start=0;start<transcripts.length;start+=64){
+      const group=transcripts.slice(start,start+64);
+      const rows=await engine.executeRaw<DreamVerdict & {pos:number}>(`
+        SELECT w.pos::int AS pos,v.worth_processing,v.reasons,v.judged_at,v.score,v.content_type,
+               v.segments,v.entities,v.model,v.triage_version
+        FROM unnest($1::text[],$2::text[]) WITH ORDINALITY w(path,hash,pos)
+        JOIN dream_verdicts v ON v.file_path=w.path AND v.content_hash=w.hash
+        WHERE v.expires_at IS NULL OR v.expires_at>now()`,
+        [group.map(t=>t.filePath),group.map(t=>t.contentHash)]);
+      for(const {pos,...row} of rows){
+        cache.set(start+pos-1,{...row,reasons:row.reasons??[],segments:row.segments??[],entities:row.entities??[],
+          judged_at:new Date(row.judged_at).toISOString()});
+      }
+    }
+  }
+
   const processOne = async (index: number): Promise<void> => {
     const item = transcripts[index];
-    const cached = await engine.getDreamVerdict(item.filePath, item.contentHash);
+    const cached = cache ? cache.get(index) : await engine.getDreamVerdict(item.filePath, item.contentHash);
     if (cached && isTriageCacheValid(cached, cfg.model)) {
       cacheHits++;
       byPath.set(item.filePath, cached);
@@ -302,6 +324,14 @@ export async function runTriagePass(
         cached: false,
       };
     } catch (error) {
+      if (cfg.deferVerdictTimeout && error instanceof VerdictTimeoutError) {
+        deferred++;
+        reports[index] = {
+          filePath: item.filePath, worth: false, score: null, content_type: null,
+          reasons: [error.message], cached: false, deferred: true, timeout: true,
+        };
+        return;
+      }
       if (error instanceof AIConfigError) {
         reports[index] = {
           filePath: item.filePath,

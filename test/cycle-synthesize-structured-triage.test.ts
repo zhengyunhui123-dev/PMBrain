@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { describe, expect, test } from 'bun:test';
 import {
   buildTriageMapBlock,
@@ -158,4 +159,26 @@ describe('structured Dream triage', () => {
     expect(block).toContain('verified durable idea');
     expect(block).not.toContain('fabricated passage');
   });
+});
+
+test('深度整理单份判断超时不污染缓存或阻断同批任务，续跑只重判超时项', async () => {
+  const { VerdictTimeoutError }=await import('../src/core/cycle/structured-triage');
+  await fc.assert(fc.asyncProperty(fc.integer({min:1,max:8}),fc.integer({min:0,max:5}),async(concurrency,index)=>{
+    const fake=fakeEngine(), items=Array.from({length:6},(_,i)=>transcript('t'+i));
+    const good=judge({score:0.8,content_type:'strategy',segments:[],entities:[],reasons:['good']});
+    let n=0;
+    const client:JudgeClient={create:async params=>{
+      if(n++===index)throw new VerdictTimeoutError('verdict_timeout: conversation triage exceeded 120000ms');
+      return good.create(params);
+    }};
+    const first=await runTriagePass(fake.engine,items,{...cfg(client),concurrency,deferVerdictTimeout:true});
+    expect(first.deferred).toBe(1);
+    expect(first.reports.filter(x=>x.deferred)).toHaveLength(1);
+    expect(fake.puts()).toBe(5);
+    const next=await runTriagePass(fake.engine,items,cfg(good));
+    expect(next.cacheHits).toBe(5);
+    expect(fake.puts()).toBe(6);
+    const abort={create:async()=>{throw Error('cancelled')}};
+    await expect(runTriagePass(fake.engine,[transcript('cancel')],{...cfg(abort),deferVerdictTimeout:true})).rejects.toThrow('cancelled');
+  }),{seed:28811,numRuns:25});
 });

@@ -141,10 +141,11 @@ export async function parseSessionExportFile(filePath: string, filename: string)
 
 export async function importSessionExport(
   engine: BrainEngine, filePath: string, relativePath: string,
-  opts: { noEmbed?: boolean; sourceId?: string } = {},
+  opts: { noEmbed?: boolean; sourceId?: string; onRawFileHash?: (hash: string) => void } = {},
 ) {
   const parsed = await parseSessionExportFile(filePath, relativePath);
   const digest = parsed.digest;
+  opts.onRawFileHash?.(digest);
   const slug = `conversations/${parsed.format}/${digest}`;
   const meta = {
     type: 'conversation', title: `${parsed.format === 'codex' ? 'Codex' : 'Grok'} 会话`,

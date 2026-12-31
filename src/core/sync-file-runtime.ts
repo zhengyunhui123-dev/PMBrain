@@ -3,6 +3,12 @@ import type { ImportResult } from './import-file.ts';
 
 export const SYNC_FILE_FORMAT_VERSION = 1;
 
+export interface SyncFileStat {
+  originalSize?: number;
+  originalMtime?: number;
+  originalCtime?: number;
+}
+
 export type SyncFileOptions = {
   noEmbed: boolean;
   forceRechunk?: boolean;
@@ -10,6 +16,7 @@ export type SyncFileOptions = {
   includeOffice?: boolean;
   includeImages?: boolean;
   imageSourcePath?: string;
+  refreshOcrReceipt?: boolean;
   documentOcr?: boolean;
   desktopDeepSync?: boolean;
   deferDocumentOcr?:boolean;
@@ -24,6 +31,8 @@ export type SyncFileOptions = {
 export interface SyncFileRuntime {
   signal: AbortSignal;
   workingTree?: boolean;
+  isolateDocumentLimits?: boolean;
+  deferWhenBusy?: boolean;
   collectOnly?: boolean;
   listFiles?(root: string, discover: () => string[]): Promise<string[]>;
   importFiles?(root: string): string[] | undefined;

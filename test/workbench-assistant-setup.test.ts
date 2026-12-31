@@ -137,3 +137,37 @@ test('升级后从旧失败对话重建草稿，遇到重名可以改名后继�
   expect((await send('可以，就按这个来')).text).toContain('已创建「项目进度」');
   expect(agents.list().find(agent => agent.name === '项目进度')?.workspaceDirectory).toBeUndefined();
 });
+
+test('旧会话创建失败后换过主助手目录，重新生成仍能恢复创建草稿', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pmbrain-legacy-create-retry-'));
+  const store = new WorkbenchStore(root);
+  const agents = new WorkbenchAgentStore(store);
+  const legacy = new WorkbenchService(store, () => [{ id: 'local', name: '本地' }], async () => ({ text: '要创建项目助手吗？', model: 'local', citations: [] }));
+  const thread = legacy.create({ knowledge: true });
+  legacy.send(thread.id, { text: '创建一个助手，名字叫项目管理，用来跟进手头项目。' });
+  await legacy.settled(thread.id);
+  const saved = legacy.get(thread.id);
+  const createdAt = new Date().toISOString();
+  saved.messages.push(
+    { id: 'rename', role: 'user', status: 'complete', text: '名称换下，叫项目进度助手', createdAt },
+    { id: 'review', role: 'assistant', status: 'complete', text: '这个名称可以吗？', createdAt },
+    { id: 'approve', role: 'user', status: 'complete', text: '直接创建。', createdAt },
+    { id: 'failed', role: 'assistant', status: 'error', text: '', error: '回答缺少对应资料的正文引用编号。', createdAt, toolCalls: [{ id: 'create', name: 'assistant_create', input: '{}', status: 'error', error: '新助手的工作目录需由用户明确指定', startedAt: createdAt }] },
+  );
+  store.save(saved);
+  const workspaceDirectory = join(root, 'main-workspace');
+  mkdirSync(workspaceDirectory);
+  agents.update('main', { revision: agents.get('main').revision, workspaceDirectory });
+  const service = new WorkbenchService(new WorkbenchStore(root), () => [{ id: 'local', name: '本地' }], async () => ({ text: '普通对话', model: 'local', citations: [] }), undefined, undefined, undefined, {
+    draft: async () => ({ name: '模型拟定的名称', description: '跟进项目', workspaceDirectory }), validate: async () => {},
+  });
+  service.send(thread.id, { retry: true });
+  await service.settled(thread.id);
+  expect(service.get(thread.id).messages.at(-1)?.text).toContain('创建草稿 · 项目进度助手');
+  expect(service.get(thread.id).pending?.draft?.workspaceDirectory).toBeUndefined();
+  expect(agents.list()).toHaveLength(1);
+  service.send(thread.id, { text: '可以' });
+  await service.settled(thread.id);
+  expect(service.get(thread.id).messages.at(-1)?.text).toContain('已创建「项目进度助手」');
+  expect(agents.list()).toHaveLength(2);
+});

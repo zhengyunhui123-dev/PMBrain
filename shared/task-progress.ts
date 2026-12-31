@@ -47,16 +47,17 @@ export interface SyncFileActivity {
 }
 
 export interface TaskProductProgress {
-  maintenance?: import('./maintenance-progress').MaintenanceRoundProgress;
-  deep?: import('./deep-organize-progress').DeepRoundProgress;
+  maintenance?: import('./maintenance-progress.ts').MaintenanceRoundProgress;
+  deep?: import('./deep-organize-progress.ts').DeepRoundProgress;
   importCounts?: {processed:number;imported:number;unchanged:number;failed:number;partial:number};
-  database?: import('./maintenance-progress').TaskDatabaseStatistics;
+  database?: import('./maintenance-progress.ts').TaskDatabaseStatistics;
   vectorTotals?: { total: number; completed: number; pages: number; completedPages: number; windowMs: number; windowElapsedMs?: number; windowEnded?: boolean; lastWindow?: {total:number;completed:number;elapsedMs:number;finishedAt:string} };
   background?: Pick<import('./background-vectorization.js').VectorizationSchedule, 'mode' | 'reason'>;
   budget?:{capCny:number;spentCny:number;reservedCny:number;usdToCny:number;calls:number;reason?:string;historicalCostUnknown?:boolean;unpricedCostUnknown?:boolean;revision?:number};
   heartbeatAt?: string;
   lastProgressAt?: string;
   failedUnits?: number;
+  retryableEntityPages?: number;
   activity?: { kind: 'database' | 'model' | 'processing' | 'recovery'; since: string; operation?: string };
   phaseProgress?: { id: string; startedAt: string | null; elapsedMs: number; completed: number | null;
     total: number | null; remaining: number | null; active: number | null; unit: string };

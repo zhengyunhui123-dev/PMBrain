@@ -103,32 +103,89 @@ export async function pendingCaptureCandidates(engine: BrainEngine, pages: Entit
   return pages.filter(page => selected.has(page));
 }
 
-export async function publishCaptureManifest(engine: BrainEngine, page: EntityCaptureCandidate, entities: Array<{ slug: string; sourceId: string }>, chunks: number, options: Options): Promise<void> {
-  if (!page.revision || !page.pageId || !page.sourceIncarnation) return;
-  await engine.transaction(async tx => {
-    const [source] = await tx.executeRaw<{ revision: string; incarnation: string }>(`SELECT p.knowledge_revision::text revision,s.incarnation::text incarnation
-      FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.id=$1 AND p.slug=$2 AND p.source_id=$3 AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`, [page.pageId, page.slug, page.sourceId]);
-    if (source?.revision !== page.revision || source.incarnation !== page.sourceIncarnation) return;
-    const references = [...new Set(entities.map(entity => `${entity.sourceId}:${entity.slug}`))];
-    const targets = references.length ? await tx.executeRaw<Metadata>(`SELECT p.id,p.source_id,p.slug,p.knowledge_revision::text revision,s.incarnation::text incarnation
-      FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.source_id||':'||p.slug=ANY($1::text[]) AND p.deleted_at IS NULL AND NOT s.archived FOR SHARE OF p,s`, [references]) : [];
-    if (targets.length !== references.length || targets.some(target => ![page.sourceId, 'default'].includes(target.source_id))) return;
-    if (options.proofs && targets.length) {
-      const rows = await tx.executeRaw<{ id: number; title: string; type: string; compiled_truth: string; timeline: string; frontmatter: Record<string, unknown> }>(
-        'SELECT id,title,type,compiled_truth,timeline,frontmatter FROM pages WHERE id=ANY($1::int[])', [targets.map(target => target.id)]);
-      for (const target of targets) {
-        const proofs = options.proofs.filter(proof => proof.id === target.id);
-        const current = rows.find(row => row.id === target.id)!;
-        if (!proofs.length) return;
-        const aliases = JSON.stringify(Array.isArray(current.frontmatter.aliases) ? [...current.frontmatter.aliases].sort() : []);
-        const lines = new Set(`${current.compiled_truth}\n${current.timeline}`.split('\n').map(line => createHash('sha256').update(line).digest('hex')));
-        if (proofs.some(proof => proof.title !== current.title || proof.type !== current.type || proof.aliases !== aliases
-          || proof.lines.some(line => !lines.has(line)) || (!proof.lines.length && proof.revision !== target.revision))) return;
-      }
-    }
-    const signatures = await graphs(tx, [Number(page.pageId)]);
-    const manifest: Manifest = { version: 1, scope: scope(page, options), revision: page.revision, graph: signatures.get(Number(page.pageId)) ?? '', chunks,
-      targets: targets.map(target => ({ ...target, proofs:options.proofs?.filter(proof=>proof.id===target.id) })),receiptIds:options.receiptIds??[],unresolved:options.unresolved??[] };
-    await tx.setConfig(key(page), JSON.stringify(manifest));
+export type CaptureManifestEntry = {
+  page: EntityCaptureCandidate;
+  entities: Array<{slug:string; sourceId:string}>;
+  chunks: number;
+  options: Options;
+};
+
+type PublishControl = {signal?:AbortSignal; yieldDuringPhase?:()=>Promise<void>};
+type TargetBody = {id:number; title:string; type:string; compiled_truth:string; timeline:string; frontmatter:Record<string,unknown>};
+const refKey = (source:string, slug:string) => JSON.stringify([source,slug]);
+
+async function publishBatch(tx:BrainEngine, entries:CaptureManifestEntry[], signal?:AbortSignal):Promise<number> {
+  const sources = await tx.executeRaw<Metadata>(`SELECT p.id,p.slug,p.source_id,p.knowledge_revision::text revision,s.incarnation::text incarnation
+    FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.id=ANY($1::int[]) AND p.deleted_at IS NULL AND NOT s.archived
+    ORDER BY p.id FOR SHARE OF p,s`,[entries.map(entry=>Number(entry.page.pageId))]);
+  const sourceById = new Map(sources.map(row=>[row.id,row]));
+  const eligible = entries.filter(({page})=>{
+    const row=sourceById.get(Number(page.pageId));
+    return row && row.source_id===page.sourceId && row.slug===page.slug && row.revision===page.revision && row.incarnation===page.sourceIncarnation;
   });
+  if (!eligible.length) return 0;
+  const refs = new Map(eligible.flatMap(item=>item.entities.map(ref=>[refKey(ref.sourceId,ref.slug),ref] as const)));
+  const wanted = [...refs.values()];
+  const targets = wanted.length ? await tx.executeRaw<Metadata>(`SELECT p.id,p.source_id,p.slug,p.knowledge_revision::text revision,s.incarnation::text incarnation
+    FROM unnest($1::text[],$2::text[]) AS wanted(source_id,slug)
+    JOIN pages p ON p.source_id=wanted.source_id AND p.slug=wanted.slug JOIN sources s ON s.id=p.source_id
+    WHERE p.deleted_at IS NULL AND NOT s.archived ORDER BY p.id FOR SHARE OF p,s`,
+    [wanted.map(ref=>ref.sourceId),wanted.map(ref=>ref.slug)]) : [];
+  const byRef = new Map(targets.map(row=>[refKey(row.source_id,row.slug),row]));
+  const proofIds = new Set<number>();
+  for (const item of eligible) if(item.options.proofs) for(const ref of item.entities){
+    const target=byRef.get(refKey(ref.sourceId,ref.slug));
+    if(target)proofIds.add(target.id);
+  }
+  const facts = new Map<number,{title:string;type:string;aliases:string;lines:Set<string>}>();
+  const ids = [...proofIds];
+  for(let offset=0;offset<ids.length;offset+=16){
+    signal?.throwIfAborted();
+    const rows=await tx.executeRaw<TargetBody>('SELECT id,title,type,compiled_truth,timeline,frontmatter FROM pages WHERE id=ANY($1::int[])',[ids.slice(offset,offset+16)]);
+    for(const row of rows) facts.set(row.id,{
+      title:row.title,type:row.type,
+      aliases:JSON.stringify(Array.isArray(row.frontmatter.aliases)?[...row.frontmatter.aliases].sort():[]),
+      lines:new Set(`${row.compiled_truth}\n${row.timeline}`.split('\n').map(line=>createHash('sha256').update(line).digest('hex'))),
+    });
+  }
+  const signatures=await graphs(tx,eligible.map(entry=>Number(entry.page.pageId)));
+  const writes=new Map<string,string>();
+  for(const {page,entities,chunks,options} of eligible){
+    const references=[...new Set(entities.map(ref=>refKey(ref.sourceId,ref.slug)))];
+    const verified:Target[]=[];
+    for(const reference of references){
+      const target=byRef.get(reference);
+      if(!target || ![page.sourceId,'default'].includes(target.source_id)) break;
+      const proofs=options.proofs?.filter(proof=>proof.id===target.id);
+      if(proofs){
+        const current=facts.get(target.id);
+        if(!current || !proofs.length || proofs.some(proof=>proof.title!==current.title || proof.type!==current.type || proof.aliases!==current.aliases
+          || proof.lines.some(line=>!current.lines.has(line)) || (!proof.lines.length && proof.revision!==target.revision))) break;
+      }
+      verified.push({...target,proofs});
+    }
+    if(verified.length!==references.length) continue;
+    const manifest:Manifest={version:1,scope:scope(page,options),revision:page.revision!,graph:signatures.get(Number(page.pageId))??'',chunks,
+      targets:verified,receiptIds:options.receiptIds??[],unresolved:options.unresolved??[]};
+    writes.set(key(page),JSON.stringify(manifest));
+  }
+  signal?.throwIfAborted();
+  if(writes.size) await tx.executeRaw(`INSERT INTO config(key,value) SELECT * FROM unnest($1::text[],$2::text[]) ORDER BY 1
+    ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,[[...writes.keys()],[...writes.values()]]);
+  return writes.size;
+}
+
+export async function publishCaptureManifests(engine:BrainEngine, entries:CaptureManifestEntry[], control:PublishControl={}):Promise<number>{
+  let written=0;
+  for(let offset=0;offset<entries.length;offset+=32){
+    control.signal?.throwIfAborted();
+    const batch=entries.slice(offset,offset+32).filter(({page})=>page.revision && page.pageId && page.sourceIncarnation);
+    if(batch.length) written+=await engine.transaction(tx=>publishBatch(tx,batch,control.signal));
+    if(offset+32<entries.length) await control.yieldDuringPhase?.();
+  }
+  return written;
+}
+
+export async function publishCaptureManifest(engine:BrainEngine,page:EntityCaptureCandidate,entities:CaptureManifestEntry['entities'],chunks:number,options:Options):Promise<void>{
+  await publishCaptureManifests(engine,[{page,entities,chunks,options}]);
 }

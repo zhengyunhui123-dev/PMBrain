@@ -7,6 +7,7 @@ import {MinionQueue} from '../minions/queue.ts';
 import {gbrainPath} from '../config.ts';
 import {documentFileHash,snapshotDocument} from '../document/file-snapshot.ts';
 import {DocumentRuntime} from '../document/resource-policy.ts';
+import {OCR_PROMPT_VERSION,OCR_RECEIPT_VERSION} from '../ocr.ts';
 import {imageOcrAdmission} from './image-ocr-policy.ts';
 
 export const DOCUMENT_OCR_TASK='pmbrain-document-ocr';
@@ -14,16 +15,19 @@ export const DOCUMENT_OCR_QUEUE='pmbrain-sync-files';
 export interface DeferredDocumentOcr {hash:string;slug:string;relativePath:string;sourceIncarnation:string;sourceRoot:string|null;ownedSnapshot:boolean;image?:boolean;maintenanceOwnerId?:number}
 export class DocumentOcrDeferred extends Error {}
 
-export async function queueDocumentOcr(engine:BrainEngine,filePath:string,relativePath:string,hash:string,result:ImportResult,options:{sourceId?:string;ocrOriginalPath?:string|null;deferredOcrVectors?:boolean;deferredOcrMaintenanceOwnerId?:number;runtime:DocumentRuntime;image?:boolean}){
+export async function queueDocumentOcr(engine:BrainEngine,filePath:string,relativePath:string,hash:string,result:ImportResult,options:{sourceId?:string;ocrOriginalPath?:string|null;deferredOcrVectors?:boolean;deferredOcrMaintenanceOwnerId?:number;runtime:DocumentRuntime;image?:boolean;ocrModel?:string|null}){
   const sourceId=options.sourceId??'default',runtime=options.runtime;
   const [page]=await engine.executeRaw<{id:number;frontmatter:Record<string,any>;incarnation:string;local_path:string|null}>(`SELECT p.id,p.frontmatter,s.incarnation::text incarnation,s.local_path FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1 AND p.source_id=$2 AND p.deleted_at IS NULL AND NOT s.archived`,[result.slug,sourceId]);
   const pending=Number(page?.frontmatter.document_ocr_failed??0)+Number(page?.frontmatter.document_ocr_skipped??0);
   if(!page||!pending)return result;
   if(page.frontmatter.raw_sha256!==hash)throw Error('资料版本在后台识图入队前已改变，已有内容保留');
-  const key='document-ocr:'+createHash('sha256').update(JSON.stringify([sourceId,page.incarnation,page.local_path,page.id,hash])).digest('hex');
+  const baseKey='document-ocr:'+createHash('sha256').update(JSON.stringify([sourceId,page.incarnation,page.local_path,page.id,hash])).digest('hex');
   return engine.transaction(async tx=>{
-    await tx.executeRaw('SELECT pg_advisory_xact_lock(hashtext($1))',[key]);
-    const [existing]=await tx.executeRaw<{id:number}>('SELECT id FROM minion_jobs WHERE idempotency_key=$1',[key]);
+    await tx.executeRaw('SELECT pg_advisory_xact_lock(hashtext($1))',[baseKey]);
+    const [prior]=await tx.executeRaw<{id:number;status:string}>('SELECT id,status FROM minion_jobs WHERE idempotency_key=$1',[baseKey]);
+    const refresh = options.image && prior?.status==='completed';
+    const key=refresh ? baseKey+':refresh:'+createHash('sha256').update(JSON.stringify([options.ocrModel,OCR_RECEIPT_VERSION,OCR_PROMPT_VERSION])).digest('hex') : baseKey;
+    const existing=refresh ? (await tx.executeRaw<{id:number}>('SELECT id FROM minion_jobs WHERE idempotency_key=$1',[key]))[0] : prior;
     if(existing)return {...result,ocrPending:pending,ocrTaskId:existing.id,embeddingPending:false};
     const maintenanceOwnerId=options.deferredOcrMaintenanceOwnerId;
     if(maintenanceOwnerId){

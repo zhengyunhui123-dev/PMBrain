@@ -1,3 +1,4 @@
+import { entityCaptureRequest } from '../../pmbrain-adapters/entity-capture-model.ts';
 /**
  * Subagent LLM-loop handler (v0.15).
  *
@@ -38,7 +39,7 @@ import type { BrainEngine } from '../../engine.ts';
 import type { GBrainConfig } from '../../config.ts';
 import { loadConfig } from '../../config.ts';
 import { buildBrainTools, filterAllowedTools } from '../tools/brain-allowlist.ts';
-import { entityIngestTools, verifyIngestResult, validateIngestCompletion, checkIngestCallBudget, ingestFinalPrompt,finalizeBeforeIngestBudget,ingestAbortKind,captureToolCompletion,continueIdentityRepair } from '../../pmbrain-adapters/entity-ingest-workflow.ts';
+import { restoreCaptureBody, entityIngestTools, verifyIngestResult, validateIngestCompletion, checkIngestCallBudget, ingestFinalPrompt,finalizeBeforeIngestBudget,ingestAbortKind,captureToolCompletion,continueIdentityRepair } from '../../pmbrain-adapters/entity-ingest-workflow.ts';
 import {
   acquireLease,
   releaseLease,
@@ -179,6 +180,7 @@ export function makeSubagentHandler(deps: SubagentDeps) {
 
   return async function subagentHandler(ctx: MinionJobContext): Promise<SubagentResult> {
     const data = (ctx.data ?? {}) as unknown as SubagentHandlerData;
+    await restoreCaptureBody(engine,data.ingest_context);
     if (!data.prompt || typeof data.prompt !== 'string') {
       throw new Error('subagent job data.prompt is required (string)');
     }
@@ -961,14 +963,14 @@ async function runSubagentViaGateway(args: GatewayRunArgs): Promise<SubagentResu
     toolHandlers,
     toolConcurrency: data.ingest_context ? 2 : undefined,
     parallelReadOnlyTools: !!data.ingest_context,
-    maxTurns:singlePass?(repairSinglePass?2:1):maxTurns,
+    maxTurns:singlePass?(repairSinglePass?Math.min(maxTurns,3):1):maxTurns,
     maxTokens: Math.min(defaultMaxOutputTokens(model),data.usage_limits?.output??Infinity),
     modelOutputLimit:data.model_output_limit,
     turnTimeoutMs:data.turn_timeout_ms??(data.ingest_context?300_000:undefined),
     lengthRetryLimit:data.ingest_context?({messages,maxTokens,finalTurn})=>checkIngestCallBudget(engine,ctx.id,data,systemPrompt,messages,finalTurn?[]:chatTools,!!finalTurn,maxTokens,true):undefined,
     retryLength:!!data.ingest_context&&(!singlePass||repairSinglePass),
     jsonToolCalls:singlePass||!!data.ingest_context&&(data.ingest_json_tools===true||classifyCapabilities(model)==='unusable:no_tools'),
-    ...(singlePass?{jsonDirectTool:'brain_capture_entities',jsonToolPrompt:'只输出一个 JSON 对象，包含 entities、reused_entities、relations 和 timeline_entries；entities 每项包含 slug 与完整 YAML frontmatter 的新增事实 content。已有实体无新增事实放入 reused_entities；没有实体时 entities 和 relations 为空且 no_entities 为 true。不要请求工具、不要输出说明。程序会检查来源、身份和关系并保存。如果程序返回待确认身份，下一轮只提交这些实体：复用给出的已有 slug，或在该项设置 identity_confirmed 为 true，并把原文中能区分新对象的原句写入 distinguishing_evidence。不要读取页面，不要按名称相近自动合并。'}:{}),
+    ...(singlePass?{jsonDirectTool:{name:'brain_capture_entities',prepare:(messages:ChatMessage[])=>entityCaptureRequest(data.ingest_context!,messages)}}:{}),
     disableReasoning:!!data.ingest_context,
     finalizeOnLastTurn:!!data.ingest_context&&!singlePass,
     prepareFinalMessages:data.ingest_context&&!singlePass?async()=>[{role:'user',content:await ingestFinalPrompt(engine,ctx.id,data)}]:undefined,
@@ -986,7 +988,10 @@ async function runSubagentViaGateway(args: GatewayRunArgs): Promise<SubagentResu
       if(completed===null)throw new UnrecoverableError('ingest_output_truncated: entity JSON was incomplete; unfinished chunk is resumable');
       return completed;
     }:captureToolCompletion : undefined,
-    beforeModelCall: async ({messages,finalTurn,maxTokens})=>{await checkIngestCallBudget(engine,ctx.id,data,systemPrompt,messages,finalTurn?[]:chatTools,!!finalTurn,maxTokens);},
+    beforeModelCall: async ({messages,finalTurn,maxTokens,turnIdx})=>{
+      const cap=await checkIngestCallBudget(engine,ctx.id,data,systemPrompt,messages,finalTurn?[]:chatTools,!!finalTurn,maxTokens,repairSinglePass && turnIdx>0 ? 'repair' : false);
+      if(cap<maxTokens)return {messages:[...messages],maxTokens:cap};
+    },
     reportLengthStop: !!data.ingest_context,
     abortSignal: AbortSignal.any([ctx.signal,ctx.shutdownSignal]),
     cacheSystem,
@@ -1091,7 +1096,7 @@ async function runSubagentViaGateway(args: GatewayRunArgs): Promise<SubagentResu
     }
     if(data.ingest_context&&!ctx.signal.aborted){
       const kind=classifyChatError(error);
-      if(kind==='parse')throw new UnrecoverableError(`ingest_provider_parse: ${error instanceof Error?error.message:String(error)}`);
+      if(kind==='parse')throw new UnrecoverableError('ingest_provider_parse: '+(error instanceof Error?error.message:String(error)).replace(/^ingest_provider_parse:\s*/,''));
       if(kind!=='failure')throw new UnrecoverableError(`ingest_provider_${kind}: ${error instanceof Error?error.message:String(error)}`);
     }
     throw error;

@@ -15,6 +15,33 @@ afterEach(() => {
 });
 
 describe('source-scoped bounded sync failure ledger', () => {
+  test('directory capacity limits stay visible without blocking healthy files', async () => {
+    await withEnv({ PMBRAIN_HOME: home, GBRAIN_HOME: home, GBRAIN_SYNC_AUTOSKIP_AFTER: '3' }, async () => {
+      const { applySyncFailureGate, loadSyncFailures } = await import('../src/core/sync-failure-ledger.ts');
+      const limit = {path:'big.docx',error:'资源保护：Office 解压内容超过本机处理额度 1073741824 bytes'};
+      const input = {sourceId:'local',commit:'directory:123',skipFailed:false,failedFiles:[limit],succeededPaths:[],advance:()=>{},isolateDocumentLimits:true};
+      const temporary = {...limit,error:'资源保护：Office 解压内容超过本机处理额度 134217728 bytes'};
+      expect((await applySyncFailureGate({...input,failedFiles:[temporary]})).advanced).toBe(false);
+      expect((await applySyncFailureGate(input)).autoSkipped).toEqual(['big.docx']);
+      expect(loadSyncFailures()[0].state).toBe('auto_skipped');
+      expect((await applySyncFailureGate({...input,failedFiles:[limit,{path:'other.md',error:'connection terminated unexpectedly'}]})).advanced).toBe(false);
+      await applySyncFailureGate({...input,failedFiles:[],succeededPaths:['big.docx']});
+      expect(loadSyncFailures()).toHaveLength(1);
+      expect(loadSyncFailures()[0].path).toBe('other.md');
+    });
+  });
+
+  test('an oversized Excel sheet remains retryable even after the autoskip threshold',async()=>{
+    await withEnv({PMBRAIN_HOME:home,GBRAIN_HOME:home},async()=>{
+      const {applySyncFailureGate,loadSyncFailures}=await import('../src/core/sync-failure-ledger.ts');
+      const sheet={path:'data.xlsx',error:'资源保护：Office 解压内容超过本机处理额度 1073741824 bytes'};
+      const result=await applySyncFailureGate({sourceId:'local',commit:'directory:123',failedFiles:[sheet],
+        succeededPaths:[],threshold:1,skipFailed:false,isolateDocumentLimits:true,advance:()=>{throw Error('unexpected advance');}});
+      expect(result.advanced).toBe(false);
+      expect(loadSyncFailures()[0].state).toBe('open');
+    });
+  });
+
   test('same file blocks twice, auto-skips on third identical failure, and remains visible', async () => {
     await withEnv({ PMBRAIN_HOME: home, GBRAIN_HOME: home, GBRAIN_SYNC_AUTOSKIP_AFTER: '3' }, async () => {
       const { applySyncFailureGate, loadSyncFailures } = await import('../src/core/sync-failure-ledger.ts');

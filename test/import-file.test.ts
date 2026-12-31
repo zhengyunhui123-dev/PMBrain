@@ -169,7 +169,14 @@ Content.
 `);
     const linkPath = join(TMP, 'symlink-file.md');
     try { rmSync(linkPath); } catch { /* may not exist */ }
-    symlinkSync(realFile, linkPath);
+    try {
+      symlinkSync(realFile, linkPath);
+    } catch (error) {
+      if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+      const targetDir = join(TMP, 'junction-target');
+      mkdirSync(targetDir, { recursive: true });
+      symlinkSync(targetDir, linkPath, 'junction');
+    }
 
     const engine = mockEngine();
     const result = await importFile(engine, linkPath, 'symlink-file.md', { noEmbed: true });

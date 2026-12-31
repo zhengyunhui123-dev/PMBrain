@@ -10,12 +10,24 @@ export type TaskBudgetRequest={operation:'init'|'reserve'|'record';estimate?:Bud
 export interface TaskBudgetReply{state:TaskBudgetState;disabled?:boolean;denied?:BudgetReason;message?:string}
 export function taskBudgetMessage(reason:BudgetReason):string{return reason==='no_pricing'?'模型价格未设置，已停止付费请求；请同步模型价格或填写单价后继续':'剩余费用预算不足，已保存成果；提高整次上限后可继续';}
 
+const budgetOwnerSql=`SELECT data,status,lock_token,lock_until FROM (
+  SELECT j.status,j.lock_token,j.lock_until,jsonb_build_object(
+    'taskBudget',b."taskBudget",'sessionId',b."sessionId",
+    'task',jsonb_build_object('type',b.task->'type','input',jsonb_build_object(
+      'sourceId',b.task#>'{input,sourceId}','allSources',b.task#>'{input,allSources}',
+      'ocrOnly',jsonb_build_object('maintenanceOwnerId',b.task#>'{input,ocrOnly,maintenanceOwnerId}'),
+      'checkpoint',CASE WHEN b."taskBudget" IS NULL THEN jsonb_build_object('phases',b.task#>'{input,checkpoint,phases}') END
+    ))) AS data
+  FROM minion_jobs j CROSS JOIN LATERAL jsonb_to_record(j.data) b(task jsonb,"taskBudget" jsonb,"sessionId" jsonb)
+  WHERE j.id=$1 FOR UPDATE OF j
+) AS budget_owner`;
+
 export async function handleTaskBudget(engine:BrainEngine,jobId:number,token:string,request:TaskBudgetRequest):Promise<TaskBudgetReply>{
  return engine.transaction(async tx=>{
-  const [own]=await tx.executeRaw<{data:any;status:string;lock_token:string;lock_until:Date}>('SELECT data,status,lock_token,lock_until FROM minion_jobs WHERE id=$1 FOR UPDATE',[jobId]);
+  const [own]=await tx.executeRaw<{data:any;status:string;lock_token:string;lock_until:Date}>(budgetOwnerSql,[jobId]);
   if(!own||own.status!=='active'||own.lock_token!==token||!own.lock_until||new Date(own.lock_until).getTime()<=Date.now())throw new Error('任务已停止或预算租约失效');
   const rootId=own.data.task?.type==='sync-file'?Number(own.data.sessionId):own.data.task?.type==='import'&&own.data.task.input?.ocrOnly?.maintenanceOwnerId?Number(own.data.task.input.ocrOnly.maintenanceOwnerId):jobId;
-  const [root]=rootId===jobId?[own]:await tx.executeRaw<typeof own>('SELECT data,status,lock_token,lock_until FROM minion_jobs WHERE id=$1 FOR UPDATE',[rootId]);
+  const [root]=rootId===jobId?[own]:await tx.executeRaw<typeof own>(budgetOwnerSql,[rootId]);
   if(root?.data.task?.type==='import')return {disabled:true,state:{capCny:0,usdToCny:DEFAULT_USD_TO_CNY,spentCny:0,reservedCny:0,calls:0}};
   if(!root||root.data.task?.type!=='dream'||!['active','waiting','waiting-children','delayed'].includes(root.status))throw new Error('原整理任务已停止，未发起付费请求');
   if(rootId!==jobId&&own.data.task?.type==='import'&&!root.data.task.input?.allSources&&(root.data.task.input?.sourceId??await tx.getConfig('sources.default')??'default')!==(own.data.task.input?.sourceId??'default'))throw Error('整理费用 Source 不匹配，未发起付费请求');

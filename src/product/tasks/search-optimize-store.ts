@@ -42,18 +42,23 @@ async function locked<T>(engine: BrainEngine, run: (tx: BrainEngine) => Promise<
   });
 }
 
-async function putPending(tx: BrainEngine, meta: QueueMeta, item: SearchOptimizeItem, authorize: boolean) {
-  const key = pageKey(item.sourceId, item.slug);
-  const page = decode<QueuePage>(await tx.getConfig(key)) ?? { sourceId: item.sourceId, slug: item.slug, authorized: false };
+function assignPendingKey(meta: QueueMeta, page: QueuePage, authorize: boolean): string {
   page.authorized ||= authorize;
   if (!page.pendingKey) {
     page.pendingKey = `${pendingPrefix}${String(++meta.sequence).padStart(16, '0')}`;
     meta.pending++;
-  } else if (!item.revision) {
+  }
+  return page.pendingKey;
+}
+
+async function putPending(tx: BrainEngine, meta: QueueMeta, item: SearchOptimizeItem, authorize: boolean) {
+  const key = pageKey(item.sourceId, item.slug);
+  const page = decode<QueuePage>(await tx.getConfig(key)) ?? { sourceId: item.sourceId, slug: item.slug, authorized: false };
+  if (page.pendingKey && !item.revision) {
     const previous = decode<SearchOptimizeItem>(await tx.getConfig(page.pendingKey));
     if (previous?.revision) item = { ...item, revision: previous.revision };
   }
-  await tx.setConfig(page.pendingKey, JSON.stringify(item));
+  await tx.setConfig(assignPendingKey(meta, page, authorize), JSON.stringify(item));
   await tx.setConfig(key, JSON.stringify(page));
 }
 
@@ -109,25 +114,56 @@ async function ready(engine: BrainEngine): Promise<void> {
   await migration;
 }
 
-export async function loadSearchOptimize(engine: BrainEngine): Promise<SearchOptimizeView> {
-  await ready(engine);
+async function readQueueHead(engine: BrainEngine) {
   const [row] = await engine.executeRaw<{ meta: string; item: string | null }>(`SELECT value AS meta,
     (SELECT value FROM config WHERE key>=$2 AND key<=$3 AND left(key,length($4))=$4 ORDER BY key LIMIT 1) AS item FROM config WHERE key=$1`,
   [SEARCH_OPTIMIZE_CONFIG, `${pendingPrefix}0000000000000000`, `${pendingPrefix}9999999999999999`, pendingPrefix]);
-  const meta = decode<QueueMeta>(row.meta)!;
+  return row;
+}
+
+export async function loadSearchOptimize(engine: BrainEngine): Promise<SearchOptimizeView> {
+  let row = await readQueueHead(engine);
+  let meta = decode<QueueMeta>(row?.meta);
+  if (meta?.version !== 2 || meta.migration !== undefined) {
+    await ready(engine);
+    row = await readQueueHead(engine);
+    meta = decode<QueueMeta>(row.meta)!;
+  }
   const item = decode<SearchOptimizeItem>(row.item);
   return { paused: meta.paused, done: meta.done, pending: meta.pending, items: item ? [item] : [], skippedMissingPages: meta.skippedMissingPages };
 }
 
 async function putPendingSlugs(tx: BrainEngine, sourceId: string, slugs: string[]): Promise<void> {
-  const meta = decode<QueueMeta>(await tx.getConfig(SEARCH_OPTIMIZE_CONFIG))!;
+  const keys = slugs.map(slug => pageKey(sourceId, slug));
+  const stored = await tx.executeRaw<{ key: string; value: string }>(
+    'SELECT key,value FROM config WHERE key=ANY($1::text[])', [[SEARCH_OPTIMIZE_CONFIG, ...keys]]);
+  const values = new Map(stored.map(row => [row.key, row.value]));
+  const meta = decode<QueueMeta>(values.get(SEARCH_OPTIMIZE_CONFIG) ?? null)!;
   if (!meta.pending) {
     meta.done = 0;
     delete meta.skippedMissingPages;
   }
   const revisions = await searchOptimizeRevisions(tx, sourceId, slugs);
-  for (const slug of slugs) await putPending(tx, meta, { sourceId, slug, ...(revisions[slug] && { revision: revisions[slug] }) }, true);
-  await tx.setConfig(SEARCH_OPTIMIZE_CONFIG, JSON.stringify(meta));
+  const pages = keys.map(key => decode<QueuePage>(values.get(key) ?? null));
+  const missing = pages.flatMap((page, i) => page?.pendingKey && !revisions[slugs[i]] ? [page.pendingKey] : []);
+  if (missing.length) {
+    const pending = await tx.executeRaw<{ key: string; value: string }>(
+      'SELECT key,value FROM config WHERE key=ANY($1::text[])', [missing]);
+    for (const row of pending) values.set(row.key, row.value);
+  }
+  const updates: Array<{ key: string; value: string }> = [];
+  for (const [i, slug] of slugs.entries()) {
+    const page = pages[i] ?? { sourceId, slug, authorized: false };
+    const previous = page.pendingKey ? decode<SearchOptimizeItem>(values.get(page.pendingKey) ?? null) : null;
+    const revision = revisions[slug] ?? previous?.revision;
+    const item = { sourceId, slug, ...(revision && { revision }) };
+    const pendingKey = assignPendingKey(meta, page, true);
+    updates.push({ key: pendingKey, value: JSON.stringify(item) }, { key: keys[i], value: JSON.stringify(page) });
+  }
+  updates.push({ key: SEARCH_OPTIMIZE_CONFIG, value: JSON.stringify(meta) });
+  await tx.executeRaw(`INSERT INTO config(key,value)
+    SELECT key,value FROM jsonb_to_recordset($1::jsonb) AS records(key text,value text)
+    ON CONFLICT (key) DO UPDATE SET value=excluded.value WHERE config.value IS DISTINCT FROM excluded.value`, [updates]);
 }
 
 export async function enqueueSearchOptimize(engine: BrainEngine, sourceId: string, slugs: string[]): Promise<SearchOptimizeView> {
@@ -142,12 +178,16 @@ export async function enqueueSearchOptimize(engine: BrainEngine, sourceId: strin
 
 export async function handoffImportVectorBatch(engine: BrainEngine, batch: {
   jobId: number; attempt: number; sourceId: string; offset: number; next: number; finished: boolean; slugs: string[];
+  activeToken?: string | null;
 }): Promise<boolean> {
   await ready(engine);
   return locked(engine, async tx => {
     const [job] = await tx.executeRaw<{ id: number }>(`SELECT id FROM minion_jobs WHERE id=$1
-      AND status IN ('completed','failed','dead','cancelled','paused') AND data->>'importVectorsPending'='true'
-      AND COALESCE((data->>'importVectorOffset')::int,0)=$2 AND attempts_started=$3 FOR UPDATE`, [batch.jobId, batch.offset, batch.attempt]);
+      AND (($4::text IS NULL AND status IN ('completed','failed','dead','cancelled','paused'))
+        OR (status='active' AND lock_token=$4 AND lock_until>now()))
+      AND data->>'importVectorsPending'='true'
+      AND COALESCE((data->>'importVectorOffset')::int,0)=$2 AND attempts_started=$3 FOR UPDATE`,
+    [batch.jobId, batch.offset, batch.attempt, batch.activeToken ?? null]);
     if (!job) return false;
     const slugs = cleanSlugs(batch.slugs);
     if (slugs.length) await putPendingSlugs(tx, batch.sourceId, slugs);
@@ -240,9 +280,12 @@ export async function enqueueCapturedSearchOptimize(engine: BrainEngine, sourceI
   await ready(engine);
   const sources = cleanSlugs(sourceSlugs);
   if (!sources.length) return loadSearchOptimize(engine);
-  for (const slug of sources) {
-    const page = decode<QueuePage>(await engine.getConfig(pageKey(sourceId, slug)));
-    if (!page?.authorized) return loadSearchOptimize(engine);
+  for (let start = 0; start < sources.length; start += 256) {
+    const keys = sources.slice(start, start + 256).map(slug => pageKey(sourceId, slug));
+    const rows = await engine.executeRaw<{ key: string; value: string }>(
+      'SELECT key,value FROM config WHERE key=ANY($1::text[])', [keys]);
+    const authorized = new Set(rows.filter(row => decode<QueuePage>(row.value)?.authorized).map(row => row.key));
+    if (!keys.every(key => authorized.has(key))) return loadSearchOptimize(engine);
   }
   return enqueueSearchOptimize(engine, sourceId, writtenSlugs);
 }

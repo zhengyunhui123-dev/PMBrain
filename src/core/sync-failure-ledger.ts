@@ -2,6 +2,7 @@
 // failure state machine. Infrastructure failures remain fail-closed.
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { MAX_DOCUMENT_TEXT_BYTES, MAX_OFFICE_EXPANDED_BYTES } from '../../shared/document-limits.ts';
 import { gbrainPath } from './config.ts';
 
 export const DEFAULT_SOURCE_ID = 'default';
@@ -23,6 +24,7 @@ export interface SyncFailure {
   attempts: number;
   state: SyncFailureState;
   resolved_at?: string;
+  fileVersion?: string;
   acknowledged?: boolean;
   acknowledged_at?: string | null;
 }
@@ -44,6 +46,7 @@ export function resolveAutoSkipThreshold(): number {
 }
 
 export function classifyErrorCode(error: string): string {
+  if (isDocumentCapacityLimit(error)) return 'DOCUMENT_CAPACITY';
   if (/slug.*does not match|SLUG_MISMATCH/i.test(error)) return 'SLUG_MISMATCH';
   if (/connection terminated|connection.*closed|ECONNRESET|database.*unavailable|DB_CONNECTION/i.test(error)) return 'DB_CONNECTION';
   if (/duplicate key value violates unique constraint|DB_DUPLICATE_KEY/i.test(error)) return 'DB_DUPLICATE_KEY';
@@ -126,6 +129,7 @@ function normalize(raw: Record<string, unknown>): SyncFailure {
     path: String(raw.path ?? ''),
     error,
     code: typeof raw.code === 'string' && raw.code ? raw.code : classifyErrorCode(error),
+    fileVersion: typeof raw.fileVersion === 'string' ? raw.fileVersion : undefined,
     commit: String(raw.commit ?? ''),
     line: typeof raw.line === 'number' ? raw.line : undefined,
     first_seen: typeof raw.first_seen === 'string' && raw.first_seen ? raw.first_seen : ts,
@@ -199,7 +203,7 @@ function writeAll(rows: SyncFailure[]): void {
   renameSync(temp, target);
 }
 
-function recordAndClear(sourceId: string, succeededPaths: string[], failures: Array<{ path: string; error: string; line?: number }>, commit: string): Map<string, number> {
+function recordAndClear(sourceId: string, succeededPaths: string[], failures: Array<{ path: string; error: string; line?: number; fileVersion?: string }>, commit: string): Map<string, number> {
   return withLedgerLock(() => {
     const rows = new Map(loadSyncFailures().map((row) => [keyOf(row.source_id, row.path), row]));
     let changed = false;
@@ -212,7 +216,7 @@ function recordAndClear(sourceId: string, succeededPaths: string[], failures: Ar
       const next = existing && existing.state === 'open' && existing.code === code
         ? { ...existing, attempts: existing.attempts + 1, ts: now, commit, error: failure.error, code, line: failure.line }
         : { source_id: sourceId, path: failure.path, error: failure.error, code, commit, line: failure.line, first_seen: now, ts: now, attempts: 1, state: 'open' as const };
-      rows.set(key, applyLegacyMirror(next));
+      rows.set(key, applyLegacyMirror({...next,fileVersion:failure.fileVersion}));
       changed = true;
     }
     if (changed) writeAll([...rows.values()]);
@@ -272,11 +276,12 @@ export function autoSkipFailures(sourceId: string, paths: string[]): Acknowledge
 
 export interface SyncGateInput {
   sourceId: string;
-  failedFiles: Array<{ path: string; error: string; line?: number }>;
+  failedFiles: Array<{ path: string; error: string; line?: number; fileVersion?: string }>;
   succeededPaths: string[];
   commit: string;
   skipFailed: boolean;
   threshold?: number;
+  isolateDocumentLimits?: boolean;
   advance: () => Promise<void> | void;
 }
 
@@ -289,12 +294,21 @@ export interface SyncGateOutcome {
   acknowledged: number;
 }
 
+export function isDocumentCapacityLimit(error: string): boolean {
+  if (error === `资源保护：Office 解压内容超过本机处理额度 ${MAX_OFFICE_EXPANDED_BYTES} bytes`) return true;
+  const match = /^资源保护：解析正文超过本机处理额度（[0-9]+ bytes，上限 ([0-9]+) bytes），原文件未修改$/.exec(error);
+  return Number(match?.[1]) === MAX_DOCUMENT_TEXT_BYTES;
+}
+
 export async function applySyncFailureGate(input: SyncGateInput): Promise<SyncGateOutcome> {
   const threshold = input.threshold ?? resolveAutoSkipThreshold();
   const attempts = recordAndClear(input.sourceId, input.succeededPaths, input.failedFiles, input.commit);
   const sentinels = input.failedFiles.filter((failure) => !isSkippablePath(failure.path));
   const fileFailures = input.failedFiles.filter((failure) => isSkippablePath(failure.path));
-  const chronic = fileFailures.filter((failure) => (attempts.get(failure.path) ?? 1) >= threshold && threshold > 0);
+  const chronic = fileFailures.filter((failure) => threshold > 0 && !(input.isolateDocumentLimits && /\.xls[xm]$/i.test(failure.path)) && (
+    (attempts.get(failure.path) ?? 1) >= threshold ||
+    (input.isolateDocumentLimits && isDocumentCapacityLimit(failure.error))
+  ));
   const fresh = fileFailures.length - chronic.length;
   const infrastructure = fileFailures.some((failure) => isInfrastructureFailureCode(classifyErrorCode(failure.error)));
   if (sentinels.length || infrastructure || (!input.skipFailed && (threshold <= 0 || fresh > 0))) {

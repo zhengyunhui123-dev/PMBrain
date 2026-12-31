@@ -33,7 +33,7 @@ export function taskPhaseSummary(run: ConsoleRun, now = Date.now()) {
 }
 
 export const taskStopping = (run: ConsoleRun) => run.status === 'running' && run.error === '正在停止任务…';
-export const taskCanRetry=(run:ConsoleRun)=>run.id.startsWith('task-')&&(['failed','cancelled'].includes(run.status)||(run.searchOptimize===true&&run.status==='paused')||(run.status==='completed'&&['import_path','dream_capture_entities','dream_quick','dream_cycle','dream_sync'].includes(run.kind)&&taskIsPartial(run)));
+export const taskCanRetry=(run:ConsoleRun)=>run.id.startsWith('task-')&&(['failed','cancelled'].includes(run.status)||(run.searchOptimize===true&&run.status==='paused')||(run.status==='completed'&&taskIsPartial(run)&&(['import_path','dream_capture_entities','dream_quick','dream_cycle','dream_sync'].includes(run.kind)||(run.kind==='dream_full'&&Number(run.product?.retryableEntityPages)>0))));
 export const taskRoundCompleted = (run: ConsoleRun) => run.kind.startsWith('dream_') && run.status === 'completed' && !taskWasSkipped(run);
 const settledImportStage = /^(?:部分完成|导入失败|导入完成|导入成功|任务未完成|任务未执行|预览完成)/;
 export const taskLiveStage = (run: ConsoleRun) => {

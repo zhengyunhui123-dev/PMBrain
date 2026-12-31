@@ -1,4 +1,4 @@
-import {afterAll,beforeAll,expect,test} from 'bun:test';
+import {afterAll,beforeAll,expect,test,spyOn} from 'bun:test';
 import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -8,7 +8,7 @@ import type {BrainEngine} from '../src/core/engine.ts';
 import {runPhaseCaptureEntities,type CaptureEntitiesOpts} from '../src/core/cycle/capture-entities.ts';
 import {assertSafeE2eDatabaseUrl} from './helpers/db-guard.ts';
 import {resetPgliteState} from './helpers/reset-pglite.ts';
-import {finalizeEntityIngest} from '../src/core/pmbrain-adapters/entity-ingest-workflow.ts';
+import {restoreCaptureBody,finalizeEntityIngest} from '../src/core/pmbrain-adapters/entity-ingest-workflow.ts';
 import {annotateIngestContent,activeIngestContent} from '../src/core/pmbrain-adapters/ingest-provenance.ts';
 import {parseMarkdown} from '../src/core/markdown.ts';
 
@@ -251,3 +251,193 @@ test('快速维护停止后继续，相同备份复用已写入实体和来源�
   const links=await engine.executeRaw("SELECT l.id FROM links l JOIN pages s ON s.id=l.from_page_id JOIN pages e ON e.id=l.to_page_id WHERE s.slug=ANY($1::text[]) AND e.slug='projects/晨星'",[['notes/stop-original','notes/备份/stop-copy']]);
   expect(links.length).toBeGreaterThanOrEqual(2);
 },120000);
+
+test('长文分块只持久化当前片段，处理时仍能核对整篇原文，重复整理不重新提交',async()=>{
+  for(const lines of [12800,3200,310]){
+    await resetPgliteState(engine as PGLiteEngine);
+    await engine.setConfig('version','140');
+    await engine.setConfig('pmbrain.schema.version','140');
+    const slug='notes/large-capture';
+    const body=Array.from({length:lines},(_,i)=>`第${i}行，${(i*2654435761>>>0).toString(16)}，本轮工作记录只需要核对日程与交接安排，暂无其他变化。`).join('\n');
+    await engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter:{}});
+    const seen:string[]=[];
+    const handler:NonNullable<CaptureEntitiesOpts['handler']>=async ctx=>{
+      const input=(ctx.data as any).ingest_context;
+      expect(input.body===body).toBe(true);
+      seen.push(input.chunkBody);
+      return {ingest_verified:true,ingest_entities:[],result:JSON.stringify({entities:[],relations:[],no_entities:true}),tokens:{in:10,out:5},stop_reason:'end_turn'};
+    };
+    const options={sourceId:'default',quickEntitiesOnly:true,model:'anthropic:claude-sonnet-4-6',handler,budget:{costCapCny:null,ollama:true}};
+    const start=performance.now();
+    const result=await runPhaseCaptureEntities(engine,options);
+    expect(result.status,result.summary).toBe('ok');
+    const elapsed=Math.round(performance.now()-start);
+    const [stats]=await engine.executeRaw<{bytes:number;copies:number}>(`SELECT sum(octet_length(data::text))::int bytes,count(*) FILTER (WHERE data->'ingest_context' ? 'body')::int copies FROM minion_jobs WHERE data ? 'ingest_context'`);
+    console.log({lines,elapsed,chunks:seen.length,...stats,rss:process.resourceUsage().maxRSS});
+    expect(seen.length).toBeGreaterThan(1);
+    const count=seen.length;
+    expect((await runPhaseCaptureEntities(engine,options)).details.pages_cached).toBe(1);
+    expect(seen.length).toBe(count);
+    expect(stats!.copies).toBe(0);
+    expect(stats!.bytes).toBeLessThan(Buffer.byteLength(body)*5+count*20000);
+  }
+},120000);
+
+test('恢复实体任务按原文身份与内容校验，拒绝换库、变更、私有和删除，兼容旧任务',async()=>{
+  await resetPgliteState(engine as PGLiteEngine);
+  const slug='notes/restore-capture';
+  const body='验收记录：本周交接完成。';
+  await engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter:{}});
+  const [row]=await engine.executeRaw<{id:number;incarnation:string}>(`SELECT p.id,s.incarnation::text incarnation FROM pages p JOIN sources s ON s.id=p.source_id WHERE p.slug=$1`,[slug]);
+  const {createHash}=await import('node:crypto');
+  const stored={sourceId:'default',slug,pageId:row!.id,sourceIncarnation:row!.incarnation,chunkBody:'本周交接',bodyHash:createHash('sha256').update(body).digest('hex')};
+  const restored={...stored};
+  await restoreCaptureBody(engine,restored);
+  expect(restored).toMatchObject({body});
+  for(const change of [{sourceId:'other'},{slug:'notes/other'},{sourceIncarnation:'old'},{pageId:row!.id+1},{bodyHash:'old'},{chunkBody:'并不存在'}]){
+    const error=await restoreCaptureBody(engine,{...stored,...change},{...stored,body}).then(()=>null,reason=>reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('已改变');
+  }
+  for(const update of ["compiled_truth='本周交接已变更'","frontmatter='{\"private\":true}'","frontmatter='{\"visibility\":\"private\"}'","deleted_at=now()"]){
+    await engine.executeRaw('UPDATE pages SET compiled_truth=$1,frontmatter=$2 WHERE id=$3',[body,{},row!.id]);
+    await engine.executeRaw('UPDATE pages SET '+update+' WHERE id=$1',[row!.id]);
+    const error=await restoreCaptureBody(engine,{...stored}).then(()=>null,reason=>reason);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('已改变');
+  }
+  const legacy={slug,body,chunkBody:body};
+  await restoreCaptureBody(engine,legacy);
+  expect(legacy.body).toBe(body);
+});
+
+test('关联复查分批核对来源摘要，不拉回全文，不复用同 ID 的错误 slug',async()=>{
+  const {createHash}=await import('node:crypto');
+  const digest=(text:string)=>createHash('sha256').update(text).digest('hex');
+  const rows=await engine.executeRaw<{id:string;slug:string}>(`INSERT INTO pages(source_id,slug,title,type,compiled_truth)
+    SELECT 'default','notes/proof-batch-'||i,'来源','note','来源正文'||i FROM generate_series(1,65) i RETURNING id::text,slug`);
+  const records=rows.map(({id,slug})=>({pageId:id,slug,sourceId:'default',line:digest(slug),bodyHash:digest('来源正文'+slug.split('-').at(-1))}));
+  const lines=rows.map(row=>row.slug);
+  for(const [i,change] of [{slug:'wrong'},{sourceId:'other'},{bodyHash:'changed'}].entries()){
+    const line='失效内容'+i;
+    lines.push(line);
+    records.push({...records[i]!,...change,line:digest(line)});
+  }
+  let reads=0;
+  const measured:Pick<BrainEngine,'executeRaw'>={executeRaw:async <T>(sql:string,args?:unknown[])=>{
+    reads++;
+    const result=await engine.executeRaw<T>(sql,args);
+    expect(result.some(row=>Object.hasOwn(row as object,'compiled_truth'))).toBe(false);
+    return result;
+  }};
+  const active=await activeIngestContent(measured,{compiled_truth:lines.join('\n'),frontmatter:{pmbrain_ingest_provenance:records}});
+  expect(active.origins).toHaveLength(65);
+  expect(active.compiled_truth.trim()).toBe(rows.map(row=>row.slug).join('\n'));
+  expect(reads).toBe(2);
+});
+
+test('同一长文中反复命中的短回执只核验一次，不重复付费且保存所有分块进度',async()=>{
+  await resetPgliteState(engine as PGLiteEngine);
+  await engine.setConfig('version','140');
+  await engine.setConfig('pmbrain.schema.version','140');
+  const slug='notes/repeated-fragment';
+  const write=(n:number)=>engine.putPage(slug,{type:'note',title:slug,compiled_truth:'乙'.repeat(n),frontmatter:{}});
+  let calls=0;
+  const handler:NonNullable<CaptureEntitiesOpts['handler']>=async()=>{
+    calls++;
+    return {ingest_verified:true,ingest_entities:[],result:JSON.stringify({entities:[],relations:[],no_entities:true}),tokens:{in:1,out:1},stop_reason:'end_turn'};
+  };
+  const options={sourceId:'default',quickEntitiesOnly:true,model:'anthropic:claude-sonnet-4-6',handler,budget:{costCapCny:null,ollama:true}};
+  await write(501);
+  expect((await runPhaseCaptureEntities(engine,options)).status).toBe('ok');
+  for(const n of [20000,40000]){
+    await write(n);
+    const transactions=spyOn(engine,'transaction');
+    try{
+      const run=await runPhaseCaptureEntities(engine,options);
+      expect(run.status,run.summary).toBe('ok');
+      expect(calls).toBe(1);
+      expect(transactions.mock.calls.length).toBeLessThan(10);
+    }finally{transactions.mockRestore();}
+    expect((await runPhaseCaptureEntities(engine,options)).details.pages_cached).toBe(1);
+  }
+},120000);
+
+test('长文规划按批核对旧回执，受限窗口不会逐段查询',async()=>{
+  for(const length of [8001,64000]){
+    await resetPgliteState(engine as PGLiteEngine);
+    await engine.setConfig('version','140');
+    await engine.setConfig('pmbrain.schema.version','140');
+    const slug='notes/legacy-plan';
+    await engine.putPage(slug,{type:'note',title:slug,compiled_truth:'甲'.repeat(length),frontmatter:{}});
+    let queries=0;
+    const raw=engine.executeRaw;
+    engine.executeRaw=function(this:BrainEngine,sql,params){
+      if(sql.includes('minion_jobs')&&JSON.stringify(params).includes('dream:entity-ingest:v3:'))queries++;
+      return raw.call(this,sql,params);
+    } as BrainEngine['executeRaw'];
+    try{
+      const run=await runPhaseCaptureEntities(engine,{model:'anthropic:claude-sonnet-4-6',budget:{costCapCny:null,ollama:true},window:{maxChunks:1,maxDurationMs:300000},
+        handler:async()=>({ingest_verified:true,ingest_entities:[],result:'{"entities":[],"relations":[],"no_entities":true}',tokens:{in:1,out:1},stop_reason:'end_turn'})});
+      expect(run.status,run.summary).not.toBe('error');
+      expect(queries).toBe(1);
+    }finally{engine.executeRaw=raw;}
+  }
+},120000);
+
+test('快速维护不复用已经转为私有的原件回执',async()=>{
+  for(const privacy of [{private:true},{visibility:'private'}]){
+    await resetPgliteState(engine as PGLiteEngine);
+    await engine.setConfig('version','140');
+    await engine.setConfig('pmbrain.schema.version','140');
+    const body='用于复核历史资料权限变化的日常工作记录，没有需要单独建档的内容。'.repeat(3);
+    const write=(slug:string,frontmatter:Record<string,unknown>)=>engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter});
+    const calls:string[]=[];
+    const handler:NonNullable<CaptureEntitiesOpts['handler']>=async ctx=>{
+      calls.push((ctx.data as any).ingest_context.slug);
+      return {ingest_verified:true,ingest_entities:[],result:'{"entities":[],"relations":[],"no_entities":true}',tokens:{in:1,out:1},stop_reason:'end_turn'};
+    };
+    const opts={sourceId:'default',quickEntitiesOnly:true,model:'anthropic:claude-sonnet-4-6',handler,budget:{costCapCny:null,ollama:true}};
+    await write('notes/original',{});
+    expect((await runPhaseCaptureEntities(engine,opts)).status).toBe('ok');
+    await write('notes/original',privacy);
+    await write('notes/copy',{});
+    expect((await runPhaseCaptureEntities(engine,opts)).status).toBe('ok');
+    expect(calls).toEqual(['notes/original','notes/copy']);
+  }
+},120000);
+
+test('复用长文回执时锁定两份来源只返回摘要，锁定前转为私有的原件不能复用',async()=>{
+  const {reuseCaptureReceipt}=await import('../src/core/pmbrain-adapters/entity-capture-receipts.ts');
+  await resetPgliteState(engine as PGLiteEngine);
+  await engine.setConfig('version','140');
+  await engine.setConfig('pmbrain.schema.version','140');
+  const measured=Object.create(engine) as BrainEngine;
+  let bytes=0;
+  measured.transaction=run=>engine.transaction(tx=>{
+    const wrapper=Object.create(tx) as BrainEngine;
+    wrapper.executeRaw=async<T>(sql:string,args?:unknown[])=>{
+      const rows=await tx.executeRaw<T>(sql,args);
+      bytes+=Buffer.byteLength(JSON.stringify(rows));
+      return rows;
+    };
+    return run(wrapper);
+  });
+  for(const n of [8001,160000]){
+    const body='资料📝'.repeat(n);
+    const make=async(slug:string)=>{
+      await engine.putPage(slug,{type:'note',title:slug,compiled_truth:body,frontmatter:{}});
+      const [page]=await engine.executeRaw<{id:number;incarnation:string}>(`SELECT p.id,s.incarnation::text FROM pages p JOIN sources s ON p.source_id=s.id WHERE p.slug=$1 AND p.source_id='default'`,[slug]);
+      return {slug,sourceId:'default',pageId:page!.id,sourceIncarnation:page!.incarnation,body,chunkBody:body.slice(0,8000)};
+    };
+    const original=await make('notes/old-'+n);
+    const copy=await make('notes/new-'+n);
+    const receipt={capture_proof:[],result:'{"entities":[],"relations":[],"no_entities":true}'};
+    bytes=0;
+    expect(await reuseCaptureReceipt(measured,copy,receipt,original)).not.toBeNull();
+    expect(bytes).toBeGreaterThan(0);
+    expect(bytes).toBeLessThan(1024);
+    await engine.executeRaw("UPDATE pages SET frontmatter=jsonb_build_object('private',true) WHERE id=$1",[original.pageId]);
+    expect(await reuseCaptureReceipt(engine,copy,receipt,original)).toBeNull();
+  }
+},60000);

@@ -35,6 +35,9 @@ export interface OrphanResult {
   total_linkable: number;
   total_pages: number;
   excluded: number;
+  isolated_pages?: number;
+  outgoing_only?: number;
+  excluded_isolated?: number;
 }
 
 // --- Filter logic ---
@@ -102,7 +105,7 @@ export async function findOrphans(
   const progress = createProgress(cliOptsToProgressOptions(getCliOptions()));
   progress.start('orphans.scan');
   const stopHb = startHeartbeat(progress, 'scanning pages for missing inbound links…');
-  let allOrphans: { slug: string; title: string; domain: string | null }[];
+  let allOrphans: { slug: string; title: string; domain: string | null; has_outgoing?: boolean }[];
   let total: number;
   let excludedAll: number;
   const overrides = includePseudo ? undefined : await loadOrphanPolicyOverrides(engine);
@@ -142,10 +145,16 @@ export async function findOrphans(
   }));
 
   const excluded = allOrphans.length - filtered.length;
+  const isolated = filtered.filter(row=>row.has_outgoing===false).length;
 
   return {
     orphans,
     total_orphans: orphans.length,
+    ...(allOrphans.every(row=>typeof row.has_outgoing==='boolean') && {
+      isolated_pages: isolated,
+      outgoing_only: filtered.length-isolated,
+      excluded_isolated: allOrphans.filter(row=>!row.has_outgoing).length-isolated,
+    }),
     total_linkable: total - excludedAll,
     total_pages: total,
     excluded,

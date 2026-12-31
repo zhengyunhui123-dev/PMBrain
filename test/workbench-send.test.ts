@@ -68,14 +68,13 @@ test('正在生成时仍可以把新要求发出去', async () => {
   expect(run.requests).toContain('POST /conversations/thread/messages');
 });
 
-test('HTTP 不可用时停止发送，数据库准备时由用户取消知识库后发送普通对话', async () => {
+test('HTTP 不可用时停止发送，数据库准备时仍按当前设置发送', async () => {
   const offline = sendHarness(false, false, false, true);
   expect(await offline.send('问题')).toBe(false);
   expect(offline.requests).toHaveLength(0);
   const preparing = sendHarness(false, true, false, true);
-  expect(await preparing.send('问题')).toBe(false);
-  expect(preparing.requests).toHaveLength(0);
-  expect(preparing.error()).toContain('请取消勾选知识库');
+  expect(await preparing.send('问题')).toBe('thread');
+  expect(preparing.bodies.find(body => body.text === '问题').knowledge).toBe(true);
   const plain = sendHarness(false, true, false, false);
   expect(await plain.send('问题')).toBe('thread');
   const sent = plain.bodies.find(body => body.text === '问题');

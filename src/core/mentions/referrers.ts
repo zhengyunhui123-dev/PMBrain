@@ -16,12 +16,15 @@
  *   count as links to the page.
  */
 
+import { pendingDecision, projectClaims, reconcileProjectClaims, type ProjectClaim } from './project-changes.ts';
+import { budgetEvidence, markBudgetConflicts, type BudgetEvidence } from './project-budget.ts';
 import type { BrainEngine } from '../engine.ts';
 import { privateLinkOriginFilterFragment, privatePagesFilterFragment, privatePagesFilterFragment as privatePagesFilterFragmentFast } from '../search/private-visibility.ts';
 import { isIdentityUnionEnabled, listEntityIdentities } from '../entity-identity.ts';
 import { stripTakesFence } from '../takes-fence.ts';
 import { stripFactsFence } from '../facts-fence.ts';
-import { redactFindings } from '../secret-scan.ts';
+import { pageReadFilter } from '../search/read-policy-sql.ts';
+import { redactFindings, scanText } from '../secret-scan.ts';
 import { typeAliasPairs, type PackTypes } from './policy.ts';
 
 export const PREVIEW_CHARS = 160;
@@ -104,12 +107,15 @@ function referrersCte(scope: ReferrerScope): string {
 /** A timestamp as UTC ISO text with microseconds (a cursor compares at full precision). */
 const dateText = (column: string) => `to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 
-function preview(body: string | null, keep: ('private' | 'world')[]): string {
+function preview(body: string | null, keep: ('private' | 'world')[], preserveLines = false): string {
   if (!body) return '';
   const clean = redactFindings(stripFactsFence(stripTakesFence(body), { keepVisibility: keep }), { highEntropy: true }).text
     .replace(/^---[\s\S]*?---\s*/, '')
     .replace(/^\s*#\s[^\n]*\n?/, '');
-  const text = clean.replace(/\s+/g, ' ').trim();
+  const text = clean.replace(/\s+/g, gap => {
+    if (!preserveLines || !gap.includes('\n')) return ' ';
+    return gap.indexOf('\n') === gap.lastIndexOf('\n') ? '\n' : '\n\n';
+  }).trim();
   return text.length > PREVIEW_CHARS ? text.slice(0, PREVIEW_CHARS) : text;
 }
 
@@ -222,3 +228,109 @@ export async function readReferrerGroups(engine: BrainEngine, scope: ReferrerSco
   return { total: groups.reduce((n, g) => n + g.total, 0), groups };
 }
 
+
+export interface ProjectMention {
+  source_id: string;
+  project_slug: string;
+  budget?: BudgetEvidence;
+  claims: ProjectClaim[];
+  linked: boolean;
+  project_date: string;
+  slug: string;
+  date: string;
+  date_source: string;
+  title: string;
+  preview: string;
+}
+
+export async function newerProjectMentions(engine: BrainEngine, sourceId: string, projects: string[]): Promise<ProjectMention[]> {
+  if (!projects.length) return [];
+  const enabled = await engine.getConfig('mentions.newer_on_cards');
+  if (enabled && ['false','0','off','no'].includes(enabled.trim().toLowerCase())) return [];
+  const visible = (alias: string) => pageReadFilter(alias, { excludePrivate: true }, [], true);
+  const rows = await engine.executeRaw<Omit<ProjectMention,'preview' | 'claims'> & { body: string; project_title: string }>(
+    `WITH recent AS MATERIALIZED (
+       SELECT id FROM pages WHERE source_id=$1 AND deleted_at IS NULL
+       ORDER BY COALESCE(effective_date,updated_at) DESC,id DESC LIMIT 48
+     ), targets AS MATERIALIZED (
+       SELECT t.id,t.source_id,t.slug,t.title,t.updated_at,t.effective_date,
+         ARRAY(SELECT a.alias_norm FROM page_aliases a
+           WHERE a.source_id=t.source_id AND a.slug=t.slug AND length(a.alias_norm) BETWEEN 2 AND 48
+             AND NOT EXISTS (SELECT 1 FROM page_aliases b JOIN pages q ON q.source_id=b.source_id AND q.slug=b.slug
+               WHERE b.source_id=a.source_id AND b.alias_norm=a.alias_norm AND b.slug<>a.slug AND q.deleted_at IS NULL)
+           ORDER BY length(a.alias_norm) DESC,a.alias_norm LIMIT 8) AS aliases
+       FROM pages t WHERE t.source_id=$1 AND t.slug=ANY($2::text[]) AND t.type='project' AND ${visible('t')}
+     )
+     SELECT t.source_id, t.slug AS project_slug, r.name AS project_title, r.linked,
+            ${dateText('COALESCE(t.effective_date,t.updated_at)')} AS project_date,
+            r.slug, left(r.title,160) AS title, ${dateText('r.d')} AS date, r.date_source,
+            CASE WHEN length(r.compiled_truth)<=4000 OR strpos(r.compiled_truth,'gbrain:')>0
+              THEN left(r.compiled_truth,4000)
+              ELSE substring(r.compiled_truth FROM greatest(1,strpos(lower(r.compiled_truth),lower(r.name))-120) FOR 640)
+            END AS body
+       FROM targets t
+       CROSS JOIN LATERAL (
+         SELECT p.slug,p.title,p.compiled_truth,hit.name,c.linked,COALESCE(p.effective_date,p.updated_at) AS d,
+                CASE WHEN p.effective_date IS NULL THEN 'updated_at' ELSE COALESCE(p.effective_date_source,'effective_date') END AS date_source
+           FROM (
+             (SELECT f.id,true AS linked FROM pages f
+               WHERE f.source_id=t.source_id AND ${visible('f')}
+                 AND f.id IN (SELECT l.from_page_id FROM links l WHERE l.to_page_id=t.id
+                   AND (l.origin_page_id IS NULL OR EXISTS (SELECT 1 FROM pages o
+                     WHERE o.id=l.origin_page_id AND o.source_id=t.source_id AND ${visible('o')})))
+               ORDER BY COALESCE(f.effective_date,f.updated_at) DESC,f.slug LIMIT 24)
+             UNION ALL
+             SELECT recent.id,false FROM recent WHERE NOT EXISTS (
+               SELECT 1 FROM links l WHERE l.from_page_id=recent.id AND l.to_page_id=t.id)
+           ) c JOIN pages p ON p.id=c.id
+           CROSS JOIN LATERAL (
+             SELECT n.name FROM unnest(array_prepend(t.title,t.aliases)) WITH ORDINALITY n(name,ord)
+             WHERE length(n.name)>=2 AND (strpos(lower(left(p.compiled_truth,4000)),lower(n.name))>0
+               OR (n.ord=1 AND c.linked AND octet_length(p.compiled_truth)>4000))
+             ORDER BY n.ord LIMIT 1
+           ) hit
+          WHERE p.source_id=t.source_id AND p.id<>t.id
+            AND COALESCE(p.effective_date,p.updated_at)>COALESCE(t.effective_date,t.updated_at)
+            AND ${visible('p')}
+            AND p.type NOT IN ('person','company','organization','entity','project','concept')
+            AND p.slug NOT LIKE 'wiki/agents/%'
+            AND p.slug NOT LIKE 'conversations/pmbrain/%'
+            AND COALESCE(p.frontmatter->>'dream_generated','false')<>'true'
+            AND COALESCE(p.frontmatter->>'document_ocr_deferred','false')<>'true'
+          ORDER BY d DESC,p.slug LIMIT 12
+       ) r
+      ORDER BY r.d DESC,t.slug,r.slug`, [sourceId, projects]);
+  const result: ProjectMention[] = [];
+  const seen = new Set<string>();
+  for (const { body, project_title, ...row } of rows) {
+    const key = JSON.stringify([row.project_slug, row.slug]);
+    if (seen.has(key) || !body || !project_title || scanText(row.slug).length) continue;
+    const text = body.split(/<!---\s*gbrain:(?:facts|takes):begin/i, 1)[0]!;
+    const at = text.toLowerCase().indexOf(project_title.toLowerCase());
+    if (at < 0) continue;
+    const name = text.slice(at, at + project_title.length);
+    const suffix = text.slice(at + name.length);
+    if (/^(?:第?[一二三四五六七八九十0-9]+期|[甲乙丙丁]方)/.test(suffix)) continue;
+    if (!row.linked && /^\p{Script=Han}{1,12}项目/u.test(suffix) && !suffix.startsWith('项目')) continue;
+    if (/[a-z0-9]/i.test(name.at(-1)!) && /^[a-z0-9_-]/i.test(suffix)) continue;
+    if (/^[a-z0-9]/i.test(name) && at && /[a-z0-9_-]/i.test(text[at-1]!)) continue;
+    let start = Math.max(0, text.lastIndexOf('\n', at) + 1, at - 40);
+    if (start > 0 && text[start - 1] === '\n') {
+      const previous = text.lastIndexOf('\n', start - 2) + 1;
+      if (at - previous <= 40 && pendingDecision(text.slice(previous, start))) start = previous;
+    }
+    const lines = preview(text.slice(start).replace(/^#+\s+/, ''), ['world'], true);
+    const snippet = lines.replace(/\n+/g, ' ');
+    if (!snippet || !snippet.includes(name)) continue;
+    seen.add(key);
+    const clippedStart = start > 0 && text[start - 1] !== '\n';
+    const truncated = lines.length >= PREVIEW_CHARS;
+    const budget = clippedStart || truncated ? undefined : budgetEvidence(lines, name);
+    const claims = clippedStart ? [] : projectClaims(lines, name, truncated);
+    result.push({ ...row, budget, claims, title: redactFindings(row.title || row.slug).text, preview: snippet });
+    if (result.length === 8) break;
+  }
+  markBudgetConflicts(result);
+  reconcileProjectClaims(result);
+  return result;
+}

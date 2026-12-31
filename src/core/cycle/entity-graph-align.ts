@@ -154,18 +154,28 @@ export async function alignCapturedEntityGraph(
     sourceId: page.source_id || input.sourceId || 'default',
   }));
   const existing: TimelineFact[] = [];
-  for (const entity of entities) {
-    const rows = await engine.getTimeline(entity.slug, { sourceId: entity.sourceId });
+  for (let offset = 0; offset < entities.length; offset += 32) {
+    const group = entities.slice(offset, offset + 32);
+    const rows = await engine.executeRaw<{slug:string;date:unknown;summary:string;source:string}>(
+      `SELECT wanted.slug, t.date, t.summary, t.source
+       FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS wanted(slug, source_id, ord)
+       JOIN pages p ON p.slug=wanted.slug AND p.source_id=wanted.source_id
+       CROSS JOIN LATERAL (
+         SELECT date, summary, source FROM timeline_entries
+         WHERE page_id=p.id ORDER BY date DESC LIMIT 100
+       ) t ORDER BY wanted.ord, t.date DESC`,
+      [group.map(e=>e.slug), group.map(e=>e.sourceId)]);
     for (const row of rows) {
       const date = dated(row.date);
       if (!date || !row.summary) continue;
-      existing.push({ slug: entity.slug, date, summary: row.summary, source: row.source || '' });
+      existing.push({ slug: row.slug, date, summary: row.summary, source: row.source || '' });
     }
   }
+  const sourceFacts = timelineFactsFromSources(input.sources, entities);
   const facts = dedupeFacts([
-    ...timelineFactsFromSources(input.sources, entities),
+    ...sourceFacts,
     ...timelineCopies(existing, entities),
-    ...timelineCopies(timelineFactsFromSources(input.sources, entities), entities),
+    ...timelineCopies(sourceFacts, entities),
   ]);
   if (facts.length === 0) return { statesRewritten, timelineAdded: 0 };
   const batch: TimelineBatchInput[] = facts.map(fact => ({

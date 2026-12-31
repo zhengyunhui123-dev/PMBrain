@@ -1,3 +1,5 @@
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { isPgliteDataDirPermissionError } from '../../../../src/core/pglite-errors.js';
 
 /**
@@ -11,6 +13,20 @@ import { isPgliteDataDirPermissionError } from '../../../../src/core/pglite-erro
 
 /** Delay after upgrade cold-backup / migration before the first sidecar start. */
 export const POST_UPGRADE_SETTLE_MS = 1_500;
+
+export async function waitForBackupLockRelease(databasePath: string | null | undefined, pause = sleep): Promise<void> {
+  if (!databasePath) return pause(POST_UPGRADE_SETTLE_MS);
+  const lock = join(databasePath, '.gbrain-lock');
+  for (let remaining = POST_UPGRADE_SETTLE_MS; remaining > 0; remaining -= 50) {
+    try {
+      await lstat(lock);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      return pause(remaining);
+    }
+    await pause(Math.min(50, remaining));
+  }
+}
 
 /** Max ensureReady attempts when this launch performed an upgrade migration. */
 export const POST_UPGRADE_READY_ATTEMPTS = 2;

@@ -4,15 +4,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerWorkbenchRoutes } from '../src/product/workbench/routes';
+import type { ProductTaskRuntime } from '../src/product/tasks/runtime';
 
 test('数据库探测未返回时，应用状态和普通对话仍可响应', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pmbrain-availability-'));
   const app = express();
   let complete!: () => void;
   const pending = new Promise<void>(resolve => { complete = resolve; });
+  let captures = 0;
+  const productTasks = { attachWorkbenchMemory: () => ({ capture: async () => { captures++; throw new Error('模拟未启用自动记忆'); }, settled: async () => {} }) } as unknown as ProductTaskRuntime;
   registerWorkbenchRoutes(app, (_req, _res, next) => next(), { executeRaw: () => pending } as any,
     { engine: 'pglite', chat_model: 'service-test:chat' } as any, {
-      readConfig: () => null, databaseAvailable: () => true, storageRoot: root, answer: async () => ({ text: '普通对话可用', model: 'service-test:chat', citations: [] }),
+      readConfig: () => null, databaseAvailable: () => true, storageRoot: root, productTasks, answer: async () => ({ text: '普通对话可用', model: 'service-test:chat', citations: [] }),
     });
   const server = app.listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
@@ -29,10 +32,14 @@ test('数据库探测未返回时，应用状态和普通对话仍可响应', as
     const continued = await post(`/conversations/${conversation.id}/messages`, { text: '继续普通对话', model: 'service-test:chat' });
     expect(continued.error).toBeUndefined();
     await Bun.sleep(30);
-    const blocked = await post(`/conversations/${conversation.id}/messages`, { text: '查资料', model: 'service-test:chat', knowledge: true });
-    expect(blocked.error).toContain('知识库正在准备');
+    const sent = await post(`/conversations/${conversation.id}/messages`, { text: '继续提问', model: 'service-test:chat', knowledge: true });
+    expect(sent.error).toBeUndefined();
+    expect(sent.knowledge).toBe(true);
+    expect(captures).toBe(0);
     complete(); await Bun.sleep(20);
     expect((await (await fetch(base + '/availability')).json() as any).databaseReady).toBe(true);
+    await post(`/conversations/${conversation.id}/messages`, { text: '我在准备项目需求。', model: 'service-test:chat' });
+    expect(captures).toBe(1);
   } finally { complete(); server.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

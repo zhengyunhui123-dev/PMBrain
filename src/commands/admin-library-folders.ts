@@ -176,7 +176,7 @@ export function createLibraryFolderScheduler(engine: BrainEngine, tasks: Product
   const last = new Map<string, { fingerprint: string; runId: string; submitted: number; embeddingConfigured: boolean }>();
   let checking = false;
   return async () => {
-    if (checking) return;
+    if (checking || tasks.canScheduleLibrarySync?.()===false) return;
     checking = true;
     try {
       const storedExclusions = await engine.getConfig('sync.exclude');
@@ -206,6 +206,7 @@ export function createLibraryFolderScheduler(engine: BrainEngine, tasks: Product
           if (previous?.fingerprint === fingerprint && (previous.embeddingConfigured || !embeddingConfigured)
             && (run?.status === 'completed' || Date.now() - previous.submitted < 300_000)) continue;
           if (eligible === 0) continue;
+          if(tasks.canScheduleLibrarySync?.()===false)return;
           const next = await tasks.submitSync(source.id);
           last.set(source.id, { fingerprint, runId: next.id, submitted: Date.now(), embeddingConfigured });
         } catch (error) {

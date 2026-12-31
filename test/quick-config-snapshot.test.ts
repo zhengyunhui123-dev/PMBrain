@@ -29,10 +29,12 @@ test('快速维护单次批量读取配置，下一份文件读取最新设置�
   expect(individual).toBe(0);
   expect(await first.getConfig('other.key')).toBe('dynamic');
   expect(individual).toBe(1);
+  await first.executeRaw('SELECT key,value FROM config WHERE key=ANY($1::text[])', [['other.key']]);
+  expect(batches).toBe(2);
   values.set('content_sanity.disabled','false');
   const second=await loadQuickConfigSnapshot(engine);
   expect((await loadConfigWithEngine(second,{engine:'pglite'}))?.content_sanity?.disabled).toBe(false);
-  expect(batches).toBe(2);
+  expect(batches).toBe(3);
 });
 
 test('批量读取失败时保持原有逐项读取行为',async()=>{

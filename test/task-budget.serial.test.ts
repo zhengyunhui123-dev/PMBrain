@@ -154,3 +154,28 @@ test('两个同步子任务同时领取预算时只能放行余额允许的一�
  const settled=await children[accepted]!.call({operation:'record',usage:{modelId:'priced:model',inputTokens:80_000,reservationId:'parallel-'+accepted}});
  expect(settled.state.spentCny).toBeCloseTo(0.56,8);expect(settled.state.reservedCny).toBe(0);
 });
+
+test('预算检查不回传大型同步断点，首次仍能识别历史费用未知，已有回执保留',async()=>{
+  const root=await job();
+  const checkpoint={phases:{default:[{phase:'sync',status:'ok'}]},quickSync:'a'.repeat(874320)};
+  await engine.executeRaw("UPDATE minion_jobs SET data=jsonb_set(data,'{task,input,checkpoint}',$2::jsonb) WHERE id=$1",[root.id,checkpoint]);
+  const baseline=await engine.executeRaw('SELECT data,status,lock_token,lock_until FROM minion_jobs WHERE id=$1',[root.id]);
+  const bytes=(value:unknown)=>Buffer.byteLength(JSON.stringify(value));
+  const responses:number[]=[];
+  const tracked=new Proxy(engine,{get(target,key){
+    if(key==='transaction')return (work:(tx:BrainEngine)=>Promise<unknown>)=>target.transaction(tx=>work(new Proxy(tx,{get(connection,method){
+      if(method==='executeRaw')return async(sql:string,args?:unknown[])=>{
+        const rows=await connection.executeRaw(sql,args);
+        if(sql.includes('FOR UPDATE')&&sql.includes('minion_jobs'))responses.push(bytes(rows));
+        return rows;
+      };
+      const value=Reflect.get(connection,method,connection);return typeof value==='function'?value.bind(connection):value;
+    }})));
+    return Reflect.get(target,key,target);
+  }});
+  for(let i=0;i<2;i++)expect((await handleTaskBudget(tracked,root.id,root.token,{operation:'init'})).state.historicalCostUnknown).toBe(true);
+  expect(responses).toHaveLength(2);
+  expect(Math.max(...responses)).toBeLessThan(bytes(baseline)/100);
+  expect((await engine.executeRaw<{checkpoint:unknown}>("SELECT data#>'{task,input,checkpoint}' AS checkpoint FROM minion_jobs WHERE id=$1",[root.id]))[0].checkpoint).toEqual(checkpoint);
+  console.log('BUDGET_BYTES',bytes(baseline),...responses);
+});

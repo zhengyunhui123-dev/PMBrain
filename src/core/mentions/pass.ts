@@ -301,10 +301,13 @@ async function refreshAliases(engine: BrainEngine, managed: boolean, sourceId: s
 
 /** Live pages in `sourceIds` whose text the mini-gazetteer of `added` matches (real tokenizer, substring-superset prefilter). */
 async function pagesMatchingNames(engine: BrainEngine, sourceIds: string[], added: Gazetteer, allowCrossSource: boolean): Promise<number[]> {
-  const longest = [...added.values()].flat().map(e => [...e.tokens].sort((a, b) => b.length - a.length)[0]!);
+  const entries = [...added.values()].flat();
+  const longest = entries.map(e => [...e.tokens].sort((a, b) => b.length - a.length)[0]!);
   // ASCII tokens: lower() in SQL agrees with the scanner's NFC+toLowerCase, so LIKE is a superset.
   // Otherwise every page in scope is scanned in JS.
   const ascii = longest.every(t => /^[\x20-\x7e]+$/.test(t));
+  const requiredHan = entries.map(entry=>entry.tokens.filter(token=>/^[一-鿿]$/u.test(token)));
+  const canPrefilter = requiredHan.length <= 64 && requiredHan.every(chars=>chars.length>0);
   const patterns = [...new Set(longest)].map(t => `%${t.replace(/[\\%_]/g, m => `\\${m}`)}%`);
   const out: number[] = [];
   let after = 0;
@@ -319,6 +322,10 @@ async function pagesMatchingNames(engine: BrainEngine, sourceIds: string[], adde
     if (!rows.length) break;
     after = rows[rows.length - 1]!.id;
     for (const r of rows) {
+      if (canPrefilter) {
+        const body = r.body.normalize('NFC');
+        if (!requiredHan.some(chars=>chars.every(ch=>body.includes(ch)))) continue;
+      }
       const hits = findMentionedEntities(r.body, added, { fromSlug: r.slug, fromSourceId: r.source_id, allowCrossSource });
       if (hits.length) out.push(Number(r.id));
     }
@@ -435,12 +442,18 @@ async function reconcileSource(engine: BrainEngine, sourceId: string, gazetteer:
           opts.slugs ?? null, opts.excludeSlugs ?? [], opts.typeFilter ?? null, opts.since ?? null, opts.excludePathPattern ?? null]);
     if (!pages.length) return;
     after = pages[pages.length - 1]!.id;
-    const readable:DuePage[]=[];
-    for(const page of pages){
-      try {Object.assign(page,await (await import('../pmbrain-adapters/ingest-provenance.ts')).activeIngestContent(engine,page));readable.push(page);}
-      catch(error){opts.signal?.throwIfAborted();if(!opts.onPageError||isGinCorruptionError(error)||error instanceof GinIndexUnusableError)throw error;opts.onPageError(page.slug,page.source_id,error);}
+    const {activeIngestBatch,activeIngestContent}=await import('../pmbrain-adapters/ingest-provenance.ts');
+    if(!opts.onPageError){
+      const active=await activeIngestBatch(engine,pages);
+      pages.forEach((page,index)=>Object.assign(page,active[index]));
+    }else{
+      const readable:DuePage[]=[];
+      for(const page of pages){
+        try {Object.assign(page,await activeIngestContent(engine,page));readable.push(page);}
+        catch(error){opts.signal?.throwIfAborted();if(isGinCorruptionError(error)||error instanceof GinIndexUnusableError)throw error;opts.onPageError(page.slug,page.source_id,error);}
+      }
+      pages=readable;
     }
-    pages=readable;
     if(!pages.length)continue;
     const found = new Map(pages.map(p => [Number(p.id), (p.title || p.compiled_truth || p.timeline)
       ? findMentionedEntities(`${p.title ?? ''}\n\n${p.compiled_truth ?? ''}\n\n${p.timeline ?? ''}`, gazetteer, {

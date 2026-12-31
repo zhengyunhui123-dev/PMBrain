@@ -13,13 +13,15 @@ export function parseLlmJson<T>(raw: string, opts: { array?: boolean } = {}): T 
   if (typeof raw !== 'string' || !raw.trim()) return null;
   const direct = parseLlmJsonInner<T>(raw, opts);
   if (direct !== null) return direct;
+  const answer = raw.trim().replace(/^(?:<(think|thinking)>[\s\S]*?<\/\1>\s*)+/i, '');
+  if (answer !== raw.trim()) return parseLlmJsonInner<T>(answer, opts);
   const stripped = stripReasoningBlocks(raw);
   if (stripped && stripped !== raw.trim()) return parseLlmJsonInner<T>(stripped, opts);
   return null;
 }
 
 function parseLlmJsonInner<T>(raw: string, opts: { array?: boolean }): T | null {
-  const fence = raw.match(/```(?:json)?\s*\n?([\s\S]*?)```/i);
+  const fence = raw.trim().match(/^```(?:json)?\s*([\s\S]*)```$/i);
   const cleaned = (fence ? fence[1] : raw).trim();
   try {
     const value = JSON.parse(cleaned);
@@ -29,6 +31,7 @@ function parseLlmJsonInner<T>(raw: string, opts: { array?: boolean }): T | null 
   } catch {
     // Continue with an embedded-object/array scan.
   }
+  if (/<(?:think|thinking)>/i.test(cleaned)) return null;
   const match = cleaned.match(opts.array ? /\[[\s\S]*\]/ : /\{[\s\S]*\}/);
   if (!match) return null;
   try {

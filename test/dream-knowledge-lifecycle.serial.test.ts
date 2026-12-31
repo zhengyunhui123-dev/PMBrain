@@ -240,3 +240,112 @@ test('first activation does not synthesize untouched historical concept groups',
   const phase=await runPhaseSynthesizeConcepts(engine,{sourceId:'default',since:'2026-10-01T00:00:00Z',_chat:async()=>{throw new Error('Historical group must stay untouched');}});
   expect(phase.status).toBe('skipped');expect(await engine.getPage('concepts/historical-only')).toBeNull();
 });
+
+for(const action of ['edit','delete','title']){
+  test('概念综合期间保护人工操作 '+action,async()=>{
+    const slug='concepts/protect-'+action;
+    await seed(slug,'concept',{dream_generated:true,derives_from:[{slug:'atoms/old',source_id:'default'}]});
+    for(let i=0;i<5;i++)await seed('atoms/'+action+i,'atom',{concepts:['protect-'+action]});
+    let calls=0;
+    const run=runPhaseSynthesizeConcepts(engine,{sourceId:'default',_chat:async()=>{
+      calls++;
+      if(action==='title'){
+        await engine.executeRaw("UPDATE pages SET title='人工标题' WHERE slug=$1",[slug]);
+        return result('旧标题下生成的结论');
+      }
+      if(action==='edit')await engine.putPage(slug,{type:'concept',title:'人工更新',compiled_truth:'刚保存的决定',frontmatter:{manual:true}});
+      else await engine.executeRaw('UPDATE pages SET deleted_at=now() WHERE slug=$1',[slug]);
+      throw new Error('provider timeout');
+    }});
+    if(action==='title')await expectRejection(run,'concept_revision_conflict');
+    else await run;
+    expect(calls).toBe(1);
+    const page=await engine.getPage(slug);
+    if(action==='title')expect(page?.title).toBe('人工标题');
+    else if(action==='edit')expect(page?.compiled_truth).toBe('刚保存的决定');
+    else expect(page).toBeNull();
+  });
+}
+
+test('历史证据复核同源多回执不重复传输长文，保留双向链接',async()=>{
+  const {repairVerifiedOrigins}=await import('../src/core/pmbrain-adapters/verified-origins');
+  const {createHash}=await import('node:crypto');
+  const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+  const body='核验来源内容。'.repeat(10000);
+  const source=await engine.putPage('notes/shared',{type:'note',title:'来源',compiled_truth:body,frontmatter:{}});
+  for(let i=0;i<12;i++){
+    const line='项目'+i+' [Source: notes/shared]';
+    const proof={slug:source.slug,sourceId:'default',pageId:String(source.id),line:hash(line),bodyHash:hash(body)};
+    await engine.putPage('projects/demo'+i,{type:'project',title:'项目'+i,compiled_truth:line,frontmatter:{pmbrain_ingest_provenance:[{...proof,line:'invalid'},proof,proof]}});
+  }
+  let bytes=0;
+  const measured=Object.create(engine) as BrainEngine;
+  measured.transaction=fn=>engine.transaction(async tx=>{
+    const wrapped=Object.create(tx) as BrainEngine;
+    wrapped.executeRaw=async <T>(sql:string,params?:unknown[])=>{
+      const rows=await tx.executeRaw<T>(sql,params);
+      bytes+=Buffer.byteLength(JSON.stringify(rows));
+      return rows;
+    };
+    return fn(wrapped);
+  });
+  expect(await repairVerifiedOrigins(measured,'default')).toBe(24);
+  expect(await repairVerifiedOrigins(measured,'default')).toBe(0);
+  console.log('origin response bytes',bytes);
+  expect(bytes).toBeLessThan(100000);
+});
+
+test('概念综合只读取选中证据的正文，不拉取无关概念全文',async()=>{
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,type,title,compiled_truth,frontmatter)
+    SELECT 'default','atoms/s-'||i,'atom','证据'||i,repeat('证据',3000),'{"concepts":["lean"]}'::jsonb FROM generate_series(1,80) i
+    UNION ALL SELECT 'default','concepts/other-'||i,'concept','其他'||i,repeat('其他',3000),'{}'::jsonb FROM generate_series(1,80) i`);
+  const measured=Object.create(engine) as BrainEngine;
+  let bytes=0;
+  measured.executeRaw=async function<T>(this:BrainEngine,sql:string,params?:unknown[]){
+    const rows=await (engine.executeRaw<T>).call(this,sql,params);
+    bytes+=Buffer.byteLength(JSON.stringify(rows));
+    return rows;
+  };
+  let calls=0;
+  const phase=await runPhaseSynthesizeConcepts(measured,{sourceId:'default',_chat:async()=>{calls++;return result('证据结论');}});
+  expect(calls).toBe(1);
+  expect(phase.details.concepts_written).toBe(1);
+  expect((await engine.getPage('concepts/lean'))?.frontmatter.mention_count).toBe(80);
+  console.log('concept response bytes',bytes);
+  expect(bytes).toBeLessThan(250000);
+});
+
+for(const change of ['private','deleted','revised']){
+  test('概念发布前复核引用原文 '+change,async()=>{
+    await seed('notes/anchor','note');
+    const page=await engine.getPage('notes/anchor');
+    for(let i=0;i<5;i++)await seed('atoms/anchor-'+i,'atom',{concepts:['check-anchor'],source_slug:'notes/anchor',source_hash:page!.content_hash!.slice(0,16)});
+    let calls=0;
+    await expectRejection(runPhaseSynthesizeConcepts(engine,{sourceId:'default',_chat:async()=>{
+      calls++;
+      const update=change==='private'?"frontmatter='{\"private\":true}'":change==='deleted'?'deleted_at=now()':"content_hash='changed'";
+      await engine.executeRaw("UPDATE pages SET "+update+" WHERE slug='notes/anchor'");
+      return result('不能使用已经失效的证据');
+    }}),'concept_evidence_conflict');
+    expect(calls).toBe(1);
+    expect(await engine.getPage('concepts/check-anchor')).toBeNull();
+  });
+}
+
+test('单库历史覆盖只承认未归档未删除的相邻页面，自环和私有资料不计为有效覆盖',async()=>{
+  const {readHistoryCoverage}=await import('../src/core/pmbrain-adapters/verified-origins');
+  await engine.executeRaw("INSERT INTO sources(id,name) VALUES ('coverage','资料'),('neighbors','关联')");
+  for(const slug of ['self','out','in','private','missing'])await seed('notes/'+slug,'note',{private:slug==='private'},'coverage');
+  await seed('notes/other','note',{},'neighbors');
+  await seed('notes/deleted','note',{},'neighbors');
+  await engine.addLinksBatch([['self','self'],['out','other'],['other','in'],['missing','deleted']].map(([from,to])=>({
+    from_slug:'notes/'+from,to_slug:'notes/'+to,from_source_id:from==='other'?'neighbors':'coverage',
+    to_source_id:to==='other'||to==='deleted'?'neighbors':'coverage',link_type:'mentions',link_source:'manual' as const,
+  })));
+  await engine.executeRaw("UPDATE pages SET deleted_at=now() WHERE slug='notes/deleted'");
+  expect((await readHistoryCoverage(engine,'coverage')).history_notes).toBe(2);
+  await engine.executeRaw("UPDATE sources SET archived=true WHERE id='neighbors'");
+  expect((await readHistoryCoverage(engine,'coverage')).history_notes).toBe(4);
+  await engine.executeRaw("UPDATE sources SET archived=true WHERE id='coverage'");
+  expect((await readHistoryCoverage(engine,'coverage')).history_notes).toBe(0);
+});

@@ -315,11 +315,12 @@ function orgType(type: string): boolean {
 export function rankCaptureCandidates(
   text: string,
   entities: CaptureEntityBrief[],
-  opts: { limit?: number; sourceId?: string } = {},
+  opts: { limit?: number; sourceId?: string; quotes?:readonly string[] } = {},
 ): CaptureEntityBrief[] {
   const cap = Math.min(100, Math.max(1, opts.limit ?? ENTITY_CAPTURE_CANDIDATE_LIMIT));
   const haystack = text.normalize('NFKC').toLowerCase();
   const preferred = opts.sourceId ?? '';
+  const verified = opts.quotes?.filter(quote => quote.trim() && text.includes(quote));
   const ranked = entities.flatMap(entity => {
     let score = 0;
     const surfaces = [entity.title, ...entity.aliases];
@@ -336,9 +337,10 @@ export function rankCaptureCandidates(
     }
     if (score <= 0) return [];
     const sameSource = preferred !== '' && entity.sourceId === preferred ? 1 : 0;
-    return [{ entity, score, sameSource }];
+    const cited=verified?.some(quote=>surfaces.some(name=>name.trim().length>=2 && quote.includes(name.trim())))?1:0;
+    return [{ entity, score, sameSource, cited }];
   });
-  ranked.sort((a, b) => b.score - a.score || b.sameSource - a.sameSource || a.entity.slug.localeCompare(b.entity.slug));
+  ranked.sort((a, b) => b.score - a.score || b.sameSource - a.sameSource || b.cited - a.cited || a.entity.slug.localeCompare(b.entity.slug));
   return ranked.slice(0, cap).map(item => item.entity);
 }
 

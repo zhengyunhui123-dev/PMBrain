@@ -37,7 +37,7 @@ test('身份问题留在当前实体，数据库、权限和丢锁仍然停止�
 
 test('实体目录没有变化时继续用已读名单', async () => {
   let calls = 0;
-  const engine = { async executeRaw<T>() { calls += 1; return [{ n: 1, same: 1 }] as T[]; } };
+  const engine = { async executeRaw<T>() { calls += 1; return [] as T[]; } };
   const loaded = [existing];
   const pages = await refreshIngestCandidates(engine, loaded, ['vault']);
   expect(pages).toBe(loaded);
@@ -51,29 +51,27 @@ test('本批刚写下的实体只补那一页，不把全部别名再读一遍',
   const engine = {
     async executeRaw<T>(query: string) {
       sql.push(query);
-      if (query.includes('AS same')) return [{ n: 2, same: 1 }] as T[];
-      if (query.includes('NOT (p.knowledge_revision')) return [created] as T[];
+      if (query.includes('FULL JOIN unnest')) return [created] as T[];
       throw new Error('不应重读全部实体');
     },
   };
   const pages = await refreshIngestCandidates(engine, [kept], ['vault', 'default']);
   expect(pages.map(page => page.slug)).toEqual(['projects/wiki', 'projects/new']);
-  expect(sql.some(query => query.includes('ORDER BY p.source_id, p.slug'))).toBe(false);
+  expect(sql).toHaveLength(1);
+  expect(pages[0]).toBe(kept);
 });
 
-test('有实体被删掉时才重新读取整本目录', async () => {
+test('实体被删掉时只移除对应位置，无需重读整本目录', async () => {
   const kept = { ...existing, knowledge_revision: '11111111-1111-4111-8111-111111111111' };
   const sql: string[] = [];
   const engine = {
     async executeRaw<T>(query: string) {
       sql.push(query);
-      if (query.includes('AS same')) return [{ n: 0, same: 0 }] as T[];
-      if (query.includes('NOT (p.knowledge_revision')) return [];
-      return [];
+      return [{ removed: 1 }] as T[];
     },
   };
   expect(await refreshIngestCandidates(engine, [kept], ['vault'])).toEqual([]);
-  expect(sql.some(query => query.includes('ORDER BY p.source_id, p.slug'))).toBe(true);
+  expect(sql).toHaveLength(1);
 });
 
 test('确认页面是否存在时不读取正文', async () => {

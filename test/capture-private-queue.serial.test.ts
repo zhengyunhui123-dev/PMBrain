@@ -109,3 +109,35 @@ test('子任务的执行锁被替换后会中止正在运行的处理', async ()
   expect((await queue.getJob(child.id))?.status).toBe('cancelled');
   expect((await queue.getJob(child.id))?.result).toBeNull();
 }, 10_000);
+
+test('指定任务持久化完成即交还控制权，默认模式仍排空队列',async()=>{
+  const queue = new MinionQueue(engine);
+  const name = 'owned-target';
+  const add = () => queue.add('subagent', {}, {queue:name,max_stalled:2}, {allowProtectedSubmit:true});
+  const first = await add();
+  const second = await add();
+  const handler = async()=>({ok:true});
+  await runSubagentsInline(engine,queue,name,undefined,handler,undefined,undefined,undefined,first.id);
+  expect((await queue.getJob(first.id))?.status).toBe('completed');
+  expect((await queue.getJob(second.id))?.status).toBe('waiting');
+  await runSubagentsInline(engine,queue,name,undefined,handler);
+  expect((await queue.getJob(second.id))?.status).toBe('completed');
+});
+
+test('Dream4 目标队列仅等待时不做恢复写入，有延迟任务仍先恢复', async () => {
+  const queue = new MinionQueue(engine);
+  const sweeps: string[] = [];
+  const promote = queue.promoteDelayed.bind(queue);
+  queue.promoteDelayed = async name => {
+    sweeps.push(name ?? '');
+    return promote(name);
+  };
+  for (const delayed of [false, true]) {
+    const name = 'target-recovery-' + delayed;
+    const target = await queue.add('subagent', {}, {queue:name,max_stalled:2}, {allowProtectedSubmit:true});
+    if (delayed) await queue.add('subagent', {}, {queue:name,delay:60000}, {allowProtectedSubmit:true});
+    await runSubagentsInline(engine,queue,name,undefined,async()=>({ok:true}),undefined,undefined,undefined,target.id);
+    expect((await queue.getJob(target.id))?.status).toBe('completed');
+    expect(sweeps.includes(name)).toBe(delayed);
+  }
+});

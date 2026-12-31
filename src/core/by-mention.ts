@@ -302,6 +302,8 @@ interface ScannedToken {
   length: number;     // original length (for span tracking)
 }
 
+const SCAN_RE = new RegExp(`${TOKEN_RE.source}|[${CJK_SLUG_CHARS}]`, 'gu');
+
 /**
  * Body-text tokenizer. Returns `[token, offset]` pairs.
  *
@@ -324,46 +326,11 @@ interface ScannedToken {
  */
 export function tokenizeForScan(text: string): ScannedToken[] {
   const out: ScannedToken[] = [];
-  TOKEN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-
-  // Collect word-run token spans first.
-  const wordSpans: Array<{ start: number; end: number }> = [];
-  while ((m = TOKEN_RE.exec(text)) !== null) {
-    wordSpans.push({ start: m.index, end: m.index + m[0].length });
-  }
-
-  // Walk character-by-character: emit word-run tokens at their start
-  // positions, then emit individual CJK characters for positions that fall
-  // outside every word-run span.
-  let spanIdx = 0;
-  for (let i = 0; i < text.length;) {
-    // Advance spanIdx past any spans that end before or at i.
-    while (spanIdx < wordSpans.length && wordSpans[spanIdx]!.end <= i) {
-      spanIdx++;
-    }
-
-    // If position i is inside a word-run span, emit the full token and jump
-    // past it.
-    if (spanIdx < wordSpans.length && i >= wordSpans[spanIdx]!.start && i < wordSpans[spanIdx]!.end) {
-      const span = wordSpans[spanIdx]!;
-      const token = text.slice(span.start, span.end);
-      out.push({ text: normalizeToken(token), offset: span.start, length: token.length });
-      i = span.end;
-      spanIdx++;
-      continue;
-    }
-
-    // CJK: emit as individual character token.
-    const cp = text.codePointAt(i) ?? 0;
-    const charLen = cp > 0xffff ? 2 : 1; // surrogate pair
-    const charStr = text.slice(i, i + charLen);
-    if (isCJKChar(charStr)) {
-      out.push({ text: normalizeToken(charStr), offset: i, length: charLen });
-      i += charLen;
-    } else {
-      i++;
-    }
+  SCAN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SCAN_RE.exec(text)) !== null) {
+    const token = match[0];
+    out.push({ text: normalizeToken(token), offset: match.index, length: token.length });
   }
   return out;
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { WorkbenchCitation, WorkbenchConversation, WorkbenchMemory, WorkbenchMessage, WorkbenchModel, WorkbenchTask, WorkbenchToolCall } from '../../../shared/workbench';
 import { advanceStoredReads, attachmentRead, enrichAttachments, historicalImageReadIds, incomingAttachments, namedAttachmentSupplement, resolveListedAttachments, summarySource, modelReadsPdfNatively, taskRecognizedSupplement, taskVisualAttachments } from './attachments';
-import { contextBudget, knowledgeReserve, planContext,conversationCitations,referenceProjection } from './context';
+import { contextBudget, knowledgeReserve, planContext,conversationCitations,projectReferences } from './context';
 import { WorkbenchStore } from './store';
 import { compressTranscript, contextFailure,requestOutputTokens } from './context-runtime';
 import type {ChatRequestEvent} from '../../core/ai/chat-request-runtime';
@@ -588,7 +588,7 @@ export class WorkbenchService {
             const summaryModel = assistant.context.summaryModel;
             const summarizerModel = summaryModel && this.models().some(item => item.id === summaryModel) ? summaryModel : model;
             try {
-              const compressed = await compressOlder(summarizerModel, prior, pending.map(message=>referenceProjection(message,priorCitations)), session.signal, summarizer, this.models().find(item => item.id === summarizerModel)?.contextWindow);
+              const compressed = await compressOlder(summarizerModel, prior, projectReferences(pending, priorCitations), session.signal, summarizer, this.models().find(item => item.id === summarizerModel)?.contextWindow);
               if (abort.signal.aborted) return;
               summary = compressed;
               conversation.summary = summary;
@@ -605,13 +605,14 @@ export class WorkbenchService {
         }
         for (let attempt = 0; attempt < conversation.messages.length && !compressionMiss; attempt++) {
           const planned = planContext(conversation.messages, assistant.context, { ...contextOptions, summary });
-          const extra = planned.older.filter(message => !older.some(item => item.id === message.id));
+          const previousIds = new Set(older.map(item => item.id));
+          const extra = planned.older.filter(message => !previousIds.has(message.id));
           recent = planned.recent;
           if (!extra.length) break;
           const summaryModel = assistant.context.summaryModel;
           const summarizerModel = summaryModel && this.models().some(item => item.id === summaryModel) ? summaryModel : model;
           try {
-            summary = await compressOlder(summarizerModel, summary ?? '', extra.map(message=>referenceProjection(message,priorCitations)), session.signal, summarizer, this.models().find(item => item.id === summarizerModel)?.contextWindow);
+            summary = await compressOlder(summarizerModel, summary ?? '', projectReferences(extra, priorCitations), session.signal, summarizer, this.models().find(item => item.id === summarizerModel)?.contextWindow);
           } catch (error) {
             if (compressionStopped(error)) { if (abort.signal.aborted) return; throw error; }
             compressionMiss = true;

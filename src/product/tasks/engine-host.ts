@@ -6,7 +6,7 @@ import { stat } from 'node:fs/promises';
 import { withPgliteSavepoints } from '../database/savepoints';
 import type { SyncFileInput } from './types.ts';
 import { validateSyncFileSnapshot, syncFileManifest, syncFileManifestKey } from './sync-file-queue.ts';
-import {readDocumentChunkManifest} from '../../core/document/chunk-manifest.ts';
+import { readSyncPageManifest } from '../../core/document/chunk-manifest.ts';
 import { withSqlCancellation } from './sql-cancellation.ts';
 import { TaskResourceGuard, assertImportFileSize } from './resource-guard.ts';
 import { leaseRenewal } from '../database/lease-renewal.ts';
@@ -205,8 +205,8 @@ export class TaskEngineHost {
       if (args[0] === true && scope.transactional) await this.validateFile();
       const receipt = this.receipts.get(scopeId!);
       if (args[0] === true && scope.transactional && receipt?.pageHash && this.saveFileReceipt) {
-        const [page]=await scope.engine.executeRaw<{id:number}>('SELECT id FROM pages WHERE slug=$1 AND source_id=$2',[receipt.slug,receipt.sourceId]);
-        const manifest=await readDocumentChunkManifest(scope.engine,page.id);
+        const manifest = await readSyncPageManifest(scope.engine, receipt.slug, receipt.sourceId);
+        if (!manifest || manifest.content_hash !== receipt.pageHash) throw new Error('页面在处理期间已改变，无法保存导入回执');
         receipt.chunks=manifest.chunks;receipt.chunkHash=manifest.chunk_hash;
         if(this.syncFile)await (scope.engine as BrainEngine).setConfig(syncFileManifestKey(this.syncFile),JSON.stringify(syncFileManifest(this.syncFile,receipt.slug,receipt.pageHash,receipt.chunks,false,receipt.chunkHash)));
         if(this.syncFile&&this.syncFileIsGitRepository&&!this.skipUnchangedGitRecords)await recordSyncedGitFile(scope.engine,this.auditJobId,receipt.sourceId,{path:this.syncFile.relativePath,hash:this.syncFile.hash});

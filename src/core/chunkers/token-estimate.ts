@@ -84,9 +84,12 @@ const CJK_CHARS_G = new RegExp(`[${CJK_SLUG_CHARS}]`, 'g');
  * measured divergence class — estimate higher.
  */
 export function estimateEmbedTokens(text: string): number {
-  const cjk = (text.match(CJK_CHARS_G) || []).length;
-  if (cjk === 0) return estimateTokens(text);
-  return Math.max(estimateTokens(text), weightedTokens(text, cjk));
+  return Math.max(estimateTokens(text), embedTokenFloor(text));
+}
+
+export function embedTokenFloor(text: string): number {
+  const cjk = text.match(CJK_CHARS_G)?.length ?? 0;
+  return cjk ? weightedTokens(text, cjk) : 0;
 }
 
 /** The per-char-class overestimate half of estimateEmbedTokens. Linear (two

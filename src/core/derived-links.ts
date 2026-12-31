@@ -83,7 +83,7 @@ export async function replaceDerivedLinks(
     await lockRelationPages(tx, [{ sourceId: origin.sourceId, slug: origin.slug }, ...rows.flatMap(row => [
       { sourceId: row.from_source_id!, slug: row.from_slug }, { sourceId: row.to_source_id!, slug: row.to_slug },
     ]),...(opts.expectedEndpoints??[])]);
-    const snapshot = await readRelationSnapshot(tx, origin.slug, origin.sourceId);
+    const snapshot = await readRelationSnapshot(tx, origin.slug, origin.sourceId, true);
     assertPageRevision(snapshot, { expectedRevision: origin.expectedRevision });
     if (!snapshot || snapshot.sourceIncarnation !== origin.sourceIncarnation || snapshot.page.deleted_at) {
       throw new Error('Derived link origin changed or was deleted');
@@ -95,11 +95,11 @@ export async function replaceDerivedLinks(
         AND origin_page_id IS NULL AND (from_page_id=$1 OR to_page_id=$1) LIMIT 1`, [id]);
       if (ambiguous.length) throw new DerivedLinkRepairRequiredError();
     }
-    const missing = await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')
+    const missing = rows.length ? await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')
       AS v(from_slug text, to_slug text, from_source_id text, to_source_id text)
       LEFT JOIN pages f ON f.slug=v.from_slug AND f.source_id=v.from_source_id AND f.deleted_at IS NULL
       LEFT JOIN pages t ON t.slug=v.to_slug AND t.source_id=v.to_source_id AND t.deleted_at IS NULL
-      WHERE f.id IS NULL OR t.id IS NULL LIMIT 1`, [], [{ rows }]);
+      WHERE f.id IS NULL OR t.id IS NULL LIMIT 1`, [], [{ rows }]) : [];
     if (missing.length) throw new DerivedLinkEndpointChangedError('A derived link endpoint changed or was deleted');
     if (opts.expectedEndpoints?.length) {
       const changed = await executeRawJsonb(tx, `SELECT 1 FROM jsonb_to_recordset(($1::jsonb)->'rows')
@@ -131,8 +131,10 @@ export async function replaceDerivedLinks(
         FROM links l JOIN pages f ON f.id=l.from_page_id JOIN pages t ON t.id=l.to_page_id
         LEFT JOIN pages o ON o.id=l.origin_page_id
         WHERE (l.link_source=ANY($2::text[]) OR ($3::boolean AND l.link_source IS NULL))
+          AND NOT ($4::boolean AND l.link_source IS NOT DISTINCT FROM 'frontmatter' AND l.origin_field IS NOT DISTINCT FROM 'source_slug'
+            AND l.link_type IN ('derives_from','evidence_of'))
           AND (l.origin_page_id=$1 OR (l.origin_page_id IS NULL AND l.from_page_id=$1
-            AND (l.link_source IN ('markdown','wikilink-resolved') OR l.link_source IS NULL)))`, [id, producers, opts.includeLegacyNullProducer !== false]);
+            AND (l.link_source IN ('markdown','wikilink-resolved') OR l.link_source IS NULL)))`, [id, producers, opts.includeLegacyNullProducer !== false,snapshot.page.type==='atom']);
       const identity = (row: Pick<LinkBatchInput, 'from_source_id' | 'from_slug' | 'to_source_id' | 'to_slug' | 'link_type'>
         & { link_source?: string | null; origin_slug?: string | null }) => JSON.stringify([row.from_source_id, row.from_slug,
         row.to_source_id, row.to_slug, row.link_type ?? '', row.link_source ?? 'markdown', row.origin_slug ?? null]);
@@ -157,8 +159,10 @@ export async function replaceDerivedLinks(
       return { created, removed: obsolete.length };
     }
     const removed = await tx.executeRaw(`DELETE FROM links WHERE link_source=ANY($2::text[])
+      AND NOT ($3::boolean AND link_source='frontmatter' AND origin_field IS NOT DISTINCT FROM 'source_slug'
+        AND link_type IN ('derives_from','evidence_of'))
       AND (origin_page_id=$1 OR (origin_page_id IS NULL AND from_page_id=$1
-        AND link_source IN ('markdown','wikilink-resolved'))) RETURNING id`, [id, producers]);
+        AND link_source IN ('markdown','wikilink-resolved'))) RETURNING id`, [id, producers,snapshot.page.type==='atom']);
     const created = await tx.addLinksBatch(rows, { auditSite: 'addLinksBatch' });
     if (created !== rows.length) throw new Error('Derived link replacement did not persist every candidate');
     return { created, removed: removed.length };

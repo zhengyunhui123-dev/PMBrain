@@ -7,9 +7,10 @@ import { PostgresEngine } from '../src/core/postgres-engine';
 import type { BrainEngine } from '../src/core/engine';
 import { assertSafeE2eDatabaseUrl } from './helpers/db-guard';
 import { selectEntityCaptureCandidates } from '../src/core/cycle/capture-entities';
-import { pendingCaptureCandidates, publishCaptureManifest } from '../src/core/pmbrain-adapters/entity-capture-manifest';
+import { pendingCaptureCandidates, publishCaptureManifest, publishCaptureManifests } from '../src/core/pmbrain-adapters/entity-capture-manifest';
 import {resetPgliteState} from './helpers/reset-pglite.ts';
 import {createHash} from 'node:crypto';
+import {expectRejection} from './helpers/await-rejection.ts';
 
 const previous = process.env.PMBRAIN_HOME;
 const home = mkdtempSync(join(tmpdir(), 'pmbrain-capture-manifest-'));
@@ -91,3 +92,40 @@ test('候选用稳定游标分页，不重复或漏掉同时间更新的页面',
   expect(seen.length).toBeGreaterThanOrEqual(8);
   expect(new Set(seen).size).toBe(seen.length);
 });
+
+test('Dream2 统一实体回执：共享目标、多批历史资料、版本变化精准失效',async()=>{
+  const sourceId='dream2-receipts';
+  const count=process.env.PMBRAIN_DREAM_BENCH==='1'?320:65;
+  await engine.executeRaw('INSERT INTO sources(id,name) VALUES ($1,$1)',[sourceId]);
+  await engine.executeRaw(`INSERT INTO pages(source_id,slug,title,type,compiled_truth)
+    SELECT $1,'notes/d-'||i,'隔离笔记'||i,'note',repeat('实体回执验证资料',10) FROM generate_series(1,$2::int) i`,[sourceId,count]);
+  const target=await engine.putPage('projects/shared',{type:'project',title:'隔离项目',compiled_truth:'有原文证据的事实'},{sourceId});
+  const pages=await selectEntityCaptureCandidates(engine,sourceId,{metadataOnly:true});
+  expect(pages.length).toBe(count);
+  const options={model:'test:local',contract:'isolated',proofs:[{id:target.id,title:target.title,type:target.type,aliases:'[]',lines:[createHash('sha256').update(target.compiled_truth).digest('hex')],revision:''}]};
+  const entries=pages.map((page,i)=>({page,entities:i%2?[{slug:target.slug,sourceId}]:[],chunks:1,options}));
+  const start=performance.now();
+  const batches:number[]=[];
+  expect(await publishCaptureManifests(engine,entries,{yieldDuringPhase:async()=>{batches.push(1);}})).toBe(count);
+  expect(batches.length).toBeGreaterThanOrEqual(Math.ceil(count/32)-1);
+  const published=performance.now();
+  expect(await pendingCaptureCandidates(engine,pages,options)).toEqual([]);
+  const verified=performance.now();
+  console.log('DREAM2_RECEIPTS',JSON.stringify({count,publishMs:Math.round(published-start),verifyMs:Math.round(verified-published)}));
+  const rejected=entries.map((item,i)=>i%4===0?{...item,page:{...item.page,revision:'0'}}:i%4===1?{...item,entities:[{slug:target.slug,sourceId:'default'}]}:item);
+  expect(await publishCaptureManifests(engine,rejected)).toBe(entries.filter((_,i)=>i%4>1).length);
+  const controller=new AbortController();
+  let yielded=0;
+  const newOptions={...options,contract:'isolated:changed'};
+  await expectRejection(publishCaptureManifests(engine,entries.map(item=>({...item,options:newOptions})),{signal:controller.signal,yieldDuringPhase:async()=>{
+    yielded++;
+    controller.abort(new Error('test stop between batches'));
+  }}),'test stop between batches');
+  expect(yielded).toBe(1);
+  const unfinished=await pendingCaptureCandidates(engine,pages,newOptions);
+  expect(unfinished.map(item=>item.slug)).toEqual(pages.slice(32).map(item=>item.slug));
+  expect((await pendingCaptureCandidates(engine,pages,options)).map(item=>item.slug)).toEqual(pages.slice(0,32).map(item=>item.slug));
+  expect(await publishCaptureManifests(engine,entries.slice(0,32))).toBe(32);
+  await engine.putPage(target.slug,{type:'project',title:target.title,compiled_truth:'已删除旧事实'},{sourceId});
+  expect((await pendingCaptureCandidates(engine,pages,options)).map(p=>p.slug)).toEqual(pages.filter((_,i)=>i%2).map(p=>p.slug));
+},120000);

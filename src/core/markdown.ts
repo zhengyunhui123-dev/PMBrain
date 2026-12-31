@@ -212,7 +212,7 @@ function collectValidationErrors(
     });
     return;
   }
-  if (headingBeforeClose >= 0 && headingBeforeClose < closeLine) {
+  if (ctx.yamlParseError && headingBeforeClose >= 0 && headingBeforeClose < closeLine) {
     errors.push({
       code: 'MISSING_CLOSE',
       message: `Heading at line ${headingBeforeClose + 1} found inside frontmatter zone (closing --- comes after)`,
@@ -625,6 +625,10 @@ export function serializePageToMarkdown(
     ...((page.frontmatter ?? {}) as Record<string, unknown>),
     ...(opts.frontmatterOverrides ?? {}),
   };
+  if (frontmatter.created == null && (frontmatter.dream_generated === true || ['put_page','mcp:put_page'].includes(String(frontmatter.ingested_via)))) {
+    const created = page.created_at == null ? null : new Date(page.created_at);
+    if (created && Number.isFinite(created.getTime())) frontmatter.created = created.toISOString();
+  }
   return serializeMarkdown(
     frontmatter,
     page.compiled_truth ?? '',

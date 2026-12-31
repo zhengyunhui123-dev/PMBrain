@@ -143,16 +143,6 @@ async function fetchCodePages(
   return rows;
 }
 
-async function countCodePages(engine: BrainEngine, sourceId: string | undefined): Promise<number> {
-  const sourceClause = sourceId ? `AND p.source_id = '${sourceId.replace(/'/g, "''")}'` : '';
-  const rows = await engine.executeRaw<{ n: string | number }>(
-    `SELECT COUNT(*)::text AS n FROM pages p WHERE p.type = 'code' ${sourceClause}`,
-  );
-  if (rows.length === 0) return 0;
-  const raw = rows[0]!.n;
-  return typeof raw === 'string' ? parseInt(raw, 10) : raw;
-}
-
 /**
  * Estimate total embedding cost for a reindex. Walks every code page's
  * compiled_truth and sums tokens. Conservative: does not try to detect

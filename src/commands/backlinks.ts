@@ -116,7 +116,7 @@ export function insertBacklinkEntry(content: string, bodyStart: number, entry: s
 export const insertTimelineEntry = insertBacklinkEntry;
 
 /** Scan a brain directory for back-link gaps */
-function collectBacklinkPages(brainDir:string,ignoreMissing=false):{path:string;relPath:string}[]{
+function collectBacklinkPages(brainDir:string,ignoreMissing=false,deepCheck=false):{path:string;relPath:string}[]{
   const allPages: { path: string; relPath: string }[] = [];
   function walk(dir: string) {
     let entries: string[];
@@ -128,7 +128,7 @@ function collectBacklinkPages(brainDir:string,ignoreMissing=false):{path:string;
       const info = lstatSync(full, { throwIfNoEntry: !ignoreMissing });
       if (!info) continue;
       if (info.isDirectory()) {
-        walk(full);
+        if (!deepCheck || entry.toLowerCase() !== 'node_modules') walk(full);
       } else if (entry.endsWith('.md') && !entry.startsWith('_')) {
         const relPath = relative(brainDir, full).replace(/\\/g, '/');
         allPages.push({ path: full, relPath });
@@ -188,6 +188,7 @@ export function findBacklinkGaps(brainDir: string): BacklinkGap[] {
 }
 
 export interface BacklinkScanOptions {
+  deepCheck?: boolean;
   signal?:AbortSignal;
   syncCutoffAt?: number;
   cacheBytes?:number;
@@ -197,7 +198,7 @@ export interface BacklinkScanOptions {
 export async function findBacklinkGapsBounded(brainDir:string,options:BacklinkScanOptions={}):Promise<BacklinkGap[]>{
   options.signal?.throwIfAborted();
   const cutoff = options.syncCutoffAt;
-  const pages=collectBacklinkPages(brainDir,cutoff!==undefined);
+  const pages=collectBacklinkPages(brainDir,cutoff!==undefined,options.deepCheck);
   const paths=new Map(pages.map(page=>[page.relPath.replace('.md',''),page.path]));
   const cache=new BacklinkBodyCache(Math.max(0,options.cacheBytes??8*1024**2));
   const gaps:BacklinkGap[]=[];
@@ -274,6 +275,7 @@ export function fixBacklinkGaps(brainDir: string, gaps: BacklinkGap[], dryRun: b
 }
 
 export interface BacklinksOpts {
+  deepCheck?: boolean;
   signal?:AbortSignal;
   syncCutoffAt?: number;
   action: 'check' | 'fix';
@@ -309,7 +311,7 @@ export async function runBacklinksCore(opts: BacklinksOpts): Promise<BacklinksRe
   const stopHb = startHeartbeat(progress, 'walking pages for missing back-links…');
   let gaps: BacklinkGap[];
   try {
-    gaps = await findBacklinkGapsBounded(opts.dir,{signal:opts.signal,syncCutoffAt:opts.syncCutoffAt});
+    gaps = await findBacklinkGapsBounded(opts.dir,{signal:opts.signal,syncCutoffAt:opts.syncCutoffAt,deepCheck:opts.deepCheck});
   } finally {
     stopHb();
     progress.finish();

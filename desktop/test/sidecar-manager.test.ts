@@ -541,3 +541,49 @@ describe('desktop sidecar manager', () => {
   });
 
 });
+
+test('监听通知只唤醒本轮健康检查，503 不能提前就绪', async () => {
+  let requests = 0;
+  const server = createServer((_, response) => {
+    response.writeHead(++requests === 1 ? 503 : 200).end();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = (server.address() as {port:number}).port;
+    const manager = new SidecarManager({packaged:false,appPath:'',resourcesPath:'',port,bootstrapToken:'isolated',clientVersion:'1',logger,healthTimeoutMs:350});
+    const child = Object.assign(new EventEmitter(), {exitCode:null, stderr:new EventEmitter()});
+    const state = manager as any;
+    state.child = child;
+    const pending = state.waitUntilHealthy();
+    setTimeout(() => {
+      state.recentStderr = 'PMBrain MCP Server v1';
+      child.stderr.emit('data', 'v1');
+    }, 50);
+    await pending;
+    expect(requests).toBe(2);
+    expect(child.stderr.listenerCount('data')).toBe(0);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('向量预检仅在指定交接退出时复核一次，其他退出码和停止请求不启动修复', async () => {
+  const {SidecarExitedBeforeHealthyError} = await import('../../src/core/pglite-errors.ts');
+  const {EMBEDDING_PREFLIGHT_EXIT} = await import('../../shared/desktop-preflight.ts');
+  for (const code of [0,1,EMBEDDING_PREFLIGHT_EXIT-1,EMBEDDING_PREFLIGHT_EXIT,EMBEDDING_PREFLIGHT_EXIT+1]) {
+    for (const stop of [false,true]) {
+      let checks=0, starts=0;
+      const manager = new SidecarManager({packaged:false,appPath:'',resourcesPath:'',port:3131,bootstrapToken:'isolated',clientVersion:'1',logger,
+        reconcileEmbedding:async()=>{checks++; if(stop) state.stopping=true;}});
+      const state=manager as any;
+      state.spawnProcess=()=>{starts++};
+      state.issueMagicLink=async()=>'ready';
+      state.waitUntilHealthy=async()=>{if(starts===1)throw new SidecarExitedBeforeHealthyError({message:'test',exitCode:code})};
+      if(code===EMBEDDING_PREFLIGHT_EXIT&&!stop)await expect(manager.start()).resolves.toBe('ready');
+      else await expect(manager.start()).rejects.toThrow();
+      expect(checks).toBe(Number(code===EMBEDDING_PREFLIGHT_EXIT));
+      expect(starts).toBe(1+Number(code===EMBEDDING_PREFLIGHT_EXIT&&!stop));
+    }
+  }
+});

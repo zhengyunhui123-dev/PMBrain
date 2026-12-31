@@ -70,7 +70,7 @@ export function captureBatchTool(put: ToolDef, context: EntityIngestContext, che
       const state:State={version:1,payload_hash:hash,completed:previous?.completed??{},pending:previous?.pending??{},failed:previous?.failed??{}};
       const {captureReceiptProof,reuseCaptureReceipt}=await import('./entity-capture-receipts.ts');
       const sourceIds=[context.sourceId,'default'];
-      let candidates=await loadIngestCandidates(ctx.engine,sourceIds);
+      let candidates: EntityIngestContext['candidatePages'];
       const persist=async(tx:BrainEngine,completedPatch:Record<string,Step>)=>{
         await assertCaptureLease(tx,ctx.jobId,ctx.executionToken,ctx.signal);
         const updated=await tx.executeRaw(`UPDATE subagent_tool_executions SET output=jsonb_build_object('version',1,'payload_hash',$3::text,
@@ -79,20 +79,30 @@ export function captureBatchTool(put: ToolDef, context: EntityIngestContext, che
           [ctx.jobId,ctx.toolUseId,hash,JSON.stringify(completedPatch),JSON.stringify(state.pending),JSON.stringify(state.failed)]);
         if(updated.length!==1)throw new UnrecoverableError('ingest batch commit receipt lost its execution identity');
       };
+      const verifyCompleted = async (kind: 'batch' | 'timeline') => {
+        const steps = Object.entries(state.completed).filter(([key]) => key.startsWith('timeline:') === (kind === 'timeline'));
+        for (let offset = 0; offset < steps.length; offset += 16) {
+          const proofs = steps.slice(offset, offset + 16).flatMap(([, step]) => {
+            if (!Array.isArray(step.proof) || step.proof.length !== 1 ||
+                identity(String(step.output.slug)) !== `${step.proof[0].sourceId}:${step.proof[0].slug}`) {
+              throw new UnrecoverableError('ingest revision conflict; committed entity proof missing or mismatched');
+            }
+            return step.proof;
+          });
+          const reused = await withCaptureWrite(ctx.engine, ctx.signal, async () => {
+            await assertCaptureLease(ctx.engine, ctx.jobId, ctx.executionToken, ctx.signal);
+            return reuseCaptureReceipt(ctx.engine, context, { capture_proof: proofs });
+          });
+          if (!reused) throw new UnrecoverableError(`ingest revision conflict; an already committed ${kind} entity changed`);
+        }
+      };
       try{
-      context.candidatePages=candidates;
+      await verifyCompleted('batch');
       for(const [index,entity] of input.entities.entries()){
         ctx.signal?.throwIfAborted();
         const key=String(index);
         if(state.pending[key]||state.failed[key])continue;
-        const stored=state.completed[key];
-        if(stored){
-          const reference=String(stored.output.slug),colon=reference.indexOf(':');
-          const sourceId=colon<0?context.sourceId:reference.slice(0,colon),slug=colon<0?reference:reference.slice(colon+1);
-          const reused=await withCaptureWrite(ctx.engine,ctx.signal,()=>reuseCaptureReceipt(ctx.engine,context,{capture_proof:stored.proof,ingest_entities:[{sourceId,slug}]}));
-          if(!reused)throw new UnrecoverableError('ingest revision conflict; an already committed batch entity changed');
-          continue;
-        }
+        if(state.completed[key])continue;
         const record=async(tx:BrainEngine,value:unknown)=>{
           const output=value as Record<string,unknown>;
           if(output.status==='merge_required')throw new UnrecoverableError('ingest pending entity merge');
@@ -104,7 +114,9 @@ export function captureBatchTool(put: ToolDef, context: EntityIngestContext, che
         };
         try{
           await assertCaptureLease(ctx.engine,ctx.jobId,ctx.executionToken,ctx.signal);
-          candidates=await refreshIngestCandidates(ctx.engine,candidates,sourceIds);
+          candidates = candidates
+            ? await refreshIngestCandidates(ctx.engine, candidates, sourceIds)
+            : await loadIngestCandidates(ctx.engine, sourceIds);
           context.candidatePages=candidates;
           const colon=entity.slug.indexOf(':');
           const sourceId=colon<0?context.sourceId:entity.slug.slice(0,colon);
@@ -140,17 +152,11 @@ export function captureBatchTool(put: ToolDef, context: EntityIngestContext, che
           await ctx.engine.transaction(tx=>persist(tx,{}));
         }finally{delete context.confirmedVariant;}
       }
+      await verifyCompleted('timeline');
       for(const [index,entry] of (input.timeline_entries??[]).entries()){
         ctx.signal?.throwIfAborted();
         const key=`timeline:${index}`;
-        const stored=state.completed[key];
-        if(stored){
-          const reference=String(stored.output.slug),colon=reference.indexOf(':');
-          const sourceId=colon<0?context.sourceId:reference.slice(0,colon),slug=colon<0?reference:reference.slice(colon+1);
-          const reused=await withCaptureWrite(ctx.engine,ctx.signal,()=>reuseCaptureReceipt(ctx.engine,context,{capture_proof:stored.proof,ingest_entities:[{sourceId,slug}]}));
-          if(!reused)throw new UnrecoverableError('ingest revision conflict; an already committed timeline entity changed');
-          continue;
-        }
+        if(state.completed[key])continue;
         const record=async(tx:BrainEngine,value:unknown)=>{
           const output=value as Record<string,unknown>,reference=String(output.slug??entry.slug),colon=reference.indexOf(':');
           const sourceId=colon<0?context.sourceId:reference.slice(0,colon),slug=colon<0?reference:reference.slice(colon+1);

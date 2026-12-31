@@ -30,13 +30,19 @@ export async function runSubagentsInline(
   lockMs = INLINE_LOCK_MS,
   signal?: AbortSignal,
   onProgress?:(progress:Record<string,unknown>)=>void,
+  untilJobId?:number,
 ): Promise<void> {
   while (true) {
     throwIfAborted(signal, '[dream] inline drain');
-    await queue.promoteDelayed(queueName);
-    await queue.handleStalled([], queueName);
-    await queue.handleTimeouts(queueName);
-    await queue.handleWallClockTimeouts(lockMs, queueName);
+    const needsRecovery = untilJobId === undefined || (await engine.executeRaw(
+      `SELECT 1 FROM minion_jobs WHERE queue=$1 AND status IN ('delayed','active') LIMIT 1`, [queueName],
+    )).length > 0;
+    if (needsRecovery) {
+      await queue.promoteDelayed(queueName);
+      await queue.handleStalled([], queueName);
+      await queue.handleTimeouts(queueName);
+      await queue.handleWallClockTimeouts(lockMs, queueName);
+    }
 
     const lockToken = randomUUID();
     const job = await queue.claim(lockToken, lockMs, queueName, ['subagent']);
@@ -136,13 +142,14 @@ export async function runSubagentsInline(
       }) : undefined;
       const result = await (stopped ? Promise.race([handler(context), stopped]) : handler(context));
       context.signal.throwIfAborted();
-      await queue.completeJob(
+      const completed=await queue.completeJob(
         job.id,
         lockToken,
         result != null
           ? (typeof result === 'object' ? result as Record<string, unknown> : { value: result })
           : undefined,
       );
+      if(untilJobId!==undefined && completed?.id===untilJobId && completed.status==='completed')return;
     } catch (error) {
       if(error instanceof BudgetExhausted)throw error;
       if (abort.signal.reason?.message === 'lock-renewal-failed') {

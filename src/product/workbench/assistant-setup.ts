@@ -25,6 +25,9 @@ export function assistantSetupAction(conversation: WorkbenchConversation, user: 
   const position = conversation.messages.findIndex(message => message.id === user.id);
   const previous = conversation.messages[position - 1];
   const reviewedReply = retry ? conversation.revisions?.at(-1)?.messages.at(-1) : previous;
+  const legacy = conversation.pending;
+  const legacyFailure = legacy?.kind === 'assistant-create' && !legacy.draftId && reviewedReply?.status === 'error'
+    && reviewedReply.createdAt >= legacy.createdAt && reviewedReply.toolCalls?.some(call => call.name === 'assistant_create' && call.status === 'error');
   const reviewing = !!pending?.reviewMessageId && reviewedReply?.id === pending.reviewMessageId && reviewedReply.status === 'complete';
   const priorAttempt = retry && pending?.confirmedMessageId === user.id;
   const previousAttemptFailed = previous?.status === 'error' && !!pending?.confirmedMessageId && pending.confirmedMessageId === conversation.messages[position - 2]?.id;
@@ -32,10 +35,10 @@ export function assistantSetupAction(conversation: WorkbenchConversation, user: 
   if (pending?.draft && (priorAttempt || approved && (reviewing || standaloneCreate.test(normalized) && previousAttemptFailed))) return 'confirm';
   if (approved) {
     if (retry && conversation.usedConfirm && !pending && conversation.revisions?.at(-1)?.messages.some(message => message.toolCalls?.some(call => call.name === 'assistant_create' && call.status === 'complete'))) return 'already';
-    if (pending && !pending.draftId && previous?.role === 'assistant') return 'recover';
+    if ((pending && !pending.draftId && standaloneCreate.test(normalized)) || legacyFailure) return 'recover';
     if (reviewing && !pending?.draft) return 'missing';
     if (conversation.usedConfirm && previous?.toolCalls?.some(call => call.name === 'assistant_create' && call.status === 'complete')) return 'already';
-    if (standaloneCreate.test(normalized)) return 'missing';
+    if (pending && standaloneCreate.test(normalized)) return 'missing';
   }
   if (proposesAssistant(normalized) && !/怎么创建|如何创建|创建助手的方法|创建助手的步骤/.test(normalized)) {
     const direct = /^(?:请|现在|那就)?(?:确认创建|直接创建|就按这个创建|按这个创建|同意创建|开始创建|现在就创建)/.test(normalized) && readyToCreateAssistant(user.text);

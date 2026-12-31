@@ -2,6 +2,7 @@ import { appendFile, mkdir, readFile, rm } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
+import { loadSyncFailures } from '../../core/sync-failure-ledger.ts';
 import { isAfterSyncCutoff } from '../../core/sync-file-runtime.ts';
 import type { SyncFileInput, MaintenanceCheckpoint } from './types';
 import type { MaintenanceRoundProgress } from '../../../shared/maintenance-progress';
@@ -14,7 +15,8 @@ const LOG_BATCH = 32;
 
 type ScanLogLine =
   | { type: 'plan'; sourceId: string; root: string; paths: string[] }
-  | { type: 'file'; sourceId: string; unchanged: boolean; file: SyncFileInput }
+  | { type: 'file'; sourceId: string; unchanged: true; file: Pick<SyncFileInput,'path'> }
+  | { type: 'file'; sourceId: string; unchanged: false; file: SyncFileInput }
   | { type: 'nextRound'; sourceId: string; path: string };
 
 export class QuickSyncPlan {
@@ -59,9 +61,15 @@ export class QuickSyncPlan {
   stored(sourceRoot: string, relativePath: string) {
     return this.fingerprints.get(this.sourceId)?.get(quickScanManifestKey(this.sourceId, sourceRoot, relativePath));
   }
-  async loadFingerprints(engine: BrainEngine, sourceRoot: string, root: string, paths: readonly string[]) {
+  async loadFingerprints(engine: BrainEngine, sourceRoot: string, root: string, paths: readonly string[], ocrModel?: string | null) {
     if (this.fingerprints.has(this.sourceId)) return;
-    this.fingerprints.set(this.sourceId, await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths));
+    const fingerprints = await loadQuickScanFingerprints(engine, this.sourceId, sourceRoot, root, paths, ocrModel);
+    for (const row of loadSyncFailures()) {
+      if (row.source_id === this.sourceId && row.state !== 'acknowledged') {
+        fingerprints.delete(quickScanManifestKey(this.sourceId, sourceRoot, row.path));
+      }
+    }
+    this.fingerprints.set(this.sourceId, fingerprints);
   }
   noteRefresh(sourceRoot: string, relativePath: string, size: number, mtimeMs: number, ctimeMs?: number) {
     const key = quickScanManifestKey(this.sourceId, sourceRoot, relativePath);
@@ -122,7 +130,10 @@ export class QuickSyncPlan {
     if (!this.markChecked(this.sourceId, file.path)) return;
     if (unchanged) plan.unchanged++;
     else plan.entries.push({ ...file, scanValidated: true });
-    this.logBuffer.push(JSON.stringify({ type: 'file', sourceId: this.sourceId, unchanged, file: unchanged ? file : plan.entries.at(-1)! } satisfies ScanLogLine));
+    const line: ScanLogLine = unchanged
+      ? { type: 'file', sourceId: this.sourceId, unchanged: true, file: { path: file.path } }
+      : { type: 'file', sourceId: this.sourceId, unchanged: false, file: plan.entries.at(-1)! };
+    this.logBuffer.push(JSON.stringify(line));
     if (this.logBuffer.length >= LOG_BATCH) await this.flushLog();
     this.notify(this.scan(false));
   }

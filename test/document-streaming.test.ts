@@ -91,3 +91,20 @@ test('Office识图逐图检查累计正文，额度不足不再请求后续图�
   await expect(parseDocument(path,{runtime,ocrPage:async()=>{calls++;return {status:'success',text:'X'.repeat(5*1024**2),model:'fixture'};}})).rejects.toThrow('解析正文超过本机处理额度');
   expect(calls).toBe(2);
 });
+
+test('Office 补识图只处理回执所列图片，按名称排序并拒绝缺失或无效项',async()=>{
+  const {appendOoxmlImageOcr}=await import('../src/core/document/ooxml-image-ocr');
+  const path=join(root,'retry.docx'),zip=new JSZip();
+  const names=['word/media/b.png','word/media/a.JPG','word/media/c.png','word/media/x.txt','ppt/media/a.png','word/media/folder.png/'];
+  for(const name of names)zip.file(name,'fixture');
+  writeFileSync(path,await zip.generateAsync({type:'nodebuffer'}));
+  const retry=(ocrItems:string[])=>appendOoxmlImageOcr(path,{
+    title:'retry',format:'docx',sections:[],
+    metadata:{parser:'docx',structured:true,local:true,imageCount:0,tableCount:0,ocrUsed:false}
+  },{deferOcr:true,ocrItems});
+  const result=await retry([names[0]!,names[1]!,names[0]!]);
+  expect(result.metadata.ocrWarnings).toEqual(['word/media/a.JPG: 后台识图待完成','word/media/b.png: 后台识图待完成']);
+  expect((await retry([])).metadata.imageCount).toBe(0);
+  for(const invalid of [...names.slice(3),'word/media/missing.png'])
+    await expect(retry([names[0]!,invalid])).rejects.toThrow('旧资料识图回执中的图片不存在');
+});

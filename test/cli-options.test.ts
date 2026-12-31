@@ -224,3 +224,16 @@ describe('--timeout flag', () => {
     expect(r.cliOpts.timeoutMs).toBe(null);
   });
 });
+
+test('总帮助、命令帮助及工具清单保持可用', () => {
+  const cli = join(import.meta.dir, '..', 'src', 'cli.ts');
+  const run = (...args:string[]) => {
+    const result = spawnSync(process.execPath, [cli, ...args], {encoding:'utf8', maxBuffer: 16*1024*1024});
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe('');
+    return result.stdout;
+  };
+  expect(run('--help')).toContain('项目管理知识大脑');
+  expect(run('get','--help')).toContain('get');
+  expect(JSON.parse(run('--tools-json')).some((op:{name:string})=>op.name==='get_page')).toBe(true);
+}, 30000);

@@ -20,6 +20,7 @@
 //      For T3/T4: deterministic stub narrative.
 //   5. Write concept-typed pages.
 
+import type { Page } from '../types.ts';
 import type { BrainEngine } from '../engine.ts';
 import { createHash } from 'node:crypto';
 import { readPhaseBudget } from './phase-budget.ts';
@@ -167,76 +168,69 @@ function dreamConceptEvidence(frontmatter: Record<string, unknown>): Array<{ sou
   return refs;
 }
 
+function conceptEvidenceIndexes(group: AtomGroup, baseline?: Record<string, unknown>): number[] {
+  const refs = group.atomRefs;
+  const fallback = citedAtomIndexes(refs.length, refs.map(ref => ref.source_id));
+  if (!baseline || baseline.mention_count !== refs.length) return fallback;
+  const previous = dreamConceptEvidence(baseline);
+  if (!previous || previous.length !== fallback.length) return fallback;
+  const indexes = previous.map(item => refs.findIndex(ref => ref.slug === item.slug && ref.source_id === item.source_id));
+  if (indexes.includes(-1) || new Set(indexes).size !== indexes.length) return fallback;
+  if (new Set(previous.map(item => item.source_id)).size !== new Set(fallback.map(i => refs[i]!.source_id)).size) return fallback;
+  return indexes;
+}
+
 async function markUnsupportedConcepts(
   engine: BrainEngine,
   sourceId: string,
   currentEvidence: Map<string, Set<string>>,
   rewritingSlugs: Set<string>,
 ): Promise<number> {
-  const rows = await engine.executeRaw<{
-    slug: string;
-    title: string | null;
-    compiled_truth: string | null;
-    timeline: string | null;
-    frontmatter: unknown;
-  }>(
-    `SELECT slug, title, compiled_truth, timeline, frontmatter
-       FROM pages
-      WHERE type = 'concept' AND deleted_at IS NULL AND source_id = $1`,
-    [sourceId],
-  );
-  let marked = 0;
-  for (const row of rows) {
-    const frontmatter = frontmatterRecord(row.frontmatter);
-    const recorded = dreamConceptEvidence(frontmatter);
-    if (!recorded || frontmatter.pmbrain_review_status === CONCLUSION_PENDING) continue;
-    const current = currentEvidence.get(row.slug) ?? new Set<string>();
-    const intact = recorded.every(ref => current.has(`${ref.source_id}:${ref.slug}`));
-    if (intact || rewritingSlugs.has(row.slug)) continue;
-    const tags = await engine.getTags(row.slug, { sourceId });
-    const markdown = serializeMarkdown(
-      {
-        ...frontmatter,
-        pmbrain_concept_complete: false,
-        pmbrain_review_status: CONCLUSION_PENDING,
-        pmbrain_review_label: CONCLUSION_PENDING_LABEL,
-        pmbrain_review_reason: 'supporting knowledge was removed or corrected',
-      },
-      row.compiled_truth ?? '',
-      row.timeline ?? '',
-      { type: 'concept', title: row.title ?? row.slug, tags },
-    );
-    await importFromContent(engine, row.slug, markdown, { noEmbed: true, sourceId });
-    marked++;
+  const rows=await engine.executeRaw<{id:number;slug:string;knowledge_revision:string;frontmatter:unknown}>(`
+    SELECT id,slug,knowledge_revision,jsonb_build_object(
+      'dream_generated',frontmatter->'dream_generated','synthesized_by',frontmatter->'synthesized_by',
+      'pmbrain_concept_members_hash',frontmatter->'pmbrain_concept_members_hash',
+      'pmbrain_review_status',frontmatter->'pmbrain_review_status','derives_from',frontmatter->'derives_from'
+    ) AS frontmatter FROM pages
+    WHERE type='concept' AND deleted_at IS NULL AND source_id=$1 AND jsonb_typeof(frontmatter->'derives_from')='array'`,[sourceId]);
+  let marked=0;
+  for(const row of rows){
+    const meta=frontmatterRecord(row.frontmatter);
+    const recorded=dreamConceptEvidence(meta);
+    if(!recorded||meta.pmbrain_review_status===CONCLUSION_PENDING||rewritingSlugs.has(row.slug))continue;
+    const current=currentEvidence.get(row.slug);
+    if(recorded.every(ref=>current?.has(`${ref.source_id}:${ref.slug}`)))continue;
+    if(await markConceptPending(engine,sourceId,row.slug,row,'supporting knowledge was removed or corrected'))marked++;
   }
   return marked;
 }
 
-async function holdFailedConceptRewrite(
-  engine: BrainEngine,
-  sourceId: string,
-  slug: string,
-  baseline: { title?: string | null; compiled_truth?: string | null; timeline?: string | null; frontmatter?: unknown } | null | undefined,
-  reason: string,
-): Promise<boolean> {
-  if (!baseline) return false;
-  const frontmatter = frontmatterRecord(baseline.frontmatter);
-  if (!dreamConceptEvidence(frontmatter) || frontmatter.pmbrain_review_status === CONCLUSION_PENDING) return false;
-  const tags = await engine.getTags(slug, { sourceId });
-  const markdown = serializeMarkdown(
-    {
-      ...frontmatter,
-      pmbrain_concept_complete: false,
-      pmbrain_review_status: CONCLUSION_PENDING,
-      pmbrain_review_label: CONCLUSION_PENDING_LABEL,
-      pmbrain_review_reason: reason,
-    },
-    baseline.compiled_truth ?? '',
-    baseline.timeline ?? '',
-    { type: 'concept', title: baseline.title ?? slug, tags },
-  );
-  await importFromContent(engine, slug, markdown, { noEmbed: true, sourceId });
-  return true;
+function sameConcept(a:Page|null,b:Page|null){
+  return a===b||!!a&&!!b&&a.id===b.id&&a.title===b.title&&a.type===b.type&&a.compiled_truth===b.compiled_truth
+    &&a.timeline===b.timeline&&JSON.stringify(a.frontmatter)===JSON.stringify(b.frontmatter);
+}
+
+async function markConceptPending(
+  engine:BrainEngine,sourceId:string,slug:string,
+  expected:Page|{id:number;knowledge_revision:string}|null,reason:string,
+):Promise<boolean>{
+  if(!expected)return false;
+  return engine.transaction(async tx=>{
+    const [locked]=await tx.executeRaw<{knowledge_revision:string}>(`SELECT knowledge_revision FROM pages
+      WHERE id=$1 AND source_id=$2 AND slug=$3 AND type='concept' AND deleted_at IS NULL FOR UPDATE`,[expected.id,sourceId,slug]);
+    if(!locked||('knowledge_revision' in expected&&locked.knowledge_revision!==expected.knowledge_revision))return false;
+    const page=await tx.getPage(slug,{sourceId});
+    if(!page||('compiled_truth' in expected&&!sameConcept(page,expected)))return false;
+    const meta=frontmatterRecord(page.frontmatter);
+    if(!dreamConceptEvidence(meta)||meta.pmbrain_review_status===CONCLUSION_PENDING)return false;
+    const tags=await tx.getTags(slug,{sourceId});
+    const markdown=serializeMarkdown({
+      ...meta,pmbrain_concept_complete:false,pmbrain_review_status:CONCLUSION_PENDING,
+      pmbrain_review_label:CONCLUSION_PENDING_LABEL,pmbrain_review_reason:reason,
+    },page.compiled_truth,page.timeline,{type:'concept',title:page.title,tags});
+    await importFromContent(tx,slug,markdown,{noEmbed:true,sourceId});
+    return true;
+  });
 }
 
 interface AtomGroup {
@@ -254,6 +248,63 @@ Output ONLY the summary paragraph (3-5 sentences). No headers, no JSON,
 no preamble. Use the language of the source evidence. Synthesize what
 the atoms collectively SAY about the concept; don't enumerate the atoms.`;
 
+type ConceptEvidenceRow = {
+  slug: string;
+  source_id: string;
+  title: string;
+  compiled_truth: string;
+  frontmatter: { concepts?: string[]; imported_from?: string };
+  id:number;
+  knowledge_revision:string;
+  updated_at:string|Date;
+};
+
+function eligibleAtoms(selected:boolean){
+  return `
+           FROM pages
+           JOIN sources s ON s.id=pages.source_id AND s.archived=false
+           LEFT JOIN pages origin ON origin.source_id=pages.source_id AND origin.slug=pages.frontmatter->>'source_slug'
+             AND origin.deleted_at IS NULL AND COALESCE(origin.frontmatter->>'visibility','world')<>'private'
+             AND COALESCE(origin.frontmatter->>'private','false')<>'true'
+          WHERE pages.type='atom' AND pages.deleted_at IS NULL
+            AND ($1::text IS NULL OR pages.source_id=$1)
+            AND pages.frontmatter->>'imported_from' IS NULL
+            AND jsonb_typeof(pages.frontmatter->'concepts')='array' AND pages.frontmatter->'concepts'->0 IS NOT NULL
+            AND COALESCE(pages.frontmatter->>'visibility','world')<>'private' AND COALESCE(pages.frontmatter->>'private','false')<>'true'
+            AND (pages.frontmatter->>'source_slug' IS NULL OR (origin.id IS NOT NULL
+                AND (pages.frontmatter->>'source_hash' IS NULL OR substring(origin.content_hash from 1 for 16)=pages.frontmatter->>'source_hash'
+                  OR (pages.frontmatter->>'source_hash' ~ '^[a-f0-9]{16}:w(0|[1-9][0-9]*)$'
+                    AND left(pages.frontmatter->>'source_hash',16)=left(origin.content_hash,16)
+                    AND pages.frontmatter->>'source_quote_verified'='true'
+                    AND length(trim(pages.frontmatter->>'source_quote'))>0
+                    AND strpos(origin.compiled_truth,pages.frontmatter->>'source_quote')>0
+                    AND EXISTS (SELECT 1 FROM links evidence WHERE evidence.from_page_id=pages.id
+                      AND evidence.to_page_id=origin.id AND evidence.origin_page_id=pages.id
+                      AND evidence.link_type='derives_from' AND evidence.link_source='frontmatter'
+                      AND evidence.origin_field='source_slug')))
+            ) OR (pages.id,pages.source_id) IN (
+              SELECT l.from_page_id, alternate.source_id FROM links l JOIN pages alternate ON alternate.id=l.to_page_id
+              WHERE l.link_type='derives_from' AND l.link_source='concept-provenance'
+                ${selected?"AND l.from_page_id=ANY($2::int[])":""}
+                AND l.origin_field='duplicate_source' AND l.origin_page_id=alternate.id AND l.context=alternate.content_hash
+                AND ($1::text IS NULL OR alternate.source_id=$1) AND alternate.deleted_at IS NULL
+                AND COALESCE(alternate.frontmatter->>'visibility','world')<>'private' AND COALESCE(alternate.frontmatter->>'private','false')<>'true'
+            ))
+          ${selected?"AND pages.id=ANY($2::int[])":""}`;
+}
+
+async function readCitedAtoms(engine:BrainEngine,sourceId:string|undefined,ids:number[],lock:boolean){
+  return engine.executeRaw<ConceptEvidenceRow>(`
+    SELECT pages.id,pages.source_id,pages.slug,pages.knowledge_revision,pages.updated_at,
+      pages.title,pages.compiled_truth,pages.frontmatter
+    ${eligibleAtoms(true)}
+    ORDER BY pages.id ${lock?'FOR SHARE OF pages,s':''}`,[sourceId??null,ids]);
+}
+
+function evidenceSnapshot(row: ConceptEvidenceRow) {
+  return JSON.stringify([row.id,row.source_id,row.slug,row.knowledge_revision,row.title,row.compiled_truth,row.frontmatter]);
+}
+
 export async function runPhaseSynthesizeConcepts(
   engine: BrainEngine,
   opts: SynthesizeConceptsOpts = {},
@@ -262,7 +313,7 @@ export async function runPhaseSynthesizeConcepts(
   const chat = opts._chat ?? gatewayChat;
   const resolvedModel = await resolveDreamModel(engine, { phase: 'synthesize_concepts' });
   const modelDetails = dreamModelDetails(resolvedModel, 'single_chat');
-  const evidenceSnapshots=new Map<string,string>();
+  const evidenceIndex=new Map<string,Pick<ConceptEvidenceRow,'id'|'knowledge_revision'>>();
   const touchedConcepts=new Set<string>();
   const freshAtoms = new Set<string>();
   const prioritySlugs = new Set(opts.roundWork?.prioritySlugs);
@@ -271,40 +322,16 @@ export async function runPhaseSynthesizeConcepts(
   let atoms = opts._atoms ?? [];
   if (atoms.length === 0 && opts._atoms === undefined) {
     try {
-      const rows = await engine.executeRaw<{
-        slug: string;
-        source_id: string;
-        title: string;
-        compiled_truth: string;
-        frontmatter: { concepts?: string[]; imported_from?: string };
-        id:number;
-        knowledge_revision:string;
-        updated_at:string|Date;
-      }>(
-        `SELECT id, knowledge_revision, updated_at, slug, source_id, title, compiled_truth, frontmatter
-           FROM pages
-          WHERE type = 'atom'
-            AND deleted_at IS NULL
-            AND (frontmatter->>'imported_from') IS NULL
-            AND COALESCE(frontmatter->>'visibility','world')<>'private' AND COALESCE(frontmatter->>'private','false')<>'true'
-            AND EXISTS (SELECT 1 FROM sources s WHERE s.id=pages.source_id AND s.archived=false)
-            AND (frontmatter->>'source_slug' IS NULL OR EXISTS (
-              SELECT 1 FROM pages origin WHERE origin.source_id=pages.source_id AND origin.slug=pages.frontmatter->>'source_slug'
-                AND origin.deleted_at IS NULL AND COALESCE(origin.frontmatter->>'visibility','world')<>'private'
-                AND COALESCE(origin.frontmatter->>'private','false')<>'true'
-                AND (pages.frontmatter->>'source_hash' IS NULL OR substring(origin.content_hash from 1 for 16)=pages.frontmatter->>'source_hash')
-            ) OR EXISTS (
-              SELECT 1 FROM links l JOIN pages origin ON origin.id=l.to_page_id
-              WHERE l.from_page_id=pages.id AND l.link_type='derives_from' AND l.link_source='concept-provenance'
-                AND l.origin_field='duplicate_source' AND l.origin_page_id=origin.id AND l.context=origin.content_hash
-                AND origin.source_id=pages.source_id AND origin.deleted_at IS NULL
-                AND COALESCE(origin.frontmatter->>'visibility','world')<>'private' AND COALESCE(origin.frontmatter->>'private','false')<>'true'
-            ))
-            AND ($1::text IS NULL OR source_id = $1)`,
+      const rows = await engine.executeRaw<Omit<ConceptEvidenceRow,'compiled_truth'>>(
+        `SELECT pages.id, pages.knowledge_revision, pages.updated_at, pages.slug, pages.source_id,
+                pages.title,jsonb_build_object('source_slug',pages.frontmatter->'source_slug',
+                  'concepts',pages.frontmatter->'concepts') AS frontmatter
+           ${eligibleAtoms(false)}
+          ORDER BY pages.id`,
         [opts.sourceId ?? null],
       );
-      for(const row of rows)evidenceSnapshots.set(`${row.source_id}:${row.slug}`,JSON.stringify([row.id,row.knowledge_revision,row.title,row.compiled_truth,row.frontmatter]));
       for (const row of rows) {
+        evidenceIndex.set(JSON.stringify([row.source_id,row.slug]),{id:row.id,knowledge_revision:row.knowledge_revision});
         const origin = (row.frontmatter as { source_slug?: string }).source_slug;
         if (prioritySlugs.has(row.slug) || (origin && prioritySlugs.has(origin))) freshAtoms.add(`${row.source_id}:${row.slug}`);
       }
@@ -315,7 +342,7 @@ export async function runPhaseSynthesizeConcepts(
           slug: r.slug,
           source_id: r.source_id,
           title: r.title,
-          body: r.compiled_truth,
+          body: '',
           concept_refs: r.frontmatter!.concepts!,
         }));
     } catch(error) {
@@ -323,21 +350,34 @@ export async function runPhaseSynthesizeConcepts(
     }
   }
   let existingConceptTitles: string[] = [];
+  const localSlugs = new Map<string, Set<string>>();
   if (opts._atoms === undefined) {
     try {
-      const titles = await engine.executeRaw<{ title: string | null }>(
-        `SELECT title FROM pages WHERE type = 'concept' AND deleted_at IS NULL AND ($1::text IS NULL OR source_id = $1 OR source_id = 'default')`,
+      const titles = await engine.executeRaw<{ title: string | null; slug: string; source_id: string }>(
+        `SELECT title, slug, source_id FROM pages WHERE type = 'concept' AND deleted_at IS NULL AND ($1::text IS NULL OR source_id = $1 OR source_id = 'default')`,
         [opts.sourceId ?? null],
       );
+      for (const row of titles) {
+        if (row.source_id !== (opts.sourceId ?? 'default') || !row.slug.startsWith('concepts/')) continue;
+        const key = conceptLabelKey(row.slug.slice('concepts/'.length));
+        if (!key || key !== conceptLabelKey(row.title ?? '')) continue;
+        const matches = localSlugs.get(key) ?? new Set<string>();
+        matches.add(row.slug);
+        localSlugs.set(key, matches);
+      }
       existingConceptTitles = titles.map(row => row.title ?? '').filter(title => title.trim().length > 0);
     } catch { /* keep the labels already on the atoms */ }
   }
   const canonicalConcepts = collapseConceptLabels(atoms.flatMap(atom => atom.concept_refs), existingConceptTitles);
-  for (const atom of atoms) atom.concept_refs = atom.concept_refs.map(label => canonicalConcepts.get(label) ?? label);
-  for (const concept of [...touchedConcepts]) {
-    const canonical = canonicalConcepts.get(concept);
-    if (canonical) touchedConcepts.add(canonical);
-  }
+  const resolveLabel = (label: string) => {
+    const canonical = canonicalConcepts.get(label) ?? label;
+    const matches = localSlugs.get(conceptLabelKey(canonical));
+    if (matches?.has('concepts/'+label)) return label;
+    if (matches?.size === 1) return [...matches][0]!.slice('concepts/'.length);
+    return canonical;
+  };
+  for (const atom of atoms) atom.concept_refs = [...new Set(atom.concept_refs.map(resolveLabel))];
+  for (const concept of [...touchedConcepts]) touchedConcepts.add(resolveLabel(concept));
 
   if (atoms.length === 0) {
     const conceptsPending = !opts.dryRun && opts._atoms === undefined
@@ -434,7 +474,7 @@ export async function runPhaseSynthesizeConcepts(
   const tierCounts = { T1: 0, T2: 0, T3: 0, T4: 0 };
   let cachedConcepts=0;
   let llmConcepts=0,deterministicConcepts=0,deferredConcepts=0;
-  let freshProcessed = 0, attempted = 0, examined = 0;
+  let freshProcessed = 0, examined = 0;
   let roundTimeReached = false;
   const isFresh = (group: AtomGroup) => group.atomRefs.some(ref => freshAtoms.has(`${ref.source_id}:${ref.slug}`));
   const orderedGroups = opts.roundWork ? (await import('../pmbrain-adapters/deep-round-work.ts')).orderRoundWork(atomGroups, isFresh, atomGroups.length) : atomGroups;
@@ -462,8 +502,9 @@ export async function runPhaseSynthesizeConcepts(
 
   for (const group of orderedGroups) {
     throwIfAborted(opts.signal, '[dream] synthesize_concepts');
-    if (opts.roundWork && (attempted >= 10 || Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity))) {
-      roundTimeReached = Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity);
+    await maybeYield();
+    if (opts.roundWork && Date.now() >= (opts.roundWork.deadlineAtMs ?? Infinity)) {
+      roundTimeReached = true;
       break;
     }
     examined++;
@@ -471,24 +512,37 @@ export async function runPhaseSynthesizeConcepts(
     const outputSlug = validateSlug(`concepts/${title}`);
     const outputSourceId=opts.sourceId??'default';
     const baseline=await engine.getPage(outputSlug,{sourceId:outputSourceId});
-    const cited = citedAtomIndexes(group.atomRefs.length, group.atomRefs.map(ref => ref.source_id)).map(index => ({
+    const cited = conceptEvidenceIndexes(group, baseline?.frontmatter).map(index => ({
       slug: group.atomRefs[index]!.slug,
       source_id: group.atomRefs[index]!.source_id,
       title: group.atomTitles[index] ?? '',
       body: group.atomBodies[index] ?? '',
     }));
+    const expected:ConceptEvidenceRow[]=[];
+    if(opts._atoms===undefined){
+      const selected=cited.map(ref=>evidenceIndex.get(JSON.stringify([ref.source_id,ref.slug]))!);
+      const evidence=await readCitedAtoms(engine,opts.sourceId,selected.map(row=>row.id),false);
+      const byId=new Map(evidence.map(row=>[row.id,row]));
+      for(const [index,ref] of cited.entries()){
+        const snapshot=selected[index]!;
+        const row=byId.get(snapshot.id);
+        if(!row||row.knowledge_revision!==snapshot.knowledge_revision||row.slug!==ref.slug||row.source_id!==ref.source_id)
+          throw new Error('concept_evidence_conflict: atom changed during synthesis');
+        ref.body=row.compiled_truth;
+        expected.push(row);
+      }
+    }
     const membersHash=createHash('sha256').update(JSON.stringify(['dream-concept-v2',group.tier,cited.map(item => [item.source_id, item.slug, item.title, item.body]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))])).digest('hex');
-    if(baseline?.frontmatter.pmbrain_concept_members_hash===membersHash&&baseline.frontmatter.pmbrain_concept_complete!==false){cachedConcepts++;continue;}
+    if(baseline?.frontmatter.pmbrain_concept_members_hash===membersHash&&baseline.frontmatter.mention_count===group.atomRefs.length&&baseline.frontmatter.pmbrain_concept_complete!==false){cachedConcepts++;continue;}
     const retryKey=`dream.concepts.retry.${createHash('sha256').update(JSON.stringify([outputSourceId,outputSlug])).digest('hex')}`;
     const retryHash=createHash('sha256').update(JSON.stringify([membersHash,resolvedModel.model])).digest('hex');
     let retry:{hash?:string;attempts?:number}={};
     try{const value:unknown=JSON.parse((await engine.getConfig(retryKey))??'{}');if(value&&typeof value==='object'&&!Array.isArray(value))retry=value as typeof retry;}catch{}
     if((group.tier==='T1'||group.tier==='T2')&&retry.hash===retryHash&&Number(retry.attempts)>=3){
       failures.push({concept:group.conceptSlug,error:'concept_retry_held: unchanged evidence and model failed repeatedly'});
-      if(!opts.dryRun&&await holdFailedConceptRewrite(engine,outputSourceId,outputSlug,baseline,'concept_retry_held')){conceptsPending++;conceptsRewriteHeld++;}
+      if(!opts.dryRun&&await markConceptPending(engine,outputSourceId,outputSlug,baseline,'concept_retry_held')){conceptsPending++;conceptsRewriteHeld++;}
       continue;
     }
-    attempted++;
     tierCounts[group.tier]++;
     let narrative: string;
     let complete=true;
@@ -499,7 +553,7 @@ export async function runPhaseSynthesizeConcepts(
       } else {
         try {
           const maxTokens = defaultMaxOutputTokens(resolvedModel.model);
-          budgetTracker.reserve({modelId:resolvedModel.model,estimatedInputTokens:Math.ceil(cited.map(item => item.body).join('').length/3)+300,maxOutputTokens:maxTokens,kind:'chat'});
+          budgetTracker.reserve({modelId:resolvedModel.model,estimatedInputTokens:Math.ceil(cited.reduce((length,item)=>length+item.body.length,0)/3)+300,maxOutputTokens:maxTokens,kind:'chat'});
           const result = await chat({
             model: resolvedModel.model,
             system: SYNTH_PROMPT,
@@ -550,7 +604,7 @@ export async function runPhaseSynthesizeConcepts(
     }
 
     if(!complete){
-      if(!opts.dryRun&&await holdFailedConceptRewrite(engine,outputSourceId,outputSlug,baseline,'concept_rewrite_failed')){conceptsPending++;conceptsRewriteHeld++;}
+      if(!opts.dryRun&&await markConceptPending(engine,outputSourceId,outputSlug,baseline,'concept_rewrite_failed')){conceptsPending++;conceptsRewriteHeld++;}
       continue;
     }
 
@@ -588,22 +642,25 @@ export async function runPhaseSynthesizeConcepts(
         })),
       };
       delete conceptFrontmatter.pmbrain_review_reason;
+      await engine.transaction(async tx=>{
+      if (expected.length) {
+        const currentRows=await readCitedAtoms(tx,opts.sourceId,expected.map(row=>row.id),true);
+        const actual = new Map(currentRows.map(row => [row.id, row]));
+        for (const row of expected) {
+          const current = actual.get(row.id);
+          if (!current || evidenceSnapshot(current) !== evidenceSnapshot(row))
+            throw new Error('concept_evidence_conflict: atom changed during synthesis');
+        }
+      }
+      const [locked]=await tx.executeRaw<{deleted_at:unknown}>('SELECT deleted_at FROM pages WHERE source_id=$1 AND slug=$2 FOR UPDATE',[outputSourceId,outputSlug]);
+      const current=await tx.getPage(outputSlug,{sourceId:outputSourceId});
+      if(locked?.deleted_at||!sameConcept(current,baseline))throw new Error('concept_revision_conflict: page changed during synthesis');
       const markdown = serializeMarkdown(
         conceptFrontmatter,
         compiled,
         baseline?.timeline??'',
-        { type: 'concept', title: baseline?.title??title.replace(/-/g, ' '), tags: baseline?await engine.getTags(outputSlug,{sourceId:outputSourceId}):[] },
+        { type: 'concept', title: baseline?.title??title.replace(/-/g, ' '), tags: baseline?await tx.getTags(outputSlug,{sourceId:outputSourceId}):[] },
       );
-      await engine.transaction(async tx=>{
-      for(const ref of cited){
-        const snapshot=evidenceSnapshots.get(`${ref.source_id}:${ref.slug}`);
-        if(snapshot===undefined)continue;
-        const [currentAtom]=await tx.executeRaw<{id:number;knowledge_revision:string;title:string;compiled_truth:string;frontmatter:unknown}>("SELECT id,knowledge_revision,title,compiled_truth,frontmatter FROM pages WHERE source_id=$1 AND slug=$2 AND deleted_at IS NULL FOR SHARE",[ref.source_id,ref.slug]);
-        if(!currentAtom||JSON.stringify([currentAtom.id,currentAtom.knowledge_revision,currentAtom.title,currentAtom.compiled_truth,currentAtom.frontmatter])!==snapshot)throw new Error('concept_evidence_conflict: atom changed during synthesis');
-      }
-      await tx.executeRaw('SELECT id FROM pages WHERE source_id=$1 AND slug=$2 FOR UPDATE',[outputSourceId,outputSlug]);
-      const current=await tx.getPage(outputSlug,{sourceId:outputSourceId});
-      if(JSON.stringify(current&&[current.compiled_truth,current.timeline,current.frontmatter])!==JSON.stringify(baseline&&[baseline.compiled_truth,baseline.timeline,baseline.frontmatter]))throw new Error('concept_revision_conflict: page changed during synthesis');
       await importFromContent(tx, outputSlug, markdown, {
         noEmbed: opts.deferEmbedding||!isAvailable('embedding'),
         sourceId: outputSourceId,
@@ -698,16 +755,8 @@ export async function runPhaseSynthesizeConcepts(
       console.error(`[synthesize_concepts] receipt write failed: ${(err as Error).message}`);
     }
   }
-  if (!opts.dryRun) {
-    await upsertExtractRollup(engine, {
-      kind: 'concepts',
-      source_id: opts.sourceId ?? 'default',
-      cost_delta: estimatedSpendUsd,
-      round_completed_delta: failures.length === 0 ? 1 : 0,
-      halt_delta: failures.length > 0 ? 1 : 0,
-    });
-  }
-
+  const unexamined = orderedGroups.length - examined;
+  const remaining = unexamined + deferredConcepts + failures.length;
   let unresolvedLinks: Array<{ slug: string; targets: string[] }> = [];
   let unlinkedPages: string[] = [];
   if (!opts.dryRun && conceptSlugs.length) {
@@ -717,8 +766,17 @@ export async function runPhaseSynthesizeConcepts(
       unlinkedPages = audit.unlinked;
     } catch { /* a link check must not discard concept pages already written */ }
   }
-  const unexamined = orderedGroups.length - examined;
-  const conceptStatus = failures.length > 0 || deferredConcepts > 0 || unexamined > 0 || unresolvedLinks.length > 0 ? 'warn' : 'ok';
+  const conceptStatus = remaining > 0 || unresolvedLinks.length > 0 ? 'warn' : 'ok';
+  if (!opts.dryRun) {
+    await upsertExtractRollup(engine, {
+      kind: 'concepts',
+      source_id: opts.sourceId ?? 'default',
+      cost_delta: estimatedSpendUsd,
+      round_completed_delta: conceptStatus === 'ok' ? 1 : 0,
+      halt_delta: conceptStatus === 'warn' ? 1 : 0,
+    });
+  }
+
   return {
     phase: 'synthesize_concepts',
     status: conceptStatus,
@@ -735,11 +793,13 @@ export async function runPhaseSynthesizeConcepts(
       concepts_pending_verification: conceptsPending,
       concepts_rewrite_held: conceptsRewriteHeld,
       concepts_conflict: failures.filter(row => /conflict|preservation_hold/.test(row.error)).length,
-      ...(opts.roundWork && { round_fresh_processed: freshProcessed, round_older_processed: conceptsWritten - freshProcessed, round_remaining: unexamined + deferredConcepts + failures.length, round_time_reached: roundTimeReached }),
+      ...(opts.roundWork && { round_fresh_processed: freshProcessed, round_older_processed: conceptsWritten - freshProcessed, round_remaining: remaining, round_time_reached: roundTimeReached }),
       concepts_cached:cachedConcepts,
       concepts_llm:llmConcepts,
       concepts_deterministic:deterministicConcepts,
-      concepts_remaining:deferredConcepts+failures.filter(row=>!row.error.includes('budget')).length,
+      concepts_remaining: remaining,
+      concepts_unexamined: unexamined,
+      concepts_budget_deferred: deferredConcepts,
       concept_slugs: conceptSlugs,
       unresolved_links: unresolvedLinks,
       new_orphans: unlinkedPages,

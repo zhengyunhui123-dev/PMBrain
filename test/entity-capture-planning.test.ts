@@ -1,3 +1,4 @@
+import { entityCaptureRequest } from '../src/core/pmbrain-adapters/entity-capture-model.ts';
 import { expect,test } from 'bun:test';
 import { captureScopeKey,captureChunkKey,planCaptureBodies,compileCaptureContract,sourceTimelineDates } from '../src/core/pmbrain-adapters/entity-capture-plan.ts';
 import { readIngestContract,locateIngestSkillsDir } from '../src/core/pmbrain-adapters/entity-ingest-workflow.ts';
@@ -69,4 +70,69 @@ test('实体契约区分共同功能与实体身份，资料元数据不成为�
   expect(contract).toContain('Do not use a document-format title');
   expect(contract).toContain('Source-document back-links are provenance');
   expect(contract).toContain('Document creation, export, import, and modification dates are not event dates');
+});
+
+test('恢复身份确认时不能选择不存在的候选、重复编号或虚构原文证据',()=>{
+  const request=entityCaptureRequest({slug:'notes/a',sourceId:'default',body:'李四有独立项目',chunkBody:'李四有独立项目'},[
+    {role:'user',content:'原始资料'},
+    {role:'assistant',content:[{type:'tool-call',toolName:'brain_capture_entities',toolCallId:'a',input:{entities:[{slug:'people/lisi',content:'---\ntitle: 李四\ntype: person\n---\n李四有独立项目 [Source: notes/a]'}],relations:[]}}]},
+    {role:'user',content:[{type:'tool-result',toolCallId:'a',toolName:'brain_capture_entities',output:{pending:{0:{slug:'default:people/lisi',reason:'确认身份'}}}}]},
+  ]);
+  expect(request.name).toBe('entity_identity');
+  for(const decisions of [[],[{id:0,action:'reuse',candidate:0}],[{id:0,action:'new',evidence:'没有此证据'}],[{id:0,action:'defer'},{id:0,action:'defer'}]]) {
+    expect(request.decode({decisions})).toHaveProperty('error');
+  }
+  expect(request.decode({decisions:[{id:0,action:'new',evidence:'李四有独立项目'}]})).toHaveProperty('input');
+});
+
+import fc from 'fast-check';
+import {RoundEvidence} from '../src/core/pmbrain-adapters/round-evidence.ts';
+import {rankCaptureCandidates} from '../src/core/cycle/entity-capture-budget.ts';
+
+test('原文复用必须同库同页同版本，未命中原文的引文不能影响候选',()=>{
+  fc.assert(fc.property(fc.nat(9999),fc.integer({min:17,max:50}),(rev,n)=>{
+    const page={...identity,revision:String(rev)};
+    const evidence=new RoundEvidence();
+    const people=Array.from({length:n},(_,i)=>({sourceId:'vault',type:'person',slug:'people/'+(100+i),title:'成员'+(100+i),aliases:[]}));
+    const target=people[n-1];
+    const quote=target.title+'负责验收';
+    const body=people.map(p=>p.title).join('、')+'。'+quote;
+    evidence.remember(page,body,[quote,quote,'不存在的引文']);
+    expect(evidence.lookup(page)?.quotes).toEqual([quote]);
+    for(const change of [{sourceId:'other'},{pageId:2},{sourceIncarnation:'two'},{slug:'other'},{revision:String(rev+1)},{revision:undefined}]){
+      expect(evidence.lookup({...page,...change})).toBeUndefined();
+    }
+    const rank=(quotes:string[])=>rankCaptureCandidates(body,people,{limit:16,quotes});
+    expect(rank([])).not.toContain(target);
+    expect(rank([quote+'虚构'])).toEqual(rank([]));
+    expect(rank([quote])[0]).toBe(target);
+    evidence.clear();
+    expect(evidence.lookup(page)).toBeUndefined();
+  }),{seed:1666,numRuns:32});
+});
+
+test('短回执遇到连续重复原文时有界推进，表情和生僻字不会在边界被切开',()=>{
+  for(const size of [501,502,510,750,999,1000]){
+    const body='乙'.repeat(20000);
+    const plan=[...planCaptureBodies(body,['乙'.repeat(size)])];
+    expect(plan.length).toBeLessThan(90);
+    expect(plan[0]!.reused).toBe(true);
+    let covered=0;
+    for(const part of plan){
+      expect(part.start).toBeLessThanOrEqual(covered);
+      expect(body.slice(part.start,part.start+part.body.length)).toBe(part.body);
+      expect(part.body.length).toBeLessThanOrEqual(8000);
+      covered=part.start+part.body.length;
+    }
+    expect(covered).toBe(body.length);
+  }
+  const short='𠮷'+'甲'.repeat(499);
+  for(const part of planCaptureBodies(short+'乙'.repeat(2000),[short]))expect(Buffer.from(part.body).toString()===part.body).toBe(true);
+  for(const offset of [7499,7999,14999,15499]){
+    const body='甲'.repeat(offset)+'𠮷😀'+'乙'.repeat(11000);
+    for(const part of planCaptureBodies(body,[])){
+      expect(Buffer.from(part.body).toString()===part.body).toBe(true);
+      expect(part.body.length).toBeLessThanOrEqual(8000);
+    }
+  }
 });

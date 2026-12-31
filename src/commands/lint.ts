@@ -16,6 +16,7 @@
  *   gbrain lint <file.md>          # lint single file
  */
 
+import { DeepLintAudit, type DeepAuditOptions } from './deep-lint-audit.ts';
 import { readFileSync, writeFileSync, readdirSync, statSync, lstatSync, existsSync } from 'fs';
 import { isMissingSyncPath, readMaintenanceFile } from '../core/sync-file-runtime.ts';
 import { join, relative } from 'path';
@@ -77,6 +78,7 @@ const LLM_PREAMBLES = [
  * via the file/env/DB precedence chain and pass through.
  */
 export interface LintContentOpts {
+  deepCheck?: boolean;
   /** v0.41 content-sanity thresholds + operator literals. When omitted,
    *  the assessor uses its built-in defaults (50K warn, 500K block,
    *  built-in junk patterns only). */
@@ -125,7 +127,8 @@ export function lintContent(content: string, filePath: string, opts: LintContent
   }
 
   // Rule: Wrapping code fences (```markdown ... ```)
-  if (content.match(/^```(?:markdown|md)\s*\n/m) && content.match(/\n```\s*$/m)) {
+  if (opts.deepCheck ? /^```(?:markdown|md)\s*\n[\s\S]*\n```\s*$/.test(content.trim())
+    : content.match(/^```(?:markdown|md)\s*\n/m) && content.match(/\n```\s*$/m)) {
     issues.push({
       file: filePath, line: 1, rule: 'code-fence-wrap',
       message: 'Page wrapped in ```markdown code fences (LLM artifact)',
@@ -262,6 +265,12 @@ export function lintContent(content: string, filePath: string, opts: LintContent
     }
   }
 
+  if (opts.deepCheck) {
+    const fm = parsed.frontmatter;
+    const generated = fm.dream_generated === true || !!fm.pmbrain_ingest_provenance
+      || ['put_page','mcp:put_page'].includes(String(fm.ingested_via));
+    if (!generated) return issues.filter(issue => !['no-frontmatter','missing-created','missing-title','missing-type'].includes(issue.rule));
+  }
   return issues;
 }
 
@@ -353,7 +362,7 @@ export async function resolveLintContentSanity(
 }
 
 /** Collect markdown files from a directory */
-function collectPages(dir: string, ignoreMissing = false): string[] {
+function collectPages(dir: string, ignoreMissing = false, deepCheck = false): string[] {
   const pages: string[] = [];
   function walk(d: string) {
     let entries: string[];
@@ -364,7 +373,9 @@ function collectPages(dir: string, ignoreMissing = false): string[] {
       const full = join(d, entry);
       const info = lstatSync(full, { throwIfNoEntry: !ignoreMissing });
       if (!info) continue;
-      if (info.isDirectory()) walk(full);
+      if (info.isDirectory()) {
+        if (!deepCheck || entry.toLowerCase() !== 'node_modules') walk(full);
+      }
       else if (entry.endsWith('.md')) pages.push(full);
     }
   }
@@ -373,6 +384,7 @@ function collectPages(dir: string, ignoreMissing = false): string[] {
 }
 
 export interface LintOpts {
+  deepAudit?: DeepAuditOptions;
   target: string;
   syncCutoffAt?: number;
   signal?: AbortSignal;
@@ -385,6 +397,7 @@ export interface LintOpts {
 }
 
 export interface LintResult {
+  audit?: ReturnType<DeepLintAudit['finish']>;
   pages_scanned: number;
   pages_with_issues: number;
   total_issues: number;
@@ -408,13 +421,14 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
   }
 
   const isSingleFile = statSync(opts.target).isFile();
-  const pages = isSingleFile ? [opts.target] : collectPages(opts.target, opts.syncCutoffAt !== undefined);
+  const pages = isSingleFile ? [opts.target] : collectPages(opts.target, opts.syncCutoffAt !== undefined, !!opts.deepAudit);
 
   // Resolve content-sanity config once for this lint run (D1: lift DB
   // config when reachable). Caller can pre-pass via opts.contentSanity
   // (tests, Minion handler) to bypass the engine probe entirely.
   const contentSanity = opts.contentSanity ?? await resolveLintContentSanity();
-  const lintOpts: LintContentOpts = { contentSanity };
+  const audit = opts.deepAudit ? new DeepLintAudit(opts.target, opts.deepAudit, contentSanity) : undefined;
+  const lintOpts: LintContentOpts = { contentSanity, deepCheck: !!audit };
 
   let totalIssues = 0;
   let totalFixed = 0;
@@ -425,10 +439,26 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
     opts.signal?.throwIfAborted();
     await yieldExecution();
     opts.signal?.throwIfAborted();
-    const content = readMaintenanceFile(page, opts.syncCutoffAt, () => readFileSync(page, 'utf-8'));
-    if (content === null) continue;
+    const file = isSingleFile ? page : relative(opts.target, page);
+    let content: string | null;
+    try {
+      content = readMaintenanceFile(page, opts.syncCutoffAt, () => readFileSync(page, 'utf-8'));
+    } catch (error) {
+      if (!audit || !['EACCES','EPERM','EBUSY','ENOENT','EISDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      audit.unreadable(file);
+      totalIssues++;
+      pagesWithIssues++;
+      continue;
+    }
+    if (content === null) { audit?.defer(); continue; }
     pagesScanned++;
-    const issues = lintContent(content, isSingleFile ? page : relative(opts.target, page), lintOpts);
+    if (audit) {
+      const n = audit.inspect(file,content,()=>lintContent(content!, file, lintOpts));
+      if (n) pagesWithIssues++;
+      totalIssues+=n;
+      continue;
+    }
+    const issues = lintContent(content, file, lintOpts);
     if (issues.length === 0) continue;
     pagesWithIssues++;
     totalIssues += issues.length;
@@ -451,7 +481,8 @@ export async function runLintCore(opts: LintOpts): Promise<LintResult> {
     total_issues: totalIssues,
     total_fixed: totalFixed,
     dryRun: !!opts.dryRun,
-    applied_fix: !!opts.fix,
+    applied_fix: !audit && !!opts.fix,
+    ...(audit ? {audit:audit.finish()} : {}),
   };
 }
 
